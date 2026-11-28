@@ -22,7 +22,7 @@ from infrahouse_core.aws.exceptions import IHSecretNotFound
 
 REPO_ROOT = osp.abspath(osp.join(osp.dirname(__file__), ".."))
 
-GH_APP_ID = "1016363"
+GH_APP_ID = "5969194"
 GITHUB_ORG_NAME = "infrahouse"
 TOKEN_SECRET_ARN = (
     "arn:aws:secretsmanager:us-west-2:123456789012:secret:GITHUB_TOKEN-AbCdEf"

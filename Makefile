@@ -14,9 +14,10 @@ export PRINT_HELP_PYSCRIPT
 TEST_REGION="us-west-2"
 TEST_ROLE="arn:aws:iam::303467602807:role/actions-runner-tester"
 TEST_SELECTOR="token-noble-aws-6"
-# The secret with the test GitHub App's private key, by name, and its region. The kms case of test_module imports it
-# into a new KMS key on every run (SEC-46).
-GITHUB_APP_PEM_SECRET="action-runner-pem-20241116182707976200000001"
+# The secret with the private key of infrahouse-actions-runner-test, the tests' own GitHub App, by name, and its
+# region. Only the test role can read it. The kms case of test_module imports it into a new KMS key on every run
+# (SEC-46).
+GITHUB_APP_PEM_SECRET="infrahouse-actions-runner-test-app-key"
 GITHUB_APP_PEM_SECRET_REGION="us-west-1"
 
 help: install-hooks
