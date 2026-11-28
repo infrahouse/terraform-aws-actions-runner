@@ -37,7 +37,9 @@ from requests import get
 LOG = logging.getLogger(__name__)
 GITHUB_ORG_NAME = "infrahouse"
 TERRAFORM_ROOT_DIR = "test_data"
-GH_APP_ID = 1016363
+# infrahouse-actions-runner-test, the tests' own GitHub App (SEC-46): the organization's Self-hosted
+# runners permission, read and write, and nothing else. Its key is in the secret the Makefile names.
+GH_APP_ID = 5969194
 INSPECTOR_EXCLUSION_TAG = "InspectorEc2Exclusion"
 
 # SEC-46: the kms case imports the test App's key into a new KMS key with the commands the
