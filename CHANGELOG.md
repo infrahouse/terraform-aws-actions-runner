@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.1.1] - 2026-11-29
+
+### Miscellaneous Tasks
+
+- Update terraform registry.infrahouse.com/infrahouse/lambda-monitored/aws to v2.2.1
+
+### Testing
+
+- Run the module's tests as the test-only App infrahouse-actions-runner-test (SEC-46)
+
 ## [6.1.0] - 2026-11-27
 
 ### Bug Fixes
