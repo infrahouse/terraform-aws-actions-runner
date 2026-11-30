@@ -1,24 +1,40 @@
 """
-Unit tests of how the module's three Lambdas get a GitHub token, and of what registration does
-without one (SEC-46).
+Unit tests of how the module's three Lambdas get a GitHub token, of what registration does
+without one, and of how the registration Lambda delivers the registration token over SSM (SEC-46).
 
 They need no AWS account and no GitHub: infrahouse-core's token source and signers are
 replaced with mocks before a Lambda's ``main.py`` is imported, because the Lambda builds the
-``kms`` source at import time.
+``kms`` source at import time. The registration tests run infrahouse-core's real
+``RegistrationTokenSender`` against a fake instance whose identity document a test signer signs.
 """
 
+import base64
 import importlib.util
+import json
 import logging
+import re
+from datetime import datetime, timedelta, timezone
 from os import path as osp
 from types import ModuleType, SimpleNamespace
-from typing import Dict, Iterator
+from typing import Dict, Iterator, List, Optional, Tuple
 from unittest import mock
 
 import pytest
 import requests
 from botocore.exceptions import ClientError, EndpointConnectionError
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.serialization import pkcs7
+from cryptography.x509.oid import NameOID
 from github import GithubException
 from infrahouse_core.aws.exceptions import IHSecretNotFound
+from infrahouse_core.aws.instance_identity import InstanceIdentityCertificates
+from infrahouse_core.registration_token_delivery import (
+    IHAlreadyRegistered,
+    IHTokenDeliveryFailed,
+    IHTokenDeliveryRejected,
+)
 
 REPO_ROOT = osp.abspath(osp.join(osp.dirname(__file__), ".."))
 
@@ -216,6 +232,35 @@ def test_token_is_not_logged(lambda_name, secret_type, core_mocks, monkeypatch, 
     assert GITHUB_TOKEN not in caplog.text
 
 
+@pytest.mark.parametrize(
+    "delivery_outcome",
+    [None, (1, "", "flock: timeout"), TimeoutError("timed out after 60 seconds")],
+    ids=["delivered", "delivery-fails", "delivery-times-out"],
+)
+def test_registration_token_is_not_logged(registration, delivery_outcome, caplog):
+    """
+    A delivery, whether it succeeds or fails, logs neither the GitHub token, nor the registration token, nor the
+    ciphertext, at any level, and no exception message carries them.
+    """
+    registration.instance.delivery_outcome = delivery_outcome
+
+    with caplog.at_level(logging.DEBUG):
+        try:
+            registration.run()
+            raised = ""
+        except (IHTokenDeliveryFailed, TimeoutError) as err:
+            raised = repr(err) + str(err.__context__)
+
+    ciphertext = registration.instance.ciphertext_b64
+    assert ciphertext, "The Lambda sent no ciphertext to check the logs for."
+    for secret in (GITHUB_TOKEN, REGISTRATION_TOKEN, ciphertext):
+        assert secret not in caplog.text
+        assert secret not in raised
+    # Nor any line of the ciphertext as a base64 tool would wrap it.
+    for line in re.findall(".{1,64}", ciphertext):
+        assert line not in caplog.text
+
+
 INSTANCE_ID = "i-0123456789abcdef0"
 ASG_NAME = "actions-runner-asg"
 
@@ -244,7 +289,7 @@ def _mock_asg(module: ModuleType, monkeypatch) -> mock.MagicMock:
     )
     asg_class = mock.MagicMock()
     monkeypatch.setattr(module, "ASG", asg_class)
-    monkeypatch.setattr(module, "_handle_registration_hook", mock.MagicMock())
+    monkeypatch.setattr(module, "RegistrationHook", mock.MagicMock())
     monkeypatch.setattr(module, "_handle_bootstrap_hook", mock.MagicMock())
     return asg_class
 
@@ -327,7 +372,7 @@ def test_registration_abandons_without_token(
     asg_class.return_value.complete_lifecycle_action.assert_called_once_with(
         hook_name="registration", result="ABANDON", instance_id=INSTANCE_ID
     )
-    module._handle_registration_hook.assert_not_called()
+    module.RegistrationHook.assert_not_called()
 
 
 def test_bootstrap_leaves_its_action_without_token(core_mocks, monkeypatch):
@@ -348,3 +393,698 @@ def test_bootstrap_leaves_its_action_without_token(core_mocks, monkeypatch):
 
     asg_class.assert_not_called()
     module._handle_bootstrap_hook.assert_not_called()
+
+
+# --- The registration token delivery (SEC-46, slice 3) ---------------------------------------
+
+ACCOUNT_ID = "123456789012"
+REGION = "us-west-2"
+FUNCTION_ARN = f"arn:aws:lambda:{REGION}:{ACCOUNT_ID}:function:{ASG_NAME}_registration"
+REGISTRATION_TOKEN_SECRET_PREFIX = "GH-reg-token-AbCdEf"
+# What GitHub's registration-token endpoint returns, as the Lambda mints it.
+REGISTRATION_TOKEN = "AABBCCDDEEFFGGHHIIJJKKLLMMNNO"
+# The protocol's two commands, told apart by what only each of them runs.
+KEY_REQUEST_MARK = "openssl genpkey"
+DELIVERY_MARK = "base64 -d"
+CIPHERTEXT_IN_COMMAND = re.compile(r"printf '%s' '?(?P<b64>[A-Za-z0-9+/]+={0,2})'?")
+# The exit code of either command when the instance has the marker (infrahouse-core's protocol).
+EXIT_REGISTERED = 3
+
+
+class IdentitySigner:
+    """
+    A key and its self-signed certificate, standing in for AWS's instance identity key for a region.
+
+    :param common_name: The certificate's subject.
+    """
+
+    def __init__(self, common_name: str = "Test instance identity signer"):
+        self._key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+        start = datetime.now(timezone.utc) - timedelta(days=1)
+        self._certificate = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(self._key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(start)
+            .not_valid_after(start + timedelta(days=30))
+            .sign(self._key, hashes.SHA256())
+        )
+
+    @property
+    def certificates(self) -> InstanceIdentityCertificates:
+        """
+        :return: A certificate bundle with this signer's certificate for ``REGION`` only.
+        """
+        pem = self._certificate.public_bytes(serialization.Encoding.PEM).decode()
+        return InstanceIdentityCertificates({REGION: pem})
+
+    def sign(self, document: bytes) -> bytes:
+        """
+        Sign a document as AWS signs an identity document: a PKCS#7 SignedData with the document in it.
+
+        :param document: The document.
+        :return: The signature's DER.
+        """
+        return (
+            pkcs7.PKCS7SignatureBuilder()
+            .set_data(document)
+            .add_signer(self._certificate, self._key, hashes.SHA256())
+            .sign(serialization.Encoding.DER, [pkcs7.PKCS7Options.Binary])
+        )
+
+    @staticmethod
+    def document(
+        instance_id: str = INSTANCE_ID,
+        account_id: str = ACCOUNT_ID,
+        region: str = REGION,
+    ) -> bytes:
+        """
+        :return: An instance identity document laid out as IMDS returns it.
+        """
+        return json.dumps(
+            {
+                "accountId": account_id,
+                "availabilityZone": f"{region}a",
+                "imageId": "ami-0123456789abcdef0",
+                "instanceId": instance_id,
+                "instanceType": "t3a.small",
+                "pendingTime": "2026-11-29T00:00:00Z",
+                "privateIp": "10.1.2.3",
+                "region": region,
+                "version": "2017-09-30",
+            },
+            indent=2,
+        ).encode()
+
+
+class FakeRunnerInstance:
+    """
+    A new runner instance as the registration Lambda sees it: its Auto Scaling state, and the instance's side of the
+    protocol's two SSM commands.
+
+    The key request answers with a key the instance makes and an identity document the signer signs. The delivery
+    takes the ciphertext out of the command and decrypts it with that key, as the instance's receiver would. Every
+    step goes to ``events``, in order.
+
+    :param events: Where to record what happens.
+    :param signer: Who signs the identity document.
+    :param lifecycle_state: The Auto Scaling lifecycle state.
+    """
+
+    def __init__(
+        self,
+        events: List[tuple],
+        signer: IdentitySigner,
+        lifecycle_state: str = "Pending:Wait",
+    ):
+        self.instance_id = INSTANCE_ID
+        self.asg_name = ASG_NAME
+        self.state = lifecycle_state
+        self.document = signer.document()
+        # What the key request and the delivery return instead of doing their work: an exception to raise, or
+        # (exit code, stdout, stderr).
+        self.key_request_outcome = None
+        self.delivery_outcome = None
+        self.ciphertext_b64: Optional[str] = None
+        self.decrypted_token: Optional[str] = None
+        self._events = events
+        self._signer = signer
+        self._key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    @property
+    def lifecycle_state(self) -> str:
+        """
+        :return: The Auto Scaling lifecycle state, as ``ASGInstance.lifecycle_state`` reads it.
+        """
+        self._events.append(("lifecycle_state", self.state))
+        return self.state
+
+    def execute_command(
+        self, command: str, send_timeout: int = 600, execution_timeout: int = 60
+    ) -> Tuple[int, str, str]:
+        """
+        Run one of the protocol's commands, as ``EC2Instance.execute_command()`` does over SSM.
+
+        :param command: The script.
+        :param send_timeout: How long to try to send it.
+        :param execution_timeout: How long to wait for it.
+        :return: The exit code, the standard output and the standard error.
+        """
+        if KEY_REQUEST_MARK in command:
+            self._events.append(("key_request", send_timeout))
+            return self._outcome(self.key_request_outcome) or self._key_reply()
+        if DELIVERY_MARK in command:
+            self._events.append(("deliver", send_timeout))
+            self.ciphertext_b64 = CIPHERTEXT_IN_COMMAND.search(command).group("b64")
+            outcome = self._outcome(self.delivery_outcome)
+            if outcome:
+                return outcome
+            self.decrypted_token = self._key.decrypt(
+                base64.b64decode(self.ciphertext_b64),
+                padding.OAEP(
+                    mgf=padding.MGF1(algorithm=hashes.SHA256()),
+                    algorithm=hashes.SHA256(),
+                    label=None,
+                ),
+            ).decode()
+            return 0, "", ""
+        raise AssertionError("The Lambda sent a command that isn't the protocol's.")
+
+    def _key_reply(self) -> Tuple[int, str, str]:
+        """
+        :return: The key request's reply: the public key, the document and its signature, base64.
+        """
+        public_key = self._key.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        fields = {
+            "key": public_key,
+            "document": self.document,
+            "rsa2048": self._signer.sign(self.document),
+        }
+        reply = "".join(
+            f"{name}={base64.b64encode(value).decode()}\n"
+            for name, value in fields.items()
+        )
+        return 0, reply, ""
+
+    @staticmethod
+    def _outcome(outcome) -> Optional[Tuple[int, str, str]]:
+        """
+        :return: The planned outcome, or ``None`` to run the command; raises it if it's an exception.
+        """
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+class FakeGitHubActions:
+    """
+    The organization's runners as the registration Lambda sees them, recording every call to ``events``.
+
+    :param events: Where to record what happens.
+    :param listed: What each ``find_runner_by_label()`` call answers, in order: True when GitHub lists the runner,
+        or an exception to raise. The last answer repeats.
+    """
+
+    def __init__(self, events: List[tuple], listed: List = None):
+        self.mint_error: Optional[BaseException] = None
+        self._events = events
+        self._listed = list(listed or [False])
+
+    @property
+    def registration_token(self) -> str:
+        """
+        :return: A new registration token, as ``GitHubActions.registration_token`` mints it.
+        """
+        self._events.append(("mint",))
+        if self.mint_error:
+            raise self.mint_error
+        return REGISTRATION_TOKEN
+
+    def ensure_registration_token(
+        self, registration_token_secret: str, present: bool = True
+    ) -> None:
+        """
+        Record a call of ``GitHubActions.ensure_registration_token()``.
+        """
+        self._events.append(("ensure_secret", registration_token_secret, present))
+
+    def find_runner_by_label(self, label: str) -> Optional[SimpleNamespace]:
+        """
+        :return: A runner when GitHub lists it, else ``None``.
+        """
+        self._events.append(("find_runner", label))
+        answer = self._listed.pop(0) if len(self._listed) > 1 else self._listed[0]
+        if isinstance(answer, BaseException):
+            raise answer
+        return SimpleNamespace(name=f"runner-{INSTANCE_ID}") if answer else None
+
+
+class FakeContext:
+    """
+    The Lambda context: the function's ARN and the time left.
+
+    :param remaining_seconds: The time left in the invocation.
+    :param function_arn: The function's ARN.
+    """
+
+    def __init__(self, remaining_seconds: int = 880, function_arn: str = FUNCTION_ARN):
+        self.invoked_function_arn = function_arn
+        self._remaining_seconds = remaining_seconds
+
+    def get_remaining_time_in_millis(self) -> int:
+        """
+        :return: The time left, in milliseconds.
+        """
+        return self._remaining_seconds * 1000
+
+
+@pytest.fixture(scope="module")
+def identity_signer() -> IdentitySigner:
+    """
+    :return: The test's stand-in for AWS's identity key in ``REGION``.
+    """
+    return IdentitySigner()
+
+
+@pytest.fixture
+def registration(core_mocks, identity_signer, monkeypatch) -> SimpleNamespace:
+    """
+    The registration Lambda, with a fake instance, a fake GitHub and a mock ASG, all recording to one list of events.
+
+    :return: ``module``, ``events``, ``instance``, ``gha``, ``asg`` (the ASG mock) and ``run(context=None,
+        event=None)``, which invokes the handler.
+    """
+    module = _load_lambda("runner_registration", ENVIRONMENTS["kms"], monkeypatch)
+    monkeypatch.setenv("GITHUB_ORG_NAME", GITHUB_ORG_NAME)
+    monkeypatch.setenv(
+        "REGISTRATION_TOKEN_SECRET_PREFIX", REGISTRATION_TOKEN_SECRET_PREFIX
+    )
+    events: List[tuple] = []
+    instance = FakeRunnerInstance(events, identity_signer)
+    gha = FakeGitHubActions(events)
+
+    def new_asg_instance(**kwargs) -> FakeRunnerInstance:
+        events.append(("ASGInstance", kwargs["instance_id"]))
+        return instance
+
+    asg = mock.MagicMock()
+    asg.record_lifecycle_action_heartbeat.side_effect = lambda **kwargs: events.append(
+        ("heartbeat", kwargs["hook_name"], kwargs["instance_id"])
+    )
+    asg.complete_lifecycle_action.side_effect = lambda **kwargs: events.append(
+        ("complete", kwargs["result"], kwargs["hook_name"], kwargs["instance_id"])
+    )
+    monkeypatch.setattr(module, "ASGInstance", new_asg_instance)
+    monkeypatch.setattr(module, "ASG", mock.MagicMock(return_value=asg))
+    monkeypatch.setattr(module, "GitHubActions", mock.MagicMock(return_value=gha))
+    monkeypatch.setattr(module, "_certificates", identity_signer.certificates)
+
+    def run(context: Optional[FakeContext] = None, event: Optional[dict] = None):
+        return module.lambda_handler(
+            event or _lifecycle_event("registration"), context or FakeContext()
+        )
+
+    return SimpleNamespace(
+        module=module, events=events, instance=instance, gha=gha, asg=asg, run=run
+    )
+
+
+def _names(events: List[tuple]) -> List[str]:
+    """
+    :return: The events' names, in order.
+    """
+    return [event[0] for event in events]
+
+
+def _completions(events: List[tuple]) -> List[str]:
+    """
+    :return: The results the lifecycle action was completed with, in order.
+    """
+    return [event[1] for event in events if event[0] == "complete"]
+
+
+def test_registration_delivers_in_order(registration):
+    """
+    An instance GitHub doesn't list gets its token over SSM: the key request, the heartbeat, the lifecycle state read
+    again, GitHub checked again, the token minted, delivered and the action completed with CONTINUE, in that order.
+    """
+    registration.run()
+
+    label = f"instance_id:{INSTANCE_ID}"
+    assert registration.events == [
+        ("ASGInstance", INSTANCE_ID),
+        ("find_runner", label),
+        ("key_request", 240),
+        ("heartbeat", "registration", INSTANCE_ID),
+        # A new ASGInstance, so the state isn't the cached one from before the key request.
+        ("ASGInstance", INSTANCE_ID),
+        ("lifecycle_state", "Pending:Wait"),
+        ("find_runner", label),
+        ("mint",),
+        ("deliver", 60),
+        ("complete", "CONTINUE", "registration", INSTANCE_ID),
+    ]
+    # The instance decrypts what it got to the token GitHub minted.
+    assert registration.instance.decrypted_token == REGISTRATION_TOKEN
+
+
+def test_registration_delivers_into_the_warm_pool(registration):
+    """An instance launching into the warm pool registers before it hibernates, so it gets its token too."""
+    registration.instance.state = "Warmed:Pending:Wait"
+
+    registration.run()
+
+    assert ("lifecycle_state", "Warmed:Pending:Wait") in registration.events
+    assert registration.instance.decrypted_token == REGISTRATION_TOKEN
+    assert _completions(registration.events) == ["CONTINUE"]
+
+
+def test_registration_creates_no_secret(registration):
+    """The token is delivered over SSM only: nothing creates a secret or touches Secrets Manager."""
+    with mock.patch(
+        "infrahouse_core.aws.secretsmanager.Secret"
+    ) as secret, mock.patch.object(registration.module._session, "client") as client:
+        registration.run()
+
+    secret.assert_not_called()
+    client.assert_not_called()
+    assert "ensure_secret" not in _names(registration.events)
+
+
+def test_listed_runner_gets_no_delivery(registration):
+    """
+    An instance GitHub lists, back from the warm pool, gets no SSM command: the action is completed with CONTINUE,
+    then a secret an older module version left for it is removed.
+    """
+    registration.gha._listed = [True]
+
+    registration.run()
+
+    assert registration.events == [
+        ("ASGInstance", INSTANCE_ID),
+        ("find_runner", f"instance_id:{INSTANCE_ID}"),
+        ("complete", "CONTINUE", "registration", INSTANCE_ID),
+        (
+            "ensure_secret",
+            f"{REGISTRATION_TOKEN_SECRET_PREFIX}-{INSTANCE_ID}",
+            False,
+        ),
+    ]
+    assert registration.instance.ciphertext_b64 is None
+
+
+def test_leftover_secret_failure_doesnt_hold_the_instance(registration):
+    """
+    A failed delete of a leftover secret raises, so the alarm fires, but only after the instance's action is
+    completed with CONTINUE: the cleanup can't abandon a runner that is registered.
+    """
+    registration.gha._listed = [True]
+    error = ClientError(
+        {"Error": {"Code": "AccessDeniedException", "Message": "Denied."}},
+        "DeleteSecret",
+    )
+    with mock.patch.object(
+        registration.gha, "ensure_registration_token", side_effect=error
+    ):
+        with pytest.raises(ClientError):
+            registration.run()
+
+    assert _completions(registration.events) == ["CONTINUE"]
+
+
+@pytest.mark.parametrize(
+    "remaining_seconds, send_timeout",
+    [(880, 240), (360, 240), (300, 180), (150, 30)],
+    ids=["default-timeout", "just-enough", "less", "the-least"],
+)
+def test_key_request_send_timeout_comes_from_remaining_time(
+    registration, remaining_seconds, send_timeout
+):
+    """The key request waits for the SSM agent min(240, remaining - 120) seconds."""
+    registration.run(FakeContext(remaining_seconds=remaining_seconds))
+
+    assert ("key_request", send_timeout) in registration.events
+    assert _completions(registration.events) == ["CONTINUE"]
+
+
+def test_too_little_time_left_abandons_at_once(registration):
+    """
+    With less than 30 seconds to wait for the SSM agent, the Lambda sends nothing, mints nothing, abandons the
+    instance and raises.
+    """
+    with pytest.raises(TimeoutError, match="allowed_drain_time"):
+        registration.run(FakeContext(remaining_seconds=149))
+
+    names = _names(registration.events)
+    assert "key_request" not in names
+    assert "mint" not in names
+    assert _completions(registration.events) == ["ABANDON"]
+
+
+def _client_error(operation: str) -> ClientError:
+    """
+    :return: An AWS error of an operation.
+    """
+    return ClientError(
+        {"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded."}},
+        operation,
+    )
+
+
+class _Failure:
+    """
+    One way the registration can fail: how to set it up, what it raises, and the last step that ran.
+
+    :param name: The test id.
+    :param setup: Sets the failure up on the ``registration`` fixture.
+    :param raises: The exception type the handler raises.
+    :param last_step: The last event before the failure.
+    """
+
+    def __init__(self, name: str, setup, raises: type, last_step: str):
+        self.name = name
+        self.setup = setup
+        self.raises = raises
+        self.last_step = last_step
+
+
+def _set_instance(attribute: str, value):
+    return lambda registration: setattr(registration.instance, attribute, value)
+
+
+def _forged_document(registration) -> None:
+    """A reply whose signed document names another instance: what a job on another runner could forge."""
+    registration.instance.document = IdentitySigner.document(
+        instance_id="i-0fedcba9876543210"
+    )
+
+
+def _unsigned_document(registration) -> None:
+    """A reply signed by someone other than AWS."""
+    registration.instance._signer = IdentitySigner("Not AWS")
+
+
+def _in_service_on_reread(registration) -> None:
+    """The instance is InService by the time the state is read again."""
+    original = registration.asg.record_lifecycle_action_heartbeat.side_effect
+
+    def heartbeat(**kwargs):
+        original(**kwargs)
+        registration.instance.state = "InService"
+
+    registration.asg.record_lifecycle_action_heartbeat.side_effect = heartbeat
+
+
+def _heartbeat_fails(registration) -> None:
+    def heartbeat(**kwargs):
+        registration.events.append(("heartbeat", kwargs["hook_name"]))
+        raise _client_error("RecordLifecycleActionHeartbeat")
+
+    registration.asg.record_lifecycle_action_heartbeat.side_effect = heartbeat
+
+
+def _mint_fails(registration) -> None:
+    registration.gha.mint_error = requests.HTTPError(
+        "422 Client Error: Unprocessable Entity"
+    )
+
+
+REGISTRATION_FAILURES = [
+    _Failure(
+        "ssm-agent-never-online",
+        _set_instance(
+            "key_request_outcome", TimeoutError("Executing timed out after 240 seconds")
+        ),
+        TimeoutError,
+        "key_request",
+    ),
+    _Failure(
+        "instance-terminated",
+        _set_instance(
+            "key_request_outcome",
+            RuntimeError(f"Instance {INSTANCE_ID} is terminated"),
+        ),
+        RuntimeError,
+        "key_request",
+    ),
+    _Failure(
+        "send-command-error",
+        _set_instance("key_request_outcome", _client_error("SendCommand")),
+        ClientError,
+        "key_request",
+    ),
+    _Failure(
+        "key-request-exit-1",
+        _set_instance("key_request_outcome", (1, "", "openssl: error")),
+        IHTokenDeliveryFailed,
+        "key_request",
+    ),
+    _Failure(
+        "key-request-not-ramfs",
+        _set_instance(
+            "key_request_outcome", (4, "", "/run/gha-registration is tmpfs.")
+        ),
+        IHTokenDeliveryFailed,
+        "key_request",
+    ),
+    _Failure(
+        "marker-on-unlisted-runner",
+        _set_instance("key_request_outcome", (EXIT_REGISTERED, "", "registered")),
+        IHAlreadyRegistered,
+        "key_request",
+    ),
+    _Failure(
+        "malformed-reply",
+        _set_instance("key_request_outcome", (0, "key=not base64!\n", "")),
+        IHTokenDeliveryRejected,
+        "key_request",
+    ),
+    _Failure(
+        "forged-instance-id", _forged_document, IHTokenDeliveryRejected, "key_request"
+    ),
+    _Failure(
+        "not-signed-by-aws", _unsigned_document, IHTokenDeliveryRejected, "key_request"
+    ),
+    _Failure("heartbeat-fails", _heartbeat_fails, ClientError, "heartbeat"),
+    _Failure(
+        "in-service-on-reread",
+        _in_service_on_reread,
+        IHTokenDeliveryRejected,
+        "lifecycle_state",
+    ),
+    _Failure("mint-fails", _mint_fails, requests.HTTPError, "mint"),
+    _Failure(
+        "delivery-exit-1",
+        _set_instance("delivery_outcome", (1, "", "flock: timeout")),
+        IHTokenDeliveryFailed,
+        "deliver",
+    ),
+    _Failure(
+        "delivery-times-out",
+        _set_instance(
+            "delivery_outcome", TimeoutError("Executing timed out after 60 seconds")
+        ),
+        TimeoutError,
+        "deliver",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    REGISTRATION_FAILURES,
+    ids=[failure.name for failure in REGISTRATION_FAILURES],
+)
+def test_registration_failure_abandons_and_raises(registration, failure):
+    """
+    Any failure of the delivery completes the action with ABANDON, after GitHub is checked again and doesn't list
+    the runner, and then raises, so the invocation fails and the error alarm fires. A failure before the token is
+    minted mints none.
+    """
+    failure.setup(registration)
+
+    with pytest.raises(failure.raises):
+        registration.run()
+
+    names = _names(registration.events)
+    failed_at = len(names) - 1 - names[::-1].index(failure.last_step)
+    # After the failure: GitHub checked again, then ABANDON, and nothing else.
+    assert names[failed_at + 1 :] == ["find_runner", "complete"]
+    assert _completions(registration.events) == ["ABANDON"]
+    if failure.last_step not in ("mint", "deliver"):
+        assert "mint" not in names
+        assert registration.instance.ciphertext_b64 is None
+    assert registration.instance.decrypted_token is None
+
+
+def test_wrong_account_from_context_gets_no_token(registration):
+    """
+    The account and region the document must name come from the Lambda's own ARN: a document from another account
+    gets no token.
+    """
+    other_account_arn = FUNCTION_ARN.replace(ACCOUNT_ID, "210987654321")
+
+    with pytest.raises(IHTokenDeliveryRejected):
+        registration.run(FakeContext(function_arn=other_account_arn))
+
+    assert "mint" not in _names(registration.events)
+    assert _completions(registration.events) == ["ABANDON"]
+
+
+@pytest.mark.parametrize(
+    "key_request_outcome, delivery_outcome, listed, raises, last_step",
+    [
+        # The other invocation's runner registered before this one's key request.
+        (
+            (EXIT_REGISTERED, "", "registered"),
+            None,
+            [False, True],
+            IHAlreadyRegistered,
+            "key_request",
+        ),
+        # ... between this one's key request and its second GitHub check.
+        (None, None, [False, True], IHTokenDeliveryRejected, "find_runner"),
+        # ... between the second GitHub check and this one's delivery.
+        (
+            None,
+            (EXIT_REGISTERED, "", "registered"),
+            [False, False, True],
+            IHAlreadyRegistered,
+            "deliver",
+        ),
+    ],
+    ids=["marker-on-key-request", "listed-on-second-check", "marker-on-delivery"],
+)
+def test_duplicate_invocation_leaves_the_action(
+    registration, key_request_outcome, delivery_outcome, listed, raises, last_step
+):
+    """
+    EventBridge delivers at least once. A duplicate invocation that fails because another one delivered and the
+    runner registered finds the runner on GitHub when it checks again: it completes nothing, leaving the action to
+    the invocation that delivered, and raises.
+    """
+    registration.instance.key_request_outcome = key_request_outcome
+    registration.instance.delivery_outcome = delivery_outcome
+    registration.gha._listed = listed
+
+    with pytest.raises(raises):
+        registration.run()
+
+    names = _names(registration.events)
+    assert last_step in names
+    assert names[-1] == "find_runner"
+    assert _completions(registration.events) == []
+    assert registration.instance.decrypted_token is None
+
+
+def test_github_recheck_failure_still_abandons(registration):
+    """When GitHub can't be checked again after a failure, the instance is abandoned and the Lambda raises."""
+    registration.instance.key_request_outcome = (1, "", "openssl: error")
+    registration.gha._listed = [False, requests.ConnectionError("GitHub is down")]
+
+    with pytest.raises(requests.ConnectionError):
+        registration.run()
+
+    assert _completions(registration.events) == ["ABANDON"]
+
+
+def test_first_github_check_failure_abandons(registration):
+    """A GitHub error before anything is sent abandons the instance and raises; no SSM command is sent."""
+    registration.gha._listed = [requests.HTTPError("502 Server Error: Bad Gateway")]
+
+    with pytest.raises(requests.HTTPError):
+        registration.run()
+
+    assert "key_request" not in _names(registration.events)
+    assert _completions(registration.events) == ["ABANDON"]
+
+
+def test_handler_returns_nothing(registration):
+    """The handler's return value can't carry the token or the ciphertext."""
+    assert registration.run() is None
