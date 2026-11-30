@@ -40,7 +40,9 @@ token to the new instance over SSM, encrypted to a key the instance makes for th
   `ec2:DescribeInstances`, `autoscaling:DescribeAutoScalingInstances` and `SetInstanceProtection` on its ASG, which
   `gha_prerun.sh` and `gha_postrun.sh` use.
 - Registration Lambda: loses `CreateSecret` and `PutSecretValue`; keeps `DescribeSecret` and `DeleteSecret` on
-  `${prefix}-*` for the leftover cleanup above (design note, section 6).
+  `${prefix}-*` for the leftover cleanup above (design note, section 6). Gains
+  `autoscaling:DescribeAutoScalingInstances` (resource `*`, as every Describe action), for the fresh lifecycle state
+  before the delivery: the second integration run found it missing.
 - Deregistration Lambda: unchanged; its safety-net delete stays until 7.0.0.
 
 ## Facts, inputs, outputs
