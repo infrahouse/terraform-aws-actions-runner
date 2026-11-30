@@ -57,7 +57,11 @@ module "userdata" {
       ],
       var.extra_labels
     )
-    registration_token_secret_prefix : local.registration_token_secret_prefix
+    # SEC-46: the registration Lambda delivers the registration token over SSM, encrypted to a key the
+    # instance makes for that delivery, and Puppet registers with it (puppet-code's
+    # profile::github_runner::register). The fact registration_token_secret_prefix, which pointed Puppet at
+    # a secret with the token, is no longer set: the instance role can't read such a secret any more.
+    registration_token_delivery : "ssm"
     bootstrap_hookname : local.bootstrap_hookname
     deregistration_hookname : local.deregistration_hookname
     # Also what makes replacing the instance role roll the runners: the instance profile keeps its

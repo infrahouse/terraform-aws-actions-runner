@@ -84,12 +84,12 @@ data "aws_iam_policy_document" "runner_registration_permissions" {
       }
     }
   }
+  # The Lambda creates no registration-token secret (SEC-46): it delivers the token over SSM. It deletes
+  # the secret an earlier version of the module left for an instance that comes back from the warm pool.
   statement {
     actions = [
-      "secretsmanager:CreateSecret",
       "secretsmanager:DeleteSecret",
       "secretsmanager:DescribeSecret",
-      "secretsmanager:PutSecretValue",
     ]
     resources = [
       join(
