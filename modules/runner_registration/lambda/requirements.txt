@@ -1,4 +1,6 @@
-infrahouse-core ~= 1.5
+# 1.5.1: the delivery commands hand their scripts to bash; 1.5.0's failed under the SSM agent's sh
+# (infrahouse/infrahouse-core#164).
+infrahouse-core ~= 1.5, >= 1.5.1
 
 # Security floor for a transitive dependency (pulled in via infrahouse-core ->
 # PyGithub -> PyJWT). cryptography wheels < 48.0.1 statically link a vulnerable
