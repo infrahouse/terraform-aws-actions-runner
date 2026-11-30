@@ -1,6 +1,6 @@
 import logging
 from os import environ
-from typing import Optional
+from typing import Any, Optional, Tuple
 
 from infrahouse_core.github import (
     GitHubActions,
@@ -15,7 +15,12 @@ from botocore.exceptions import ClientError, BotoCoreError
 from infrahouse_core.aws import get_secret
 from infrahouse_core.aws.asg import ASG
 from infrahouse_core.aws.asg_instance import ASGInstance
+from infrahouse_core.aws.instance_identity import InstanceIdentityCertificates
 from infrahouse_core.exceptions import IHCoreException
+from infrahouse_core.registration_token_delivery import (
+    IHTokenDeliveryRejected,
+    RegistrationTokenSender,
+)
 import boto3
 from github import GithubException
 import requests
@@ -29,6 +34,10 @@ LOG.setLevel(level=logging.INFO)
 # AWS clients share a single credential chain and endpoint cache.
 _session = boto3.Session()
 _secretsmanager = _session.client("secretsmanager")
+# AWS's certificates for instance identity documents, from infrahouse-core's bundle: parsed once per
+# execution environment. The registration hook verifies a new instance's identity with them before it
+# gives the instance a registration token (SEC-46).
+_certificates = InstanceIdentityCertificates()
 
 HOOK_REGISTRATION = "registration"
 HOOK_BOOTSTRAP = "bootstrap"
@@ -51,6 +60,240 @@ GITHUB_TOKEN_ERRORS = (
     RuntimeError,
     TimeoutError,
 )
+
+# The registration token goes to a new instance over SSM (SEC-46). The key request waits for the
+# instance's SSM agent, which may not be online yet when the hook fires, for up to this many seconds...
+KEY_REQUEST_SEND_TIMEOUT = 240
+# ... and leaves this much of the invocation for the rest: running the key request, the heartbeat, the
+# checks, minting the token, the delivery and completing the action.
+DELIVERY_RESERVE_SECONDS = 120
+# Less time than this to wait for the SSM agent fails at once, with ABANDON, instead of waiting for
+# an agent that a shorter wait won't see online.
+MIN_KEY_REQUEST_SEND_TIMEOUT = 30
+
+# What the registration of an instance can raise: a delivery step refused or failed
+# (IHTokenDelivery*, an IHCoreException), an SSM, Auto Scaling or Secrets Manager error, a GitHub
+# error or an unexpected GitHub response (ValueError), an instance that is gone (RuntimeError), or a
+# timeout. Each completes the action with ABANDON (unless GitHub lists the runner) and is re-raised.
+REGISTRATION_ERRORS = (
+    IHCoreException,
+    ClientError,
+    BotoCoreError,
+    GithubException,
+    requests.RequestException,
+    RuntimeError,
+    TimeoutError,
+    ValueError,
+)
+
+
+class RegistrationHook:
+    """
+    Complete the registration lifecycle action of one instance (SEC-46).
+
+    An instance GitHub doesn't list yet gets its registration token over SSM, through infrahouse-core's
+    :class:`RegistrationTokenSender`: the instance makes a key for the delivery, the sender verifies the
+    instance's identity document signed by AWS, and the token is encrypted to that key. The token is
+    minted only after the key request, the heartbeat, a check that the instance is still waiting in a
+    launch hook and a second look at GitHub. It exists only in memory, and no secret is created.
+
+    An instance GitHub lists is back from the warm pool and registered: it gets nothing, and its action
+    is completed with ``CONTINUE``.
+
+    Any failure completes the action with ``ABANDON``, unless GitHub lists the runner by then: another
+    invocation for the same action (EventBridge delivers at least once) delivered the token, the runner
+    registered, and that invocation completes the action. Either way, the error is re-raised, so the
+    invocation fails and the function's error alarm fires.
+
+    :param asg_instance: The instance the action is for.
+    :param hook_name: The lifecycle hook's name.
+    :param gha: The organization's runners on GitHub.
+    :param context: The Lambda context: the time left, and the function's ARN, which gives the account
+        and the region the instance must be in.
+    :param secret_prefix: The name prefix of the registration-token secrets that module versions before
+        this one created.
+    :param session: The boto3 session for the AWS clients.
+    :param certificates: AWS's certificates for instance identity documents.
+    """
+
+    def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        asg_instance: ASGInstance,
+        hook_name: str,
+        gha: GitHubActions,
+        context: Any,
+        secret_prefix: str,
+        session: boto3.Session,
+        certificates: InstanceIdentityCertificates,
+    ):
+        self._asg_instance = asg_instance
+        self._hook_name = hook_name
+        self._gha = gha
+        self._context = context
+        self._secret_prefix = secret_prefix
+        self._session = session
+        self._certificates = certificates
+        self._account_id, self._region = self._account_and_region(
+            context.invoked_function_arn
+        )
+        self._asg = ASG(asg_name=asg_instance.asg_name, session=session)
+
+    # --- Public methods ---
+
+    def handle(self) -> None:
+        """
+        Deliver the registration token if the instance needs it, and complete the lifecycle action.
+
+        :raises Exception: One of ``REGISTRATION_ERRORS``, after the action is completed with ``ABANDON``
+            or left to the invocation that delivered.
+        """
+        listed = False
+        try:
+            listed = self._runner_is_listed()
+            if listed:
+                LOG.info(
+                    "GitHub lists the runner of %s: it is registered and gets no token.",
+                    self._instance_id,
+                )
+            else:
+                self._deliver_token()
+            self._complete_action("CONTINUE")
+        except REGISTRATION_ERRORS as err:
+            LOG.error("The registration of %s failed: %s", self._instance_id, err)
+            self._abandon_unless_listed()
+            raise
+
+        if listed:
+            # After the action is complete, so that a failed delete can't hold up a registered runner.
+            self._remove_leftover_secret()
+
+    # --- Protected properties ---
+
+    @property
+    def _instance_id(self) -> str:
+        """
+        :return: The ID of the instance the action is for.
+        """
+        return self._asg_instance.instance_id
+
+    # --- Protected methods ---
+
+    def _abandon_unless_listed(self) -> None:
+        """
+        Complete the action with ``ABANDON``, unless GitHub lists the runner now.
+
+        If GitHub can't be checked, the action is abandoned too, and that error propagates.
+        """
+        listed = False
+        try:
+            listed = self._runner_is_listed()
+        finally:
+            if listed:
+                LOG.warning(
+                    "GitHub lists the runner of %s now: another invocation delivered its token. "
+                    "Leaving lifecycle hook %s to that invocation.",
+                    self._instance_id,
+                    self._hook_name,
+                )
+            else:
+                self._complete_action("ABANDON")
+
+    def _complete_action(self, result: str) -> None:
+        """
+        Complete the instance's lifecycle action.
+
+        :param result: ``CONTINUE`` or ``ABANDON``.
+        """
+        self._asg.complete_lifecycle_action(
+            hook_name=self._hook_name, result=result, instance_id=self._instance_id
+        )
+        LOG.info(
+            "Lifecycle hook %s for %s is complete with %s.",
+            self._hook_name,
+            self._instance_id,
+            result,
+        )
+
+    def _deliver_token(self) -> None:
+        """
+        Deliver a new registration token to the instance, in the order the sender requires.
+
+        :raises IHTokenDeliveryRejected: When the instance's reply or state fails a check, or GitHub
+            lists the runner by the time the token would be minted.
+        """
+        sender = RegistrationTokenSender(
+            self._asg_instance,
+            self._account_id,
+            self._region,
+            certificates=self._certificates,
+        )
+        sender.request_key(send_timeout=self._key_request_send_timeout())
+        # The key request may take minutes: reset the hook's heartbeat timeout before the delivery.
+        self._asg.record_lifecycle_action_heartbeat(
+            hook_name=self._hook_name, instance_id=self._instance_id
+        )
+        # A new ASGInstance: the state must be read now, not from a cache made before the key request.
+        sender.ensure_pending_wait(
+            ASGInstance(
+                instance_id=self._instance_id, session=self._session
+            ).lifecycle_state
+        )
+        if self._runner_is_listed():
+            raise IHTokenDeliveryRejected(
+                f"GitHub lists the runner of {self._instance_id} now: it gets no token."
+            )
+        # The token is minted here and lives only in this call.
+        sender.deliver(self._gha.registration_token)
+
+    def _key_request_send_timeout(self) -> int:
+        """
+        :return: How long the key request may wait for the instance's SSM agent, from the time left.
+        :raises TimeoutError: When that's under ``MIN_KEY_REQUEST_SEND_TIMEOUT`` seconds.
+        """
+        remaining = self._context.get_remaining_time_in_millis() // 1000
+        send_timeout = min(
+            KEY_REQUEST_SEND_TIMEOUT, remaining - DELIVERY_RESERVE_SECONDS
+        )
+        if send_timeout < MIN_KEY_REQUEST_SEND_TIMEOUT:
+            raise TimeoutError(
+                f"{remaining} seconds are left to deliver the registration token to {self._instance_id}: "
+                f"too few to wait {MIN_KEY_REQUEST_SEND_TIMEOUT} for its SSM agent and keep "
+                f"{DELIVERY_RESERVE_SECONDS} for the rest. Set allowed_drain_time, the registration "
+                "Lambda's timeout, to 300 or more."
+            )
+        return send_timeout
+
+    def _remove_leftover_secret(self) -> None:
+        """
+        Delete the registration-token secret that a module version before this one created for the
+        instance, if it is there.
+        """
+        self._gha.ensure_registration_token(
+            f"{self._secret_prefix}-{self._instance_id}", present=False
+        )
+
+    def _runner_is_listed(self) -> bool:
+        """
+        :return: Whether GitHub lists a runner with the label ``instance_id:<instance id>``.
+        """
+        return (
+            self._gha.find_runner_by_label(f"instance_id:{self._instance_id}")
+            is not None
+        )
+
+    @staticmethod
+    def _account_and_region(function_arn: str) -> Tuple[str, str]:
+        """
+        Return the account and the region of a Lambda function.
+
+        :param function_arn: The function's ARN, ``arn:<partition>:lambda:<region>:<account>:function:<name>``.
+        :return: The account ID and the region.
+        :raises ValueError: When the ARN isn't a Lambda function's.
+        """
+        parts = function_arn.split(":")
+        if len(parts) < 7 or parts[2] != "lambda" or parts[5] != "function":
+            raise ValueError(f"Not a Lambda function ARN: {function_arn!r}")
+        return parts[4], parts[3]
 
 
 def _build_token_source(secret_type: str) -> Optional[GitHubTokenSource]:
@@ -99,7 +342,8 @@ def lambda_handler(event, context):
 
     This function processes events related to Auto Scaling Group (ASG) instance lifecycle hooks,
     specifically for registration. It retrieves the instance ID and hook name from the event,
-    manages GitHub registration tokens, and completes the lifecycle action for the ASG.
+    delivers a GitHub registration token to a new instance over SSM, and completes the lifecycle
+    action for the ASG.
 
     :param event: The event data containing details about the lifecycle hook and instance.
     :type event: dict
@@ -123,13 +367,21 @@ def lambda_handler(event, context):
 
     if hook_name == HOOK_REGISTRATION:
         """
-        This hook is received either at instance start or when the instance or the
-        instance comes back from hibernation.
+        This hook is received either at instance start or when the instance
+        comes back from hibernation.
 
-        The goal of this lifecycle action is to ensure a registration token
-        is obtained and stored in a secret.
+        A new instance gets its registration token over SSM. An instance back from
+        hibernation is registered already and gets nothing.
         """
-        _handle_registration_hook(asg_instance, hook_name, gha)
+        RegistrationHook(
+            asg_instance,
+            hook_name,
+            gha,
+            context,
+            environ["REGISTRATION_TOKEN_SECRET_PREFIX"],
+            session=_session,
+            certificates=_certificates,
+        ).handle()
 
     elif hook_name == HOOK_BOOTSTRAP:
         """
@@ -175,46 +427,6 @@ def _get_github_token_or_abandon(asg_instance: ASGInstance, hook_name: str) -> s
             instance_id=asg_instance.instance_id,
         )
         raise
-
-
-def _handle_registration_hook(
-    asg_instance: ASGInstance, hook_name: str, gha: GitHubActions
-):
-    asg = ASG(asg_name=asg_instance.asg_name, session=_session)
-    instance_id = asg_instance.instance_id
-    try:
-        registration_token_secret_prefix = environ["REGISTRATION_TOKEN_SECRET_PREFIX"]
-        registration_token_secret = f"{registration_token_secret_prefix}-{instance_id}"
-        # if the instance is already registered, we don't need the token
-        gha.ensure_registration_token(
-            registration_token_secret,
-            present=gha.find_runner_by_label(f"instance_id:{instance_id}") is None,
-        )
-        asg.complete_lifecycle_action(hook_name=hook_name, instance_id=instance_id)
-        LOG.info(
-            f"Lifecycle hook %s for %s is successfully complete.",
-            hook_name,
-            instance_id,
-        )
-
-    except (
-        ClientError,
-        BotoCoreError,
-        GithubException,
-        RuntimeError,
-        TimeoutError,
-    ) as err:
-        LOG.error(err)
-        asg.complete_lifecycle_action(
-            hook_name=hook_name,
-            result="ABANDON",
-            instance_id=instance_id,
-        )
-        LOG.info(
-            f"Lifecycle hook %s for %s is complete with ABANDON result.",
-            hook_name,
-            instance_id,
-        )
 
 
 def _handle_bootstrap_hook(
