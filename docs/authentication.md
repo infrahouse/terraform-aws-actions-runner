@@ -193,7 +193,11 @@ only the organization's self-hosted runners permission, at the level that Lambda
 
 The module grants minimal access to credentials:
 
-- Registration Lambda: read the GitHub credential (or `kms:Sign` with the App's key), write registration tokens
-- Deregistration Lambda: read the GitHub credential (or `kms:Sign` with the App's key), delete registration tokens
+- Registration Lambda: read the GitHub credential (or `kms:Sign` with the App's key), and delete registration-token
+  secrets that a module version before the SSM delivery left. It delivers each new runner's registration token over
+  SSM, encrypted to a key the instance makes for that delivery, and creates no secret.
+- Deregistration Lambda: read the GitHub credential (or `kms:Sign` with the App's key), and delete leftover
+  registration-token secrets
 - Record Metric Lambda: read the GitHub credential (or `kms:Sign` with the App's key)
-- EC2 Instances: Read their own registration token only
+- EC2 Instances: no Secrets Manager access. Any job on a runner can use the instance role, so the role reads neither
+  the GitHub credential nor any registration token

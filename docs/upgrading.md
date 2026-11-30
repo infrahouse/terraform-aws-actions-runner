@@ -4,6 +4,92 @@ What each release that needs your attention changes, and what to do about it, ne
 [Changelog](changelog.md) lists every change from 3.1.0 on; [Earlier releases](#earlier-releases) covers the notes from
 before it.
 
+## Upgrading past 6.1.1 (registration token over SSM)
+
+Up to 6.1.1, the registration Lambda put each new runner's registration token in a Secrets Manager secret,
+`<registration_token_secret_prefix>-<instance id>`, and the instance role could read and delete every secret with that
+prefix. Any job on a runner can use the instance role, and a pending token registers a runner in the organization for
+an hour, so any job could register a rogue runner. The next release delivers the token over SSM instead, and the
+instance role loses both grants
+([SEC-46](https://linear.app/infrahouse/issue/SEC-46/runner-pools-sign-the-github-app-jwt-in-kms-and-keep-jobs-off-the)).
+
+**If your pool runs its own Puppet code** (`puppet_root_directory`, `puppet_module_path` or `puppet_manifest`),
+that code must implement the delivery below **before you upgrade**. Otherwise new runners stop registering: they get
+no secret, and their role can't read one. There is no input that keeps the old way.
+
+### What changes
+
+- The registration Lambda creates no secret. For a new instance it runs two `AWS-RunShellScript` commands, as root:
+  1. **The key request.** Under the lock `/run/gha-registration.lock`, it mounts a `ramfs` at
+     `/run/gha-registration` (ramfs pages are never swapped), makes an RSA key there, `key.pem`, mode 0600, and
+     prints the public key with the instance identity document and AWS's signature of it, from IMDSv2.
+  2. **The delivery.** The Lambda checks the signature against AWS's certificate for the region, that the document
+     names the instance, the account and the region, that the instance is still `Pending:Wait` or
+     `Warmed:Pending:Wait`, and that GitHub doesn't list its runner yet. Only then does it mint the token, encrypt it
+     to that key with RSA-OAEP (SHA-256, MGF1 SHA-256) and write the ciphertext to `/run/gha-registration/token.enc`,
+     under the same lock.
+
+  Both commands refuse to run when the marker `/run/gha-registration/registered` exists, or when the directory isn't
+  a ramfs. Command history and the SSM agent's files hold only the public key and the ciphertext.
+- The instances get the Puppet fact `registration_token_delivery = "ssm"`, and no longer get
+  `registration_token_secret_prefix`.
+- The instance role loses `secretsmanager:GetSecretValue` and `secretsmanager:DeleteSecret`. The registration
+  Lambda's role loses `secretsmanager:CreateSecret` and `PutSecretValue`.
+- An instance that comes back from the warm pool is registered already: it gets nothing, as before.
+- No input or output is removed. The `registration_token_secret_prefix` output is deprecated: the Lambdas still delete
+  secrets with that prefix that an earlier version left, and it goes in a major release.
+- `allowed_drain_time` is the registration Lambda's timeout. The key request waits up to 240 seconds for a new
+  instance's SSM agent, so keep it at 300 or more (the default is 900).
+
+### What the instance does
+
+On `registration_token_delivery = "ssm"`, InfraHouse's `puppet-code` runs
+`ih-github runner register --registration-token-delivery ssm --runner-user github-runner …` as root, from its
+`profile::github_runner::register`. Your Puppet code must do the same, in this order:
+
+1. Wait for `/run/gha-registration/token.enc`, without the lock, which the Lambda's commands need (InfraHouse's
+   waits up to 300 seconds). Then take the lock `/run/gha-registration.lock` and hold it for the rest.
+2. Check that `/run/gha-registration` is a ramfs, and decrypt the token in memory with `key.pem`: RSA-OAEP,
+   SHA-256, MGF1 SHA-256.
+3. Run `config.sh` as the runner's user with the token in the environment variable `ACTIONS_RUNNER_INPUT_TOKEN`, never
+   in argv, and never log it.
+4. Delete `key.pem` and `token.enc` whatever happens, a timeout included, and create the marker `registered` only
+   after a successful registration.
+
+All of it has to fit in the bootstrap lifecycle hook's 1200 seconds. The simplest way is to call the same command:
+
+- `ih-github runner register --registration-token-delivery ssm` from
+  [infrahouse-toolkit](https://github.com/infrahouse/infrahouse-toolkit) 2.70.0 or later, as root, with
+  `--runner-user <user>`;
+- or, in Python, `RegistrationTokenReceiver` from
+  [infrahouse-core](https://github.com/infrahouse/infrahouse-core)'s `infrahouse_core.registration_token_delivery`
+  (1.5.0 or later), with the registration inside its `registration_token()` context manager;
+- InfraHouse's [puppet-code](https://github.com/infrahouse/puppet-code), `profile::github_runner::register`, shows
+  both paths, chosen by the fact.
+
+Keep the secret path while you run pools on 6.1.1 or earlier: those set only `registration_token_secret_prefix`.
+
+### What happens on `terraform apply`
+
+- The instance role's and the registration Lambda's policies are updated in place, and the Lambdas are redeployed.
+- The facts change, so the launch template gets a new version and the ASG starts an instance refresh: new runners
+  take the SSM path, then the old ones are terminated. The warm pool is replaced too.
+- A runner that launches from the old launch template while the apply runs looks for a secret that is no longer
+  created, and its role can't read one: it is abandoned and replaced. That happens once.
+- The deregistration Lambda deletes the leftover secret of each runner the refresh terminates.
+
+### What you need to change
+
+Nothing in the module call. Pools on InfraHouse's Puppet code need `puppet-code` 0.1.0-1build338 or later and
+infrahouse-toolkit 2.70.0 or later, which the instances install from InfraHouse's APT repository at boot.
+
+After the refresh, check that no registration-token secret is left, with `<prefix>` the module's
+`registration_token_secret_prefix` output:
+
+```bash
+aws secretsmanager list-secrets --filters Key=name,Values=<prefix> --query 'SecretList[].Name'
+```
+
 ## Upgrading past 6.0.0 (Lambda error alarms)
 
 The registration and deregistration Lambdas' error alarms could never fire: they needed two breaching one-minute
