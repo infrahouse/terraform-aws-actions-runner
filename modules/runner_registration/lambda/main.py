@@ -87,7 +87,8 @@ REGISTRATION_ERRORS = (
 )
 
 
-class RegistrationHook:
+# One lifecycle action, handled once: its state is what the steps share, and handle() is all a caller needs.
+class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-instance-attributes
     """
     Complete the registration lifecycle action of one instance (SEC-46).
 
