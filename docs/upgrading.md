@@ -34,7 +34,8 @@ no secret, and their role can't read one. There is no input that keeps the old w
 - The instances get the Puppet fact `registration_token_delivery = "ssm"`, and no longer get
   `registration_token_secret_prefix`.
 - The instance role loses `secretsmanager:GetSecretValue` and `secretsmanager:DeleteSecret`. The registration
-  Lambda's role loses `secretsmanager:CreateSecret` and `PutSecretValue`.
+  Lambda's role loses `secretsmanager:CreateSecret` and `PutSecretValue`, and gains
+  `autoscaling:DescribeAutoScalingInstances`, to read the instance's lifecycle state again before the delivery.
 - An instance that comes back from the warm pool is registered already: it gets nothing, as before.
 - No input or output is removed. The `registration_token_secret_prefix` output is deprecated: the Lambdas still delete
   secrets with that prefix that an earlier version left, and it goes in a major release.

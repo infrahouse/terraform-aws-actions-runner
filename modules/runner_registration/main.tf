@@ -22,8 +22,10 @@ data "aws_iam_policy_document" "runner_registration_permissions" {
     ]
   }
   statement {
-    # Describe actions require "*" resource
+    # Describe actions require "*" resource. DescribeAutoScalingInstances reads the instance's lifecycle state
+    # again after the key request, before the token is delivered (SEC-46).
     actions = [
+      "autoscaling:DescribeAutoScalingInstances",
       "ec2:DescribeInstances",
       "ec2:DescribeTags",
       "ssm:GetCommandInvocation",
