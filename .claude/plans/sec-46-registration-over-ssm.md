@@ -6,6 +6,12 @@ slice 3, PR 4 of 5. The protocol is approved on SEC-46 (design note `605098df`, 
 infrahouse-toolkit 2.70.0 (`ih-github runner register --registration-token-delivery ssm`) and puppet-code#307
 (`0.1.0-1build338`), which picks the path by the fact `registration_token_delivery`.
 
+Update, after the first integration run: infrahouse-core 1.5.0's two SSM commands were bash scripts, and the SSM
+agent runs commands with `sh` (dash on Ubuntu), so every key request failed on its first line and every new instance
+was abandoned. 1.5.1 hands each script to bash (infrahouse/infrahouse-core#164). The registration Lambda requires
+`>= 1.5.1`, and the unit tests' fake instance accepts only a command dash can run. The receiver didn't change, so the
+instance side (toolkit 2.70.x, on 1.5.0) needs nothing.
+
 ## Goal
 
 The runner's instance role can't read or delete any registration-token secret. The registration Lambda hands the
