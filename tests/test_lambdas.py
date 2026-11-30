@@ -13,6 +13,7 @@ import importlib.util
 import json
 import logging
 import re
+import shlex
 from datetime import datetime, timedelta, timezone
 from os import path as osp
 from types import ModuleType, SimpleNamespace
@@ -409,6 +410,27 @@ DELIVERY_MARK = "base64 -d"
 CIPHERTEXT_IN_COMMAND = re.compile(r"printf '%s' '?(?P<b64>[A-Za-z0-9+/]+={0,2})'?")
 # The exit code of either command when the instance has the marker (infrahouse-core's protocol).
 EXIT_REGISTERED = 3
+# How a command may hand its script to bash, as sh words. The SSM agent runs every command with sh, which is dash on
+# Ubuntu, and the protocol's scripts are bash (set -o pipefail, [[ ]]): infrahouse-core 1.5.0 sent them as they are,
+# and dash failed on the first line (infrahouse/infrahouse-core#164).
+BASH_HANDOFFS = (["exec", "/bin/bash", "-c"], ["/bin/bash", "-c"])
+
+
+def bash_script(command: str) -> str:
+    """
+    The script a command hands to bash, with the command read as dash reads it.
+
+    :param command: The command the Lambda sends over SSM.
+    :return: The script.
+    :raise AssertionError: if the command isn't a single sh command that hands its script to bash.
+    """
+    words = shlex.split(command)
+    if words[:-1] not in BASH_HANDOFFS:
+        raise AssertionError(
+            f"The SSM agent's sh (dash on Ubuntu) can't run this command, which doesn't hand its script to bash: "
+            f"{command[:40]!r}"
+        )
+    return words[-1]
 
 
 class IdentitySigner:
@@ -485,9 +507,10 @@ class FakeRunnerInstance:
     A new runner instance as the registration Lambda sees it: its Auto Scaling state, and the instance's side of the
     protocol's two SSM commands.
 
-    The key request answers with a key the instance makes and an identity document the signer signs. The delivery
-    takes the ciphertext out of the command and decrypts it with that key, as the instance's receiver would. Every
-    step goes to ``events``, in order.
+    A command must be one the SSM agent's ``sh`` can run: a single command that hands its script to bash. The key
+    request answers with a key the instance makes and an identity document the signer signs. The delivery takes the
+    ciphertext out of the script and decrypts it with that key, as the instance's receiver would. Every step goes to
+    ``events``, in order.
 
     :param events: Where to record what happens.
     :param signer: Who signs the identity document.
@@ -528,17 +551,18 @@ class FakeRunnerInstance:
         """
         Run one of the protocol's commands, as ``EC2Instance.execute_command()`` does over SSM.
 
-        :param command: The script.
+        :param command: The command.
         :param send_timeout: How long to try to send it.
         :param execution_timeout: How long to wait for it.
         :return: The exit code, the standard output and the standard error.
         """
-        if KEY_REQUEST_MARK in command:
+        script = bash_script(command)
+        if KEY_REQUEST_MARK in script:
             self._events.append(("key_request", send_timeout))
             return self._outcome(self.key_request_outcome) or self._key_reply()
-        if DELIVERY_MARK in command:
+        if DELIVERY_MARK in script:
             self._events.append(("deliver", send_timeout))
-            self.ciphertext_b64 = CIPHERTEXT_IN_COMMAND.search(command).group("b64")
+            self.ciphertext_b64 = CIPHERTEXT_IN_COMMAND.search(script).group("b64")
             outcome = self._outcome(self.delivery_outcome)
             if outcome:
                 return outcome
