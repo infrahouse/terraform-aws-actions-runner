@@ -1,5 +1,10 @@
 variable "allowed_drain_time" {
-  description = "How many seconds to give a running job to finish after the instance fails health checks. Maximum allowed value is 900 seconds."
+  description = <<-EOT
+    The timeout, in seconds, of the registration and deregistration Lambdas. At most 900.
+    The registration Lambda delivers each new runner's registration token over SSM: it waits up to
+    240 seconds for the instance's SSM agent and needs about 120 more for the delivery, so set 300 or more,
+    or new runners may fail to register.
+  EOT
   type        = number
   default     = 900
 }
@@ -328,8 +333,8 @@ variable "lambda_subnet_ids" {
     - VPC Endpoints for: SSM, Secrets Manager, EC2, AutoScaling, CloudWatch
 
     The Lambda functions need VPC networking to:
-    - Send SSM commands to EC2 instances (start/stop actions-runner service)
-    - Access Secrets Manager (GitHub credentials, registration tokens)
+    - Send SSM commands to EC2 instances (deliver the registration token, stop the actions-runner service)
+    - Access Secrets Manager (GitHub credentials, and deleting registration-token secrets earlier versions left)
     - Call EC2/AutoScaling APIs (describe instances, complete lifecycle actions)
     - Publish CloudWatch metrics
 

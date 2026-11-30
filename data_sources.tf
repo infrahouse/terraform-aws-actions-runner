@@ -72,26 +72,8 @@ data "aws_iam_policy_document" "required_permissions" {
       ]
     }
   }
-  statement {
-    actions = [
-      "secretsmanager:GetSecretValue",
-      "secretsmanager:DeleteSecret",
-    ]
-    resources = [
-      join(
-        ":",
-        [
-          "arn",
-          "aws",
-          "secretsmanager",
-          data.aws_region.current.name,
-          data.aws_caller_identity.current.account_id,
-          "secret",
-          "${local.registration_token_secret_prefix}-*"
-        ]
-      )
-    ]
-  }
+  # No Secrets Manager grant (SEC-46): any job on a runner can use this role, and the registration
+  # token reaches the instance over SSM, encrypted to a key only the instance holds.
 }
 
 data "aws_ami" "ubuntu" {
