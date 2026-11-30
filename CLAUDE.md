@@ -54,7 +54,7 @@ The root module creates:
 
 Each sub-module contains a Python Lambda function and EventBridge trigger:
 
-- **`runner_registration/`** — Triggered by ASG launch lifecycle events. Registers the new EC2 instance as a GitHub Actions runner using the GitHub API. Stores registration tokens in Secrets Manager.
+- **`runner_registration/`** — Triggered by ASG launch lifecycle events. Delivers the new EC2 instance its GitHub Actions runner registration token over SSM, with infrahouse-core's `RegistrationTokenSender` (SEC-46): the instance makes a key in a ramfs, the Lambda verifies its AWS-signed identity document and lifecycle state, and writes the token encrypted to that key. No secret is created, and the instance role has no Secrets Manager access. Puppet registers the runner with the delivered token (fact `registration_token_delivery = "ssm"`).
 - **`runner_deregistration/`** — Triggered by ASG terminate lifecycle events. Removes the runner from GitHub before the instance is terminated. Uses `terraform-aws-lambda-monitored` for built-in error alerting.
 - **`record_metric/`** — Runs on a schedule via EventBridge. Publishes custom CloudWatch metrics (e.g., idle runner count) for autoscaling decisions.
 

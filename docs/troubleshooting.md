@@ -36,14 +36,34 @@ systemctl status actions-runner
 journalctl -u actions-runner -f
 ```
 
-### Check 3: Registration Token
+### Check 3: Registration Token Delivery
+
+The registration Lambda delivers the token over SSM; it is never in a secret. Look for the instance in the Lambda's
+log: a successful delivery logs `Delivered the encrypted registration token to <instance id>`, and a failed one logs
+`The registration of <instance id> failed` with the reason, then abandons the instance.
 
 ```bash
-# Check if token was stored
-aws secretsmanager list-secrets --filter Key="name",Values="actions-runner"
-
-# Verify token content (will be deleted after use)
+aws logs filter-log-events \
+  --log-group-name /aws/lambda/<asg-name>_registration \
+  --filter-pattern '"<instance id>"'
 ```
+
+On the instance, as root, `/run/gha-registration` must be a ramfs that holds only the marker `registered` once the
+runner has registered:
+
+```bash
+stat -f -c %T /run/gha-registration   # ramfs
+ls -A /run/gha-registration           # registered
+```
+
+The usual causes of a failed delivery:
+
+- **The SSM agent wasn't online within 240 seconds.** The instance needs a route to SSM (a NAT gateway or the `ssm`,
+  `ssmmessages` and `ec2messages` VPC endpoints) and the `AmazonSSMManagedInstanceCore` policy, which the module
+  attaches.
+- **`allowed_drain_time` is under 300.** It is the registration Lambda's timeout, and the delivery needs that long.
+- **The pool runs its own Puppet code** without the SSM delivery: see
+  [Upgrading](upgrading.md#upgrading-past-611-registration-token-over-ssm).
 
 ### Common Fixes
 
