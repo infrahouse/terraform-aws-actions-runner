@@ -37,6 +37,14 @@ output "autoscaling_group_name" {
   value       = aws_autoscaling_group.actions-runner.name
 }
 
+output "installation_id" {
+  description = <<-EOT
+    The pool's unique id. Each of its runners has the label installation_id:<id>, which tells them from the runners
+    of other pools in the organization.
+  EOT
+  value       = random_uuid.installation-id.result
+}
+
 output "registration_token_secret_prefix" {
   description = "The prefix used for storing GitHub Actions runner registration token secrets in AWS Secrets Manager"
   value       = local.registration_token_secret_prefix
