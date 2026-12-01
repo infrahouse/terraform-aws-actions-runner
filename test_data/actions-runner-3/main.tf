@@ -24,3 +24,10 @@ module "actions-runner" {
     "aleks+terraform-aws-actions-runner@infrahouse.com"
   ]
 }
+
+# Here, not in outputs.tf: the migration test applies releases without this output from this directory too, and
+# writes this file for each version.
+output "installation_id" {
+  description = "The pool's unique id, in its runners' label installation_id:<id>."
+  value       = module.actions-runner.installation_id
+}

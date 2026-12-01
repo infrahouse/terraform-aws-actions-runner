@@ -149,6 +149,8 @@ def test_module(
     ) as tf_output:
         LOG.info("%s", json.dumps(tf_output, indent=4))
         gha = GitHubActions(GitHubAuth(github_token, GITHUB_ORG_NAME))
+        # Only this pool's runners: other test runs use the org too (see EXTRA_LABEL).
+        label = f"installation_id:{tf_output['installation_id']['value']}"
         try:
             # Issue #109: a policy must be able to select the Lambda roles by name
             # pattern without also selecting the instance role. Issue #111: the
@@ -197,6 +199,7 @@ def test_module(
                 gha,
                 aws_region,
                 autoscaling_client,
+                label,
                 timeout_time=900
                 + asg_max_size
                 * 900,  # 300 seconds to provision, 300 - warmup, 300 - cooldown old.
@@ -210,6 +213,7 @@ def test_module(
             assert_no_inspector_exclusion_tag(
                 gha,
                 aws_region,
+                label,
                 test_role_arn=test_role_arn,
             )
 
@@ -261,7 +265,9 @@ def test_module(
                 # The deregistration Lambda deletes a runner only when its instance is gone,
                 # which a test run may not get to. A token minted as that Lambda mints it
                 # deletes one runner here, so the down-scoped permission covers that call too.
-                assert_deregistration_token_deletes_runner(boto3_session, kms_key_arn)
+                assert_deregistration_token_deletes_runner(
+                    boto3_session, kms_key_arn, label
+                )
         finally:
             if not keep_after:
 
@@ -281,7 +287,7 @@ def test_module(
                                 SecretId=secret["Name"], ForceDeleteWithoutRecovery=True
                             )
 
-                for runner in gha.find_runners_by_label("awesome"):
+                for runner in gha.find_runners_by_label(label):
                     gha.deregister_runner(runner)
 
 

@@ -3,6 +3,11 @@ output "autoscaling_group_name" {
   value       = module.actions-runner.autoscaling_group_name
 }
 
+output "installation_id" {
+  description = "The pool's unique id, in its runners' label installation_id:<id>."
+  value       = module.actions-runner.installation_id
+}
+
 output "runner_role_arn" {
   description = "ARN of the runner instance role."
   value       = module.actions-runner.runner_role_arn

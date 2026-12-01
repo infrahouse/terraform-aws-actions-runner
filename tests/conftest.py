@@ -40,6 +40,10 @@ TERRAFORM_ROOT_DIR = "test_data"
 # infrahouse-actions-runner-test, the tests' own GitHub App (SEC-46): the organization's Self-hosted
 # runners permission, read and write, and nothing else. Its key is in the secret the Makefile names.
 GH_APP_ID = 5969194
+# The test fixtures' extra_labels. Every test pool in the org has it, and other test runs register runners there at
+# the same time, so no test finds runners by it: a test that did could take, delete or deregister theirs. A test finds
+# its pool's runners by the pool's label, installation_id:<the installation_id output>.
+EXTRA_LABEL = "awesome"
 INSPECTOR_EXCLUSION_TAG = "InspectorEc2Exclusion"
 
 # SEC-46: the kms case imports the test App's key into a new KMS key with the commands the
@@ -321,15 +325,27 @@ def ensure_runners(
     gha: GitHubActions,
     aws_region,
     autoscaling_client,
+    label: str,
     timeout_time=900,
     test_role_arn=None,
 ):
+    """
+    Wait until every instance of the pool's ASG is an online runner, then check its labels.
+
+    :param gha: GitHub Actions client.
+    :param aws_region: AWS region of the ASG.
+    :param autoscaling_client: Autoscaling client, in that region.
+    :param label: The pool's label, ``installation_id:<id>``.
+    :param timeout_time: Seconds to wait for the runners.
+    :param test_role_arn: Optional role ARN to assume for the AWS calls.
+    :raises AssertionError: If the runners aren't online in time, or one lacks ``EXTRA_LABEL``.
+    """
     try:
         with timeout(timeout_time):
             while True:
                 try:
-                    runners = list(gha.find_runners_by_label("awesome"))
-                    LOG.info("Found %d runners", len(runners))
+                    runners = list(gha.find_runners_by_label(label))
+                    LOG.info("Found %d runners labeled %s", len(runners), label)
                     assert len(runners) > 0
 
                     LOG.info(
@@ -351,12 +367,14 @@ def ensure_runners(
                         timeout=timeout_time,
                     )
 
+                    online = []
                     for instance in asg.instances:
                         LOG.info("Checking instance %s", instance.instance_id)
                         runner = gha.find_runner_by_label(
                             f"instance_id:{instance.instance_id}"
                         )
                         assert runner.status == "online"
+                        online.append(runner)
 
                     break
                 except AssertionError:
@@ -366,10 +384,17 @@ def ensure_runners(
         LOG.error("No registered runners after %d seconds.", timeout_time)
         assert False
 
+    # No test finds runners by the extra label any more, so check here that it reaches them.
+    for runner in online:
+        assert (
+            EXTRA_LABEL in runner.labels
+        ), f"Runner {runner.name} lacks the extra label {EXTRA_LABEL}: {runner.labels}"
+
 
 def assert_no_inspector_exclusion_tag(
     gha: GitHubActions,
     aws_region: str,
+    label: str,
     test_role_arn: Optional[str] = None,
 ) -> None:
     """
@@ -385,11 +410,12 @@ def assert_no_inspector_exclusion_tag(
 
     :param gha: GitHub Actions client used to find the registered runners.
     :param aws_region: AWS region the autoscaling group lives in.
+    :param label: The pool's label, ``installation_id:<id>``.
     :param test_role_arn: Optional role ARN to assume for the AWS calls.
     :raises AssertionError: If no runners are registered, or if any instance in the
         autoscaling group still carries the exclusion tag.
     """
-    runners = list(gha.find_runners_by_label("awesome"))
+    runners = list(gha.find_runners_by_label(label))
     assert (
         runners
     ), "No registered runners found to check for the Inspector exclusion tag."
@@ -966,7 +992,7 @@ def log_record_metric_token_times(
 
 
 def assert_deregistration_token_deletes_runner(
-    boto3_session, key_arn: str, label: str = "awesome"
+    boto3_session, key_arn: str, label: str
 ) -> None:
     """
     Delete one of the pool's runners with a token minted as the deregistration Lambda mints it.
@@ -977,7 +1003,7 @@ def assert_deregistration_token_deletes_runner(
 
     :param boto3_session: Boto3 session for the test account, in the key's region.
     :param key_arn: The KMS key with the GitHub App's key.
-    :param label: A label of the pool's runners.
+    :param label: The pool's label, ``installation_id:<id>``: only its own runners may be deleted.
     :raises AssertionError: If there is no runner to delete, or the runner is still registered.
     """
     token = GitHubAppTokenSource(

@@ -35,6 +35,7 @@ import boto3
 import pytest
 from infrahouse_core.github import GitHubActions, GitHubAuth
 from pytest_infrahouse import terraform_apply
+from pytest_infrahouse.terraform import run_with_retries
 
 from tests.conftest import (
     LOG,
@@ -299,6 +300,15 @@ def write_main_tf(
     """
     version_line = f'  version = "{version}"\n' if version else ""
     role_name_line = f"  role_name = {json.dumps(role_name)}\n" if role_name else ""
+    # As in the committed main.tf: releases older than the current version have no such output.
+    current_version_outputs = dedent("""
+        # Here, not in outputs.tf: the migration test applies releases without this output from this directory too, and
+        # writes this file for each version.
+        output "installation_id" {
+          description = "The pool's unique id, in its runners' label installation_id:<id>."
+          value       = module.actions-runner.installation_id
+        }
+        """)
 
     with open(osp.join(terraform_module_dir, "main.tf"), "w") as fp:
         fp.write(dedent(f"""
@@ -328,7 +338,7 @@ def write_main_tf(
                     "aleks+terraform-aws-actions-runner@infrahouse.com"
                   ]
                 }}
-                """))
+                """) + (current_version_outputs if version is None else ""))
 
 
 @pytest.mark.parametrize(
@@ -475,86 +485,116 @@ def test_module_migration(
     )
     LOG.info("Generated main.tf for %s from registry", from_version)
 
-    with terraform_apply(
-        terraform_module_dir,
-        destroy_after=False,  # Don't destroy - we need to test migration
-        json_output=True,
-    ) as tf_output:
-        LOG.info("Phase 1 output: %s", json.dumps(tf_output, indent=4))
+    # Phase 1 applies with destroy_after=False, and phase 2's terraform_apply destroys once it is entered. A failure
+    # before that destroys the old version's stack here, while main.tf still matches .terraform: left in place, it
+    # holds the network fixture's subnets, and that fixture's destroy fails too.
+    try:
+        with terraform_apply(
+            terraform_module_dir,
+            destroy_after=False,  # Don't destroy - we need to test migration
+            json_output=True,
+        ) as tf_output:
+            LOG.info("Phase 1 output: %s", json.dumps(tf_output, indent=4))
 
-        # Construct log group name from ASG name (v3.0.3 pattern)
-        asg_name = tf_output["autoscaling_group_name"]["value"]
+            # Construct log group name from ASG name (v3.0.3 pattern)
+            asg_name = tf_output["autoscaling_group_name"]["value"]
 
-        autoscaling_client = boto3_session.client("autoscaling", region_name=aws_region)
-        old_instance_ids = in_service_instance_ids(autoscaling_client, asg_name)
-        LOG.info("Instances in service before the upgrade: %s", old_instance_ids)
-        assert old_instance_ids, f"{from_version} has no instances in service"
-
-        iam_client = boto3_session.client("iam")
-        old_role_name = tf_output["runner_role_arn"]["value"].split("/")[-1]
-        old_instance_profile = instance_profile_of_role(iam_client, old_role_name)
-        LOG.info(
-            "Instance role before the upgrade: %s, in instance profile %s (%s)",
-            old_role_name,
-            old_instance_profile["InstanceProfileName"],
-            old_instance_profile["InstanceProfileId"],
-        )
-
-        log_group_name = f"/aws/lambda/{asg_name}_deregistration"
-        LOG.info(f"Deregistration log group (constructed): {log_group_name}")
-
-        logs_client = boto3_session.client("logs", region_name=aws_region)
-
-        # Check log group exists
-        response = logs_client.describe_log_groups(logGroupNamePrefix=log_group_name)
-        assert (
-            len(response["logGroups"]) == 1
-        ), f"Log group {log_group_name} should exist"
-        old_log_group = response["logGroups"][0]
-        old_log_group_arn = old_log_group["arn"]
-        LOG.info(f"✓ Log group exists: {log_group_name} (ARN: {old_log_group_arn})")
-
-        # Write a test message to the log group to verify data persists through migration
-        test_log_stream = "migration-test-stream"
-        test_message = f"TEST_MIGRATION_MARKER_{int(time.time())}"
-
-        try:
-            logs_client.create_log_stream(
-                logGroupName=log_group_name, logStreamName=test_log_stream
+            autoscaling_client = boto3_session.client(
+                "autoscaling", region_name=aws_region
             )
-            LOG.info(f"Created test log stream: {test_log_stream}")
-        except logs_client.exceptions.ResourceAlreadyExistsException:
-            LOG.info(f"Test log stream already exists: {test_log_stream}")
+            old_instance_ids = in_service_instance_ids(autoscaling_client, asg_name)
+            LOG.info("Instances in service before the upgrade: %s", old_instance_ids)
+            assert old_instance_ids, f"{from_version} has no instances in service"
 
-        # Put test log event
-        logs_client.put_log_events(
-            logGroupName=log_group_name,
-            logStreamName=test_log_stream,
-            logEvents=[{"timestamp": int(time.time() * 1000), "message": test_message}],
+            iam_client = boto3_session.client("iam")
+            old_role_name = tf_output["runner_role_arn"]["value"].split("/")[-1]
+            old_instance_profile = instance_profile_of_role(iam_client, old_role_name)
+            LOG.info(
+                "Instance role before the upgrade: %s, in instance profile %s (%s)",
+                old_role_name,
+                old_instance_profile["InstanceProfileName"],
+                old_instance_profile["InstanceProfileId"],
+            )
+
+            log_group_name = f"/aws/lambda/{asg_name}_deregistration"
+            LOG.info(f"Deregistration log group (constructed): {log_group_name}")
+
+            logs_client = boto3_session.client("logs", region_name=aws_region)
+
+            # Check log group exists
+            response = logs_client.describe_log_groups(
+                logGroupNamePrefix=log_group_name
+            )
+            assert (
+                len(response["logGroups"]) == 1
+            ), f"Log group {log_group_name} should exist"
+            old_log_group = response["logGroups"][0]
+            old_log_group_arn = old_log_group["arn"]
+            LOG.info(f"✓ Log group exists: {log_group_name} (ARN: {old_log_group_arn})")
+
+            # Write a test message to the log group to verify data persists through migration
+            test_log_stream = "migration-test-stream"
+            test_message = f"TEST_MIGRATION_MARKER_{int(time.time())}"
+
+            try:
+                logs_client.create_log_stream(
+                    logGroupName=log_group_name, logStreamName=test_log_stream
+                )
+                LOG.info(f"Created test log stream: {test_log_stream}")
+            except logs_client.exceptions.ResourceAlreadyExistsException:
+                LOG.info(f"Test log stream already exists: {test_log_stream}")
+
+            # Put test log event
+            logs_client.put_log_events(
+                logGroupName=log_group_name,
+                logStreamName=test_log_stream,
+                logEvents=[
+                    {"timestamp": int(time.time() * 1000), "message": test_message}
+                ],
+            )
+            LOG.info(f"✓ Wrote test message to log group: {test_message}")
+
+        # PHASE 2: Upgrade to the current version
+        LOG.info("=" * 80)
+        LOG.info("PHASE 2: Upgrading from %s to the current version", from_version)
+        LOG.info("=" * 80)
+
+        # The upgrade is applied by a CD job on one of the pool's own runners, and gha_prerun.sh
+        # protects a runner from scale-in for the length of its job. Protect every runner in
+        # service, so that the refresh the apply starts can replace none of them until the
+        # protection is lifted.
+        wait_for_settled_pool(autoscaling_client, asg_name)
+        protected_instance_ids = in_service_instance_ids(autoscaling_client, asg_name)
+        assert (
+            protected_instance_ids
+        ), "No instances in service to protect before the upgrade"
+        old_instance_ids |= protected_instance_ids
+        set_scale_in_protection(
+            autoscaling_client, asg_name, protected_instance_ids, True
         )
-        LOG.info(f"✓ Wrote test message to log group: {test_message}")
-
-    # PHASE 2: Upgrade to the current version
-    LOG.info("=" * 80)
-    LOG.info("PHASE 2: Upgrading from %s to the current version", from_version)
-    LOG.info("=" * 80)
+    except BaseException:
+        if not keep_after:
+            LOG.error(
+                "Destroying %s's stack: the test failed before the upgrade.",
+                from_version,
+            )
+            run_with_retries(
+                [
+                    "terraform",
+                    "destroy",
+                    "-var-file=terraform.tfvars",
+                    "-input=false",
+                    "-auto-approve",
+                    "-no-color",
+                ],
+                cwd=terraform_module_dir,
+            )
+        raise
 
     # Generate main.tf for Phase 2 with local source. The current version has no
     # role_name input, so a caller upgrading deletes it from the module block.
     write_main_tf(terraform_module_dir, source="../..")
     LOG.info("Generated main.tf with local source")
-
-    # The upgrade is applied by a CD job on one of the pool's own runners, and gha_prerun.sh
-    # protects a runner from scale-in for the length of its job. Protect every runner in
-    # service, so that the refresh the apply starts can replace none of them until the
-    # protection is lifted.
-    wait_for_settled_pool(autoscaling_client, asg_name)
-    protected_instance_ids = in_service_instance_ids(autoscaling_client, asg_name)
-    assert (
-        protected_instance_ids
-    ), "No instances in service to protect before the upgrade"
-    old_instance_ids |= protected_instance_ids
-    set_scale_in_protection(autoscaling_client, asg_name, protected_instance_ids, True)
 
     # Apply the migration
     with terraform_apply(
@@ -622,11 +662,15 @@ def test_module_migration(
 
         # Verify runners work
         gha = GitHubActions(GitHubAuth(github_token, GITHUB_ORG_NAME))
+        # Only this pool's runners: other test runs use the org too (see EXTRA_LABEL). The
+        # installation id is the old version's: the upgrade keeps it.
+        label = f"installation_id:{migrated_output['installation_id']['value']}"
         try:
             ensure_runners(
                 gha,
                 aws_region,
                 autoscaling_client,
+                label,
                 timeout_time=900 + asg_max_size * 900,
                 test_role_arn=test_role_arn,
             )
@@ -707,5 +751,5 @@ def test_module_migration(
                                 SecretId=secret["Name"], ForceDeleteWithoutRecovery=True
                             )
 
-                for runner in gha.find_runners_by_label("awesome"):
+                for runner in gha.find_runners_by_label(label):
                     gha.deregister_runner(runner)
