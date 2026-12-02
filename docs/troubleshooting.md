@@ -58,10 +58,10 @@ ls -A /run/gha-registration           # registered
 
 The usual causes of a failed delivery:
 
-- **The SSM agent wasn't online within 240 seconds.** The instance needs a route to SSM (a NAT gateway or the `ssm`,
+- **The SSM agent wasn't online within 180 seconds.** The instance needs a route to SSM (a NAT gateway or the `ssm`,
   `ssmmessages` and `ec2messages` VPC endpoints) and the `AmazonSSMManagedInstanceCore` policy, which the module
   attaches.
-- **`allowed_drain_time` is under 300.** It is the registration Lambda's timeout, and the delivery needs that long.
+- **`allowed_drain_time` is under 420.** It is the registration Lambda's timeout, and the delivery needs that long.
 - **The pool runs its own Puppet code** without the SSM delivery: see
   [Upgrading](upgrading.md#upgrading-past-611-registration-token-over-ssm).
 

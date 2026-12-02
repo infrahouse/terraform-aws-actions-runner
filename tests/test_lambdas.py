@@ -544,6 +544,8 @@ class FakeRunnerInstance:
         # (exit code, stdout, stderr).
         self.key_request_outcome = None
         self.delivery_outcome = None
+        # When set, every command takes as long as its timeouts allow: the SSM agent answers at the last moment.
+        self.clock: Optional[FakeContext] = None
         self.ciphertext_b64: Optional[str] = None
         self.decrypted_token: Optional[str] = None
         self._events = events
@@ -578,6 +580,8 @@ class FakeRunnerInstance:
         :return: The exit code, the standard output and the standard error.
         """
         script = bash_script(command)
+        if self.clock:
+            self.clock.spend(send_timeout + execution_timeout)
         if KEY_REQUEST_MARK in script:
             self._events.append(("key_request", send_timeout))
             return self._outcome(self.key_request_outcome) or self._key_reply()
@@ -627,6 +631,10 @@ class FakeRunnerInstance:
         return outcome
 
 
+# How long a GitHub call takes on a FakeContext's clock.
+GITHUB_CALL_SECONDS = 10
+
+
 class FakeGitHubActions:
     """
     The organization's runners as the registration Lambda sees them, recording every call to ``events``.
@@ -638,6 +646,8 @@ class FakeGitHubActions:
 
     def __init__(self, events: List[tuple], listed: List = None):
         self.mint_error: Optional[BaseException] = None
+        # When set, every call takes GITHUB_CALL_SECONDS on it.
+        self.clock: Optional[FakeContext] = None
         self._events = events
         self._listed = list(listed or [False])
 
@@ -647,6 +657,8 @@ class FakeGitHubActions:
         :return: A new registration token, as ``GitHubActions.registration_token`` mints it.
         """
         self._events.append(("mint",))
+        if self.clock:
+            self.clock.spend(GITHUB_CALL_SECONDS)
         if self.mint_error:
             raise self.mint_error
         return REGISTRATION_TOKEN
@@ -664,6 +676,8 @@ class FakeGitHubActions:
         :return: A runner when GitHub lists it, else ``None``.
         """
         self._events.append(("find_runner", label))
+        if self.clock:
+            self.clock.spend(GITHUB_CALL_SECONDS)
         answer = self._listed.pop(0) if len(self._listed) > 1 else self._listed[0]
         if isinstance(answer, BaseException):
             raise answer
@@ -672,21 +686,37 @@ class FakeGitHubActions:
 
 class FakeContext:
     """
-    The Lambda context: the function's ARN and the time left.
+    The Lambda context: the function's ARN and the time left, on a clock that only ``spend()`` moves.
 
-    :param remaining_seconds: The time left in the invocation.
+    :param remaining_seconds: The time left in the invocation at its start.
     :param function_arn: The function's ARN.
     """
 
     def __init__(self, remaining_seconds: int = 880, function_arn: str = FUNCTION_ARN):
         self.invoked_function_arn = function_arn
+        self.elapsed = 0
         self._remaining_seconds = remaining_seconds
+
+    @property
+    def remaining_seconds(self) -> int:
+        """
+        :return: The time left, in seconds.
+        """
+        return self._remaining_seconds - self.elapsed
 
     def get_remaining_time_in_millis(self) -> int:
         """
         :return: The time left, in milliseconds.
         """
-        return self._remaining_seconds * 1000
+        return self.remaining_seconds * 1000
+
+    def spend(self, seconds: int) -> None:
+        """
+        Move the clock on.
+
+        :param seconds: How long something took.
+        """
+        self.elapsed += seconds
 
 
 @pytest.fixture(scope="module")
@@ -756,8 +786,9 @@ def _completions(events: List[tuple]) -> List[str]:
 
 def test_registration_delivers_in_order(registration):
     """
-    An instance GitHub doesn't list gets its token over SSM: the key request, the heartbeat, the lifecycle state read
-    again, GitHub checked again, the token minted, delivered and the action completed with CONTINUE, in that order.
+    An instance GitHub doesn't list gets its token over SSM: a heartbeat, the key request, another heartbeat, the
+    lifecycle state read again, GitHub checked again, the token minted, delivered and the action completed with
+    CONTINUE, in that order.
     """
     registration.run()
 
@@ -765,7 +796,8 @@ def test_registration_delivers_in_order(registration):
     assert registration.events == [
         ("ASGInstance", INSTANCE_ID),
         ("find_runner", label),
-        ("key_request", 240),
+        ("heartbeat", "registration", INSTANCE_ID),
+        ("key_request", 180),
         ("heartbeat", "registration", INSTANCE_ID),
         # A new ASGInstance, so the state isn't the cached one from before the key request.
         ("ASGInstance", INSTANCE_ID),
@@ -845,13 +877,13 @@ def test_leftover_secret_failure_doesnt_hold_the_instance(registration):
 
 @pytest.mark.parametrize(
     "remaining_seconds, send_timeout",
-    [(880, 240), (360, 240), (300, 180), (150, 30)],
-    ids=["default-timeout", "just-enough", "less", "the-least"],
+    [(880, 180), (420, 180), (300, 60), (270, 30)],
+    ids=["default-timeout", "documented-minimum", "less", "the-least"],
 )
 def test_key_request_send_timeout_comes_from_remaining_time(
     registration, remaining_seconds, send_timeout
 ):
-    """The key request waits for the SSM agent min(240, remaining - 120) seconds."""
+    """The key request waits for the SSM agent min(180, remaining - 240) seconds."""
     registration.run(FakeContext(remaining_seconds=remaining_seconds))
 
     assert ("key_request", send_timeout) in registration.events
@@ -863,13 +895,94 @@ def test_too_little_time_left_abandons_at_once(registration):
     With less than 30 seconds to wait for the SSM agent, the Lambda sends nothing, mints nothing, abandons the
     instance and raises.
     """
-    with pytest.raises(TimeoutError, match="allowed_drain_time"):
-        registration.run(FakeContext(remaining_seconds=149))
+    with pytest.raises(TimeoutError, match="allowed_drain_time.* to 420 or more"):
+        registration.run(FakeContext(remaining_seconds=269))
 
     names = _names(registration.events)
     assert "key_request" not in names
     assert "mint" not in names
     assert _completions(registration.events) == ["ABANDON"]
+
+
+def _registration_hook_heartbeat_timeout() -> int:
+    """
+    :return: The registration hook's heartbeat timeout, as ``main.tf`` sets it.
+    """
+    with open(osp.join(REPO_ROOT, "main.tf"), encoding="utf-8") as main_tf:
+        match = re.search(
+            r"name\s*=\s*local\.registration_hookname\s*\n\s*heartbeat_timeout\s*=\s*(\d+)",
+            main_tf.read(),
+        )
+    assert match, "main.tf sets no heartbeat_timeout on the registration hook."
+    return int(match.group(1))
+
+
+@pytest.mark.parametrize(
+    "remaining_seconds",
+    # The least: the first GitHub check's GITHUB_CALL_SECONDS, then a 30-second wait for the SSM agent.
+    [900, 420, 280],
+    ids=["default-timeout", "documented-minimum", "the-least"],
+)
+@pytest.mark.parametrize(
+    "delivery_outcome",
+    [None, TimeoutError("Executing timed out after 60 seconds")],
+    ids=["delivered", "delivery-times-out"],
+)
+def test_slow_ssm_fits_the_deadlines(registration, remaining_seconds, delivery_outcome):
+    """
+    Each SSM command takes as long as its timeouts allow: the SSM agent answers the key request at the last moment,
+    and the delivery succeeds or times out at the last moment; each GitHub call takes GITHUB_CALL_SECONDS. The
+    Lambda still completes the action, CONTINUE or ABANDON, before its deadline, with what the GitHub calls after
+    the key request left of CHECKS_SECONDS. And no stretch between the hook's start, a heartbeat and the completion
+    outlasts the key request, which leaves CHECKS_SECONDS of the registration hook's heartbeat timeout in main.tf.
+    """
+    module = registration.module
+    context = FakeContext(remaining_seconds=remaining_seconds)
+    registration.instance.clock = context
+    registration.gha.clock = context
+    registration.instance.delivery_outcome = delivery_outcome
+    marks = [0]
+    for method in ("record_lifecycle_action_heartbeat", "complete_lifecycle_action"):
+        mocked = getattr(registration.asg, method)
+
+        def timed(original=mocked.side_effect, **kwargs):
+            original(**kwargs)
+            marks.append(context.elapsed)
+
+        mocked.side_effect = timed
+
+    if delivery_outcome:
+        with pytest.raises(TimeoutError):
+            registration.run(context)
+        assert _completions(registration.events) == ["ABANDON"]
+    else:
+        registration.run(context)
+        assert _completions(registration.events) == ["CONTINUE"]
+
+    names = _names(registration.events)
+    github_calls_after_key_request = sum(
+        name in ("find_runner", "mint") for name in names[names.index("key_request") :]
+    )
+    assert (
+        context.remaining_seconds
+        >= module.CHECKS_SECONDS - github_calls_after_key_request * GITHUB_CALL_SECONDS
+        > 0
+    )
+    longest = max(later - earlier for earlier, later in zip(marks, marks[1:]))
+    assert (
+        longest
+        <= module.KEY_REQUEST_SEND_TIMEOUT + module.KEY_REQUEST_EXECUTION_TIMEOUT
+    )
+    assert longest + module.CHECKS_SECONDS <= _registration_hook_heartbeat_timeout()
+
+
+def test_documented_minimum_is_the_lambdas(registration):
+    """``allowed_drain_time``'s description and the docs give the minimum the Lambda's budget needs."""
+    minimum = registration.module.MIN_LAMBDA_TIMEOUT
+    assert minimum == 420
+    for doc in ("variables.tf", "docs/configuration.md", "docs/upgrading.md"):
+        with open(osp.join(REPO_ROOT, doc), encoding="utf-8") as text:
+            assert f"{minimum} or more" in " ".join(text.read().split()), doc
 
 
 def _client_error(operation: str) -> ClientError:
@@ -926,12 +1039,20 @@ def _in_service_on_reread(registration) -> None:
     registration.asg.record_lifecycle_action_heartbeat.side_effect = heartbeat
 
 
-def _heartbeat_fails(registration) -> None:
-    def heartbeat(**kwargs):
-        registration.events.append(("heartbeat", kwargs["hook_name"]))
-        raise _client_error("RecordLifecycleActionHeartbeat")
+def _heartbeat_fails(number: int):
+    """
+    :param number: Which heartbeat fails: 1, before the key request, or 2, after it.
+    """
 
-    registration.asg.record_lifecycle_action_heartbeat.side_effect = heartbeat
+    def setup(registration) -> None:
+        def heartbeat(**kwargs):
+            registration.events.append(("heartbeat", kwargs["hook_name"]))
+            if _names(registration.events).count("heartbeat") == number:
+                raise _client_error("RecordLifecycleActionHeartbeat")
+
+        registration.asg.record_lifecycle_action_heartbeat.side_effect = heartbeat
+
+    return setup
 
 
 def _mint_fails(registration) -> None:
@@ -1006,7 +1127,8 @@ REGISTRATION_FAILURES = [
     _Failure(
         "not-signed-by-aws", _unsigned_document, IHTokenDeliveryRejected, "key_request"
     ),
-    _Failure("heartbeat-fails", _heartbeat_fails, ClientError, "heartbeat"),
+    _Failure("first-heartbeat-fails", _heartbeat_fails(1), ClientError, "heartbeat"),
+    _Failure("second-heartbeat-fails", _heartbeat_fails(2), ClientError, "heartbeat"),
     _Failure(
         "in-service-on-reread",
         _in_service_on_reread,
