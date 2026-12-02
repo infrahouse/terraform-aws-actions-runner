@@ -28,6 +28,7 @@ import time
 from os import path as osp, remove
 from secrets import token_hex
 from shutil import rmtree
+from subprocess import run
 from textwrap import dedent
 from typing import Dict, Optional, Set
 
@@ -59,6 +60,38 @@ SETTLE_TIMEOUT_SECONDS = 1800
 
 # How often to look at the pool and the refresh while waiting.
 POLL_SECONDS = 30
+
+# The pool's id in the state of the test's configuration, in every release the test upgrades from.
+INSTALLATION_ID_ADDRESS = "module.actions-runner.random_uuid.installation-id"
+
+
+def installation_id_in_state(terraform_module_dir: str) -> Optional[str]:
+    """
+    Return the pool's installation id from the configuration's Terraform state.
+
+    A failed apply keeps in state what it created. The id is in the runners' launch template, so
+    it is in state before any runner of the pool exists.
+
+    :param terraform_module_dir: The directory of the configuration.
+    :return: The installation id, or None if the state has none.
+    """
+    state = json.loads(
+        run(
+            ["terraform", "show", "-json", "-no-color"],
+            cwd=terraform_module_dir,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    )
+    modules = [state.get("values", {}).get("root_module", {})]
+    while modules:
+        module = modules.pop()
+        for resource in module.get("resources", []):
+            if resource["address"] == INSTALLATION_ID_ADDRESS:
+                return resource["values"]["result"]
+        modules.extend(module.get("child_modules", []))
+    return None
 
 
 def in_service_instance_ids(autoscaling_client, asg_name: str) -> Set[str]:
@@ -488,7 +521,8 @@ def test_module_migration(
     LOG.info("Generated main.tf for %s from registry", from_version)
 
     gha = GitHubActions(GitHubAuth(github_token, GITHUB_ORG_NAME))
-    # The pool's label, installation_id:<id>, once phase 1 has read it from the old version's runners.
+    # The pool's label, installation_id:<id>, once phase 1 has read it from the old version's runners, or a
+    # failure before that from the state.
     label: Optional[str] = None
 
     # Phase 1 applies with destroy_after=False, and phase 2's terraform_apply destroys once it is entered. A failure
@@ -603,17 +637,28 @@ def test_module_migration(
                 "Destroying %s's stack: the test failed before the upgrade.",
                 from_version,
             )
-            run_with_retries(
-                [
-                    "terraform",
-                    "destroy",
-                    "-var-file=terraform.tfvars",
-                    "-input=false",
-                    "-auto-approve",
-                    "-no-color",
-                ],
-                cwd=terraform_module_dir,
-            )
+            try:
+                # Phase 1's apply can fail after runners have registered, before the label is
+                # read from them: the pool's instances bootstrap during the apply. The state has
+                # the id, until the destroy.
+                if label is None:
+                    state_installation_id = installation_id_in_state(
+                        terraform_module_dir
+                    )
+                    if state_installation_id is not None:
+                        label = f"installation_id:{state_installation_id}"
+            finally:
+                run_with_retries(
+                    [
+                        "terraform",
+                        "destroy",
+                        "-var-file=terraform.tfvars",
+                        "-input=false",
+                        "-auto-approve",
+                        "-no-color",
+                    ],
+                    cwd=terraform_module_dir,
+                )
             # The destroy doesn't deregister the runners: the ASG's terminate hook and the
             # deregistration Lambda go with the stack. After the destroy, not before, so that a
             # GitHub error can't leave the stack in place.

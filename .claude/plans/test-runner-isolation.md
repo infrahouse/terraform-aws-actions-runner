@@ -55,9 +55,12 @@ All in `tests/`, all by `awesome`:
      `destroy_after=False`, so a failed phase-1 apply or check leaks the same way. On any exception, unless
      `keep_after`, it runs `terraform destroy` (pytest-infrahouse's `run_with_retries`, as `terraform_apply` does;
      0.24.1, the floor, has it) and re-raises.
-   - After that destroy, once phase 1 has read the label, it deregisters the pool's runners by it. The destroy doesn't:
-     the terminate hook depends on the ASG and goes first, and the deregistration Lambda goes with the stack. After
-     the destroy, not before, so that a GitHub error can't leave the stack in place.
+   - After that destroy, it deregisters the pool's runners by the label. The destroy doesn't: the terminate hook
+     depends on the ASG and goes first, and the deregistration Lambda goes with the stack. After the destroy, not
+     before, so that a GitHub error can't leave the stack in place.
+   - If phase 1 failed before it read the label, the label comes from the state (`terraform show -json`), read before
+     the destroy. Phase 1's apply can fail after runners registered: the pool's instances bootstrap during the apply,
+     and the id is in the launch template, so it is in state before any runner exists.
    - Once phase 2's `terraform_apply` is entered, its own `finally` destroys, as today.
 
 ## Alternative to the new output
