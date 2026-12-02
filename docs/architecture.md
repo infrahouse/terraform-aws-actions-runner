@@ -192,7 +192,8 @@ Runners have minimal IAM permissions:
 - SSM for command execution
 - Scale-in protection, health and lifecycle actions on the pool's own ASG
 - No Secrets Manager access: any job on a runner can use the instance role, so the registration token reaches the
-  instance over SSM, encrypted to a key only that instance holds, and never through the role
+  instance over SSM, encrypted to a key only that instance holds, and never through the role. An explicit Deny on the
+  pool's registration-token secrets holds even if `extra_instance_profile_permissions` or `extra_policies` grant them
 
 ### Lambda Permissions
 

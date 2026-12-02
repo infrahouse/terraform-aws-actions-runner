@@ -74,6 +74,23 @@ data "aws_iam_policy_document" "required_permissions" {
   }
   # No Secrets Manager grant (SEC-46): any job on a runner can use this role, and the registration
   # token reaches the instance over SSM, encrypted to a key only the instance holds.
+  #
+  # Nor may a caller's grant give the role the pool's registration-token secrets, which earlier module
+  # versions created: an explicit Deny wins over an Allow in extra_instance_profile_permissions, merged
+  # into this document, or in extra_policies, attached to the role. A caller statement with the same sid
+  # can't replace it either: this document's statements override the source documents'.
+  statement {
+    sid     = "DenyRegistrationTokenSecrets"
+    effect  = "Deny"
+    actions = ["secretsmanager:*"]
+    resources = [
+      format(
+        "arn:%s:secretsmanager:*:*:secret:%s-*",
+        data.aws_partition.current.partition,
+        local.registration_token_secret_prefix,
+      )
+    ]
+  }
 }
 
 data "aws_ami" "ubuntu" {

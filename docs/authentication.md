@@ -200,4 +200,5 @@ The module grants minimal access to credentials:
   registration-token secrets
 - Record Metric Lambda: read the GitHub credential (or `kms:Sign` with the App's key)
 - EC2 Instances: no Secrets Manager access. Any job on a runner can use the instance role, so the role reads neither
-  the GitHub credential nor any registration token
+  the GitHub credential nor any registration token. An explicit Deny on the pool's registration-token secrets holds
+  even if `extra_instance_profile_permissions` or `extra_policies` grant them
