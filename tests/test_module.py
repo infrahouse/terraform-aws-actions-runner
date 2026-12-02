@@ -21,6 +21,7 @@ from tests.conftest import (
     LOG,
     TERRAFORM_ROOT_DIR,
     GITHUB_ORG_NAME,
+    PoolRunners,
     assert_deregistration_token_deletes_runner,
     assert_error_rate_alarm,
     assert_immediate_error_alarm,
@@ -270,25 +271,28 @@ def test_module(
                 )
         finally:
             if not keep_after:
-
-                # Delete secrets with the registration token prefix
-                registration_token_secret_prefix = tf_output[
-                    "registration_token_secret_prefix"
-                ]["value"]
-                secrets_client = boto3_session.client(
-                    "secretsmanager", region_name=aws_region
-                )
-                paginator = secrets_client.get_paginator("list_secrets")
-                for page in paginator.paginate():
-                    for secret in page["SecretList"]:
-                        if secret["Name"].startswith(registration_token_secret_prefix):
-                            LOG.info(f"Deleting secret: {secret['Name']}")
-                            secrets_client.delete_secret(
-                                SecretId=secret["Name"], ForceDeleteWithoutRecovery=True
-                            )
-
-                for runner in gha.find_runners_by_label(label):
-                    gha.deregister_runner(runner)
+                try:
+                    # Delete secrets with the registration token prefix
+                    registration_token_secret_prefix = tf_output[
+                        "registration_token_secret_prefix"
+                    ]["value"]
+                    secrets_client = boto3_session.client(
+                        "secretsmanager", region_name=aws_region
+                    )
+                    paginator = secrets_client.get_paginator("list_secrets")
+                    for page in paginator.paginate():
+                        for secret in page["SecretList"]:
+                            if secret["Name"].startswith(
+                                registration_token_secret_prefix
+                            ):
+                                LOG.info(f"Deleting secret: {secret['Name']}")
+                                secrets_client.delete_secret(
+                                    SecretId=secret["Name"],
+                                    ForceDeleteWithoutRecovery=True,
+                                )
+                finally:
+                    # Whatever happened to the secrets.
+                    PoolRunners(gha, label).deregister_all()
 
 
 # The input validation tests below need no AWS account: Terraform rejects an invalid
