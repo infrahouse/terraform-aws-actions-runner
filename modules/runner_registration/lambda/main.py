@@ -27,6 +27,11 @@ import requests
 
 LOG = logging.getLogger()
 LOG.setLevel(level=logging.INFO)
+# botocore logs each request's parameters and each response's body at DEBUG, and boto3 its resource calls'
+# parameters. The delivery's SendCommand carries the ciphertext in both (SEC-46): their DEBUG records are
+# never made, whatever level the root logger is set to.
+logging.getLogger("boto3").setLevel(logging.INFO)
+logging.getLogger("botocore").setLevel(logging.INFO)
 
 # Module-scope boto3 session: created once at cold start so the ~8 MB
 # botocore endpoints.json parse runs during INIT (uncapped CPU) instead of
