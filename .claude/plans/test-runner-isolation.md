@@ -118,6 +118,10 @@ Round 1 asked for changes (six findings). Finding 1 was a design question for Al
    runner checks. In `test_module`, the sweep runs whether or not the secret clean-up failed.
 6. **Sweeps list, then delete.** A deletion while the organization's listing is paged through shifts later runners
    onto pages already read. A runner already gone (404) counts as deregistered.
+7. **The secrets' prefix from the state too** (found after round 2 was posted, not by the review). Run 1's phase-1
+   apply failed after two instances had registered: their registration token secrets were left, because the clean-up
+   took the prefix only from an output. The clean-up's state read also takes `random_string.reg_token_suffix`, at the
+   same address in every release the test upgrades from, and deletes `GH-reg-token-<suffix>-*`.
 
 Checked with mocked GitHub, AWS and Terraform (not committed): each failure point in both phases cleans up once and
 re-raises the test's error, the destroy runs with the `main.tf` the last init initialized, and other pools' runners

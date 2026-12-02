@@ -65,6 +65,10 @@ POLL_SECONDS = 30
 
 # The pool's id in the state of the test's configuration, in every release the test upgrades from.
 INSTALLATION_ID_ADDRESS = "module.actions-runner.random_uuid.installation-id"
+# The suffix of the registration token secrets' names, GH-reg-token-<suffix>-<instance id>, in the state of every
+# release the test upgrades from. The module's output registration_token_secret_prefix is GH-reg-token-<suffix>.
+REG_TOKEN_SUFFIX_ADDRESS = "module.actions-runner.random_string.reg_token_suffix"
+REG_TOKEN_SECRET_PREFIX = "GH-reg-token-"
 
 
 class MigrationStack:
@@ -99,7 +103,7 @@ class MigrationStack:
         # The pool's labels, installation_id:<id>, from the state or phase 2's output. Two only if the upgrade
         # changed the id.
         self.labels: Set[str] = set()
-        # Prefixes of the registration token secrets, from the outputs.
+        # Prefixes of the registration token secrets, from the state or the outputs.
         self.secret_prefixes: Set[str] = set()
 
     @staticmethod
@@ -117,14 +121,13 @@ class MigrationStack:
             fp.write(content)
         replace(f"{main_tf}.new", main_tf)
 
-    def installation_id(self) -> Optional[str]:
+    def state_results(self) -> Dict[str, str]:
         """
-        Return the pool's installation id from the configuration's Terraform state.
+        Return the ``result`` of each resource in the configuration's Terraform state that has one.
 
-        A failed apply keeps in state what it created. The id is in the runners' launch template, so it is in state
-        before any runner of the pool exists.
+        A failed apply keeps in state what it created.
 
-        :return: The installation id, or None if the state has none.
+        :return: The results by resource address, such as ``INSTALLATION_ID_ADDRESS``.
         :raises subprocess.CalledProcessError: If ``terraform show`` fails.
         """
         state = json.loads(
@@ -136,14 +139,26 @@ class MigrationStack:
                 text=True,
             ).stdout
         )
+        results = {}
         modules = [state.get("values", {}).get("root_module", {})]
         while modules:
             module = modules.pop()
             for resource in module.get("resources", []):
-                if resource["address"] == INSTALLATION_ID_ADDRESS:
-                    return resource["values"]["result"]
+                if "result" in (resource.get("values") or {}):
+                    results[resource["address"]] = resource["values"]["result"]
             modules.extend(module.get("child_modules", []))
-        return None
+        return results
+
+    def installation_id(self) -> Optional[str]:
+        """
+        Return the pool's installation id from the configuration's Terraform state.
+
+        The id is in the runners' launch template, so it is in state before any runner of the pool exists.
+
+        :return: The installation id, or None if the state has none.
+        :raises subprocess.CalledProcessError: If ``terraform show`` fails.
+        """
+        return self.state_results().get(INSTALLATION_ID_ADDRESS)
 
     def switch_to_local_source(self) -> None:
         """
@@ -176,7 +191,9 @@ class MigrationStack:
             failures, "restore the old version's main.tf", self._restore_registry_config
         )
         self._step(
-            failures, "read the installation id from the state", self._label_from_state
+            failures,
+            "read the installation id and the secrets' prefix from the state",
+            self._read_state,
         )
         self._step(failures, "destroy the stack", self._destroy)
         self._step(
@@ -223,16 +240,22 @@ class MigrationStack:
         run_with_retries(["terraform", "init", "-no-color"], cwd=self._dir)
         self._registry_main_tf = None
 
-    def _label_from_state(self) -> None:
+    def _read_state(self) -> None:
         """
-        Add the pool's label from the state, before the destroy empties it: phase 1 may have failed before the test
-        read it, and phase 2's apply before its output.
+        Add the pool's label and the registration token secrets' prefix from the state, before the destroy empties it.
+
+        Phase 1's apply may have failed before its output, after instances registered and their secrets were made,
+        and phase 2's apply before its output.
 
         :raises subprocess.CalledProcessError: If ``terraform show`` fails.
         """
-        installation_id = self.installation_id()
-        if installation_id is not None:
-            self.labels.add(f"installation_id:{installation_id}")
+        results = self.state_results()
+        if INSTALLATION_ID_ADDRESS in results:
+            self.labels.add(f"installation_id:{results[INSTALLATION_ID_ADDRESS]}")
+        if REG_TOKEN_SUFFIX_ADDRESS in results:
+            self.secret_prefixes.add(
+                f"{REG_TOKEN_SECRET_PREFIX}{results[REG_TOKEN_SUFFIX_ADDRESS]}"
+            )
 
     def _destroy(self) -> None:
         """
