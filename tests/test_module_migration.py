@@ -381,7 +381,8 @@ def test_module_migration(
     """
     Test the upgrade from ``from_version`` to the current version.
 
-    1. Deploy ``from_version`` with a ``role_name`` that starts with ``actions-runner-``
+    1. Deploy ``from_version`` with a ``role_name`` that starts with ``actions-runner-``, and
+       read the pool's label ``installation_id:<id>`` from its runners
     2. Verify the deregistration log group exists and write a test message to it
     3. Wait for the pool to settle, then protect every runner in service from scale-in, as
        ``gha_prerun.sh`` does for the runner that runs the CD job
@@ -390,7 +391,8 @@ def test_module_migration(
        protected runner is still in service (the refresh didn't cut its job short), then
        lift the protection, as ``gha_postrun.sh`` does
     6. Verify the log group has the same ARN and still holds the test message
-    7. Verify the runners come back online after the instance refresh
+    7. Verify the upgrade kept the installation id, and the runners come back online after the
+       instance refresh
     8. Verify no instance in service before the upgrade still is, and every instance in
        service is on the ASG's launch template version: the refresh waited for the protected
        runners and replaced them. The instance role was replaced, and runners launched with
@@ -485,6 +487,10 @@ def test_module_migration(
     )
     LOG.info("Generated main.tf for %s from registry", from_version)
 
+    gha = GitHubActions(GitHubAuth(github_token, GITHUB_ORG_NAME))
+    # The pool's label, installation_id:<id>, once phase 1 has read it from the old version's runners.
+    label: Optional[str] = None
+
     # Phase 1 applies with destroy_after=False, and phase 2's terraform_apply destroys once it is entered. A failure
     # before that destroys the old version's stack here, while main.tf still matches .terraform: left in place, it
     # holds the network fixture's subnets, and that fixture's destroy fails too.
@@ -505,6 +511,25 @@ def test_module_migration(
             old_instance_ids = in_service_instance_ids(autoscaling_client, asg_name)
             LOG.info("Instances in service before the upgrade: %s", old_instance_ids)
             assert old_instance_ids, f"{from_version} has no instances in service"
+
+            # The old version has no installation_id output, so the id comes from its runners'
+            # label. Phase 2 checks the upgrade keeps it; until then, a failure deregisters the
+            # pool's runners by it.
+            old_installation_labels = set()
+            for instance_id in sorted(old_instance_ids):
+                runner = gha.find_runner_by_label(f"instance_id:{instance_id}")
+                assert runner, f"Instance {instance_id} is in service but has no runner"
+                old_installation_labels |= {
+                    runner_label
+                    for runner_label in runner.labels
+                    if runner_label.startswith("installation_id:")
+                }
+            assert (
+                len(old_installation_labels) == 1
+            ), f"{from_version}'s runners have the labels {old_installation_labels}, not one installation_id:<id>"
+            label = old_installation_labels.pop()
+            installation_id = label.removeprefix("installation_id:")
+            LOG.info("%s's runners are labeled %s", from_version, label)
 
             iam_client = boto3_session.client("iam")
             old_role_name = tf_output["runner_role_arn"]["value"].split("/")[-1]
@@ -589,6 +614,13 @@ def test_module_migration(
                 ],
                 cwd=terraform_module_dir,
             )
+            # The destroy doesn't deregister the runners: the ASG's terminate hook and the
+            # deregistration Lambda go with the stack. After the destroy, not before, so that a
+            # GitHub error can't leave the stack in place.
+            if label is not None:
+                for runner in gha.find_runners_by_label(label):
+                    LOG.info("Deregistering runner %s (%s)", runner.name, runner.status)
+                    gha.deregister_runner(runner)
         raise
 
     # Generate main.tf for Phase 2 with local source. The current version has no
@@ -660,12 +692,14 @@ def test_module_migration(
             "✓ Migration successful - resources were moved, not destroyed/recreated, and data was preserved"
         )
 
-        # Verify runners work
-        gha = GitHubActions(GitHubAuth(github_token, GITHUB_ORG_NAME))
-        # Only this pool's runners: other test runs use the org too (see EXTRA_LABEL). The
-        # installation id is the old version's: the upgrade keeps it.
-        label = f"installation_id:{migrated_output['installation_id']['value']}"
+        # Verify runners work, only this pool's: other test runs use the org too (see EXTRA_LABEL).
         try:
+            # The new Lambdas scope by the installation id, so they manage the old runners only
+            # if the upgrade keeps it.
+            assert migrated_output["installation_id"]["value"] == installation_id, (
+                f"The upgrade from {from_version} changed the installation id from {installation_id} "
+                f"to {migrated_output['installation_id']['value']}"
+            )
             ensure_runners(
                 gha,
                 aws_region,

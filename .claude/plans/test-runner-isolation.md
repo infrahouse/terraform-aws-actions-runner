@@ -38,6 +38,9 @@ All in `tests/`, all by `awesome`:
      which have no such output, from the same directory, and writes `main.tf` for each version, so `write_main_tf()`
      adds the pass-through for the current version only. The id has had the same address
      (`random_uuid.installation-id`) since 2.13.1, so the upgrade keeps it.
+   - The migration test reads the label from phase 1's runners (by `instance_id:<id>`), since the old releases have
+     no such output, and checks that phase 2's output is the same id: the new Lambdas manage the old runners only if
+     it is.
    - The label is `f"installation_id:{...}"` in the two tests, not a new helper.
    - `ensure_runners()`, `assert_no_inspector_exclusion_tag()` and `assert_deregistration_token_deletes_runner()` take
      the pool's label (`installation_id:<uuid>`) as an argument, with no `awesome` default.
@@ -49,9 +52,12 @@ All in `tests/`, all by `awesome`:
    - The local-source `main.tf` is written right before phase 2's `terraform_apply`, not before the settle wait and the
      scale-in protection. Until then the directory still holds the old version's config, which matches `.terraform`.
    - Phase 1's `terraform_apply` and everything up to phase 2's run in `try`: phase 1 applies with
-     `destroy_after=False`, so a failed phase-1 apply or check leaks the same way. On any exception, unless `keep_after`,
-     it runs `terraform destroy` (pytest-infrahouse's `run_with_retries`, as `terraform_apply` does; 0.24.1, the
-     floor, has it) and re-raises.
+     `destroy_after=False`, so a failed phase-1 apply or check leaks the same way. On any exception, unless
+     `keep_after`, it runs `terraform destroy` (pytest-infrahouse's `run_with_retries`, as `terraform_apply` does;
+     0.24.1, the floor, has it) and re-raises.
+   - After that destroy, once phase 1 has read the label, it deregisters the pool's runners by it. The destroy doesn't:
+     the terminate hook depends on the ASG and goes first, and the deregistration Lambda goes with the stack. After
+     the destroy, not before, so that a GitHub error can't leave the stack in place.
    - Once phase 2's `terraform_apply` is entered, its own `finally` destroys, as today.
 
 ## Alternative to the new output
@@ -70,5 +76,6 @@ one the module's Lambdas use. The output is the smaller change.
 
 - `make lint`; the plan-time tests (no AWS).
 - CI's `test_module[token-noble-aws-6]`, alone in the org: the first run after this change still overlaps nothing.
-- No migration run: the migration test's change is in its failure path, and CI doesn't run it. `test_module_migration`
-  is exercised next by PR #123's local run.
+- `test_module_migration[from-4.4.1]` locally, the oldest case that runs (3.0.3 is skipped), twice: as it is, and with
+  a local-only `raise` after phase 1's apply and before phase 2's `terraform_apply`, to check the failure path destroys
+  the stack and deregisters the pool's runners. The runs are recorded in the PR.
