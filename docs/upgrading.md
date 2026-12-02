@@ -35,9 +35,10 @@ no secret, and their role can't read one. There is no input that keeps the old w
   `registration_token_secret_prefix`.
 - The instance role loses `secretsmanager:GetSecretValue` and `secretsmanager:DeleteSecret`, and gets an explicit
   Deny of every Secrets Manager action on `<registration_token_secret_prefix>-*`: a grant in
-  `extra_instance_profile_permissions` or `extra_policies` can't give them back. The registration
-  Lambda's role loses `secretsmanager:CreateSecret` and `PutSecretValue`, and gains
-  `autoscaling:DescribeAutoScalingInstances`, to read the instance's lifecycle state again before the delivery.
+  `extra_instance_profile_permissions` or `extra_policies` can't give them back.
+- The registration Lambda's role loses `secretsmanager:CreateSecret` and `PutSecretValue`, and the unused
+  `ec2:CreateTags` and `ec2:DescribeTags`. It gains `autoscaling:DescribeAutoScalingInstances`, to read the instance's
+  lifecycle state again before the delivery.
 - An instance that comes back from the warm pool is registered already: it gets nothing, as before.
 - No input or output is removed. The `registration_token_secret_prefix` output is deprecated: the Lambdas still delete
   secrets with that prefix that an earlier version left, and it goes in a major release.
