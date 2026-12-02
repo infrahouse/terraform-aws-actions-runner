@@ -20,8 +20,10 @@ from types import ModuleType, SimpleNamespace
 from typing import Dict, Iterator, List, Optional, Tuple
 from unittest import mock
 
+import boto3
 import pytest
 import requests
+from botocore.awsrequest import AWSPreparedRequest, AWSResponse
 from botocore.exceptions import ClientError, EndpointConnectionError
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -29,6 +31,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.serialization import pkcs7
 from cryptography.x509.oid import NameOID
 from github import GithubException
+from infrahouse_core.aws.ec2_instance import EC2Instance
 from infrahouse_core.aws.exceptions import IHSecretNotFound
 from infrahouse_core.aws.instance_identity import InstanceIdentityCertificates
 from infrahouse_core.registration_token_delivery import (
@@ -719,6 +722,85 @@ class FakeContext:
         self.elapsed += seconds
 
 
+class SSMStub:
+    """
+    The SSM service at botocore's ``before-send`` event: after botocore serialized the request, logged it and signed
+    it, and before any network I/O. It answers ``SendCommand`` and ``GetCommandInvocation`` with what a
+    ``FakeRunnerInstance`` makes of each command, and keeps the request bodies.
+
+    :param instance: The instance that runs the commands.
+    """
+
+    def __init__(self, instance: "FakeRunnerInstance"):
+        self.request_bodies: List[bytes] = []
+        self._instance = instance
+        self._result: Optional[Tuple[int, str, str]] = None
+
+    def __call__(self, request: AWSPreparedRequest, **kwargs) -> AWSResponse:
+        """
+        :param request: The serialized, signed request.
+        :return: SSM's response, which botocore then parses and logs.
+        """
+        target = request.headers["X-Amz-Target"]
+        operation = (target.decode() if isinstance(target, bytes) else target).split(
+            "."
+        )[-1]
+        self.request_bodies.append(request.body)
+        body = json.loads(request.body)
+        if operation == "SendCommand":
+            self._result = self._instance.execute_command(
+                body["Parameters"]["commands"][0]
+            )
+            reply = {
+                "Command": {
+                    "CommandId": "0b8c6e4e-1d2a-4f5e-9c3b-7a6d5e4f3c2b",
+                    "DocumentName": body["DocumentName"],
+                    "InstanceIds": body["InstanceIds"],
+                    "Parameters": body["Parameters"],
+                    "Status": "Pending",
+                }
+            }
+        elif operation == "GetCommandInvocation":
+            exit_code, stdout, stderr = self._result
+            reply = {
+                "CommandId": body["CommandId"],
+                "InstanceId": body["InstanceId"],
+                "Status": "Success" if exit_code == 0 else "Failed",
+                "ResponseCode": exit_code,
+                "StandardOutputContent": stdout,
+                "StandardErrorContent": stderr,
+            }
+        else:
+            raise AssertionError(f"The Lambda called SSM's {operation}.")
+        return AWSResponse(
+            request.url,
+            200,
+            {"Content-Type": "application/x-amz-json-1.1"},
+            SimpleNamespace(stream=lambda **_: iter([json.dumps(reply).encode()])),
+        )
+
+
+class SDKRunnerInstance(EC2Instance):
+    """
+    A runner instance whose SSM commands go through infrahouse-core's real ``EC2Instance.execute_command()`` and
+    botocore, to an ``SSMStub``. Its lifecycle state is the fake instance's.
+
+    :param fake: The fake instance behind the stub.
+    :param session: A session whose SSM calls the stub answers.
+    """
+
+    def __init__(self, fake: "FakeRunnerInstance", session: boto3.Session):
+        super().__init__(instance_id=INSTANCE_ID, session=session)
+        self._fake = fake
+
+    @property
+    def lifecycle_state(self) -> str:
+        """
+        :return: The fake instance's lifecycle state.
+        """
+        return self._fake.lifecycle_state
+
+
 @pytest.fixture(scope="module")
 def identity_signer() -> IdentitySigner:
     """
@@ -1361,3 +1443,48 @@ def test_first_github_check_failure_abandons(registration):
 def test_handler_returns_nothing(registration):
     """The handler's return value can't carry the token or the ciphertext."""
     assert registration.run() is None
+
+
+@pytest.fixture
+def sdk_loggers_unset() -> Iterator[None]:
+    """
+    Leave botocore's and boto3's loggers with no level, as the Lambda runtime does, until the test ends.
+
+    tests/conftest.py's ``setup_logging()`` turns botocore down to WARNING for the whole session, which would hide
+    what the Lambda must turn down itself. Request this before ``registration``, which imports the Lambda.
+    """
+    loggers = [logging.getLogger(name) for name in ("boto3", "botocore")]
+    levels = [logger.level for logger in loggers]
+    for logger in loggers:
+        logger.setLevel(logging.NOTSET)
+    yield
+    for logger, level in zip(loggers, levels):
+        logger.setLevel(level)
+
+
+def test_sdk_logs_no_ciphertext(sdk_loggers_unset, registration, monkeypatch, caplog):
+    """
+    With the root logger at DEBUG, the delivery's SendCommand goes through infrahouse-core's real
+    ``EC2Instance.execute_command()`` and botocore's serialization and parsing, which log requests and responses at
+    DEBUG. The command carries the ciphertext, and no log record does.
+    """
+    session = boto3.Session(
+        aws_access_key_id="AKIAIOSFODNN7EXAMPLE",
+        aws_secret_access_key="not-a-real-secret-key",
+        region_name=REGION,
+    )
+    stub = SSMStub(registration.instance)
+    session.events.register("before-send.ssm", stub)
+    instance = SDKRunnerInstance(registration.instance, session)
+    monkeypatch.setattr(registration.module, "ASGInstance", lambda **kwargs: instance)
+
+    with caplog.at_level(logging.DEBUG):
+        registration.run()
+
+    ciphertext = registration.instance.ciphertext_b64
+    assert registration.instance.decrypted_token == REGISTRATION_TOKEN
+    assert any(ciphertext.encode() in body for body in stub.request_bodies)
+    for secret in (GITHUB_TOKEN, REGISTRATION_TOKEN, ciphertext):
+        assert secret not in caplog.text
+    for line in re.findall(".{1,64}", ciphertext):
+        assert line not in caplog.text
