@@ -8,6 +8,7 @@ policies, and follow a warm-pool instance from its registration before hibernati
 The delivery's commands carry the ciphertext in their parameters. Nothing here logs a command's parameters.
 """
 
+import json
 import logging
 from time import monotonic, sleep
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -30,6 +31,17 @@ DELIVERY_MARK = "base64 -d"
 WARM_RESTING_STATES = ("Warmed:Hibernated", "Warmed:Stopped", "Warmed:Running")
 
 POLL_SECONDS = 15
+
+#: A caller's policy that grants every secret, as one in ``extra_policies`` could: the simulation adds it to the
+#: instance role's own policies.
+WILDCARD_SECRETS_POLICY = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Action": "secretsmanager:*", "Resource": "*"}
+        ],
+    }
+)
 
 
 class PoolRegistrationChecks:
@@ -114,44 +126,53 @@ class PoolRegistrationChecks:
 
     def assert_instance_role_denies_token_secrets(self, role_arn: str) -> None:
         """
-        Fail unless the instance role can neither read nor delete a registration-token secret, and still may do
-        what scale-in protection during a job uses (``gha_prerun.sh`` and ``gha_postrun.sh``).
+        Fail unless the instance role can neither read nor delete a registration-token secret, even with a caller's
+        grant for them; keeps a caller's other grants; and may still do what scale-in protection during a job uses
+        (``gha_prerun.sh`` and ``gha_postrun.sh``).
 
-        ``iam:SimulatePrincipalPolicy`` evaluates every policy attached to the role. The command history checks
-        show that a job can't read another instance's SSM commands either.
+        ``test_data/actions-runner`` passes a caller's grants in ``extra_instance_profile_permissions``, merged into
+        the role's policy: one for ``GH-reg-token-*`` secrets, one for an SSM parameter. ``iam:SimulatePrincipalPolicy``
+        evaluates every policy of the role, then again with ``WILDCARD_SECRETS_POLICY`` added, as a policy in
+        ``extra_policies`` would be. The command history checks show that a job can't read another instance's SSM
+        commands either.
 
         :param role_arn: The instance role.
         :raises AssertionError: If a decision differs.
         """
         account_id = role_arn.split(":")[4]
         instance_id = self.in_service_instance_ids[0]
-        secret_arn = (
+        token_secret_arn = (
             f"arn:aws:secretsmanager:{self._region}:{account_id}:secret:"
             f"{self._secret_prefix}-{instance_id}-AbCdEf"
         )
+        other_secret_arn = f"arn:aws:secretsmanager:{self._region}:{account_id}:secret:not-a-registration-token-AbCdEf"
+        parameter_arn = f"arn:aws:ssm:{self._region}:{account_id}:parameter/actions-runner-test/caller-grant"
         asg_arn = self._group["AutoScalingGroupARN"]
-        expected = [
-            ("secretsmanager:GetSecretValue", secret_arn, "implicitDeny"),
-            ("secretsmanager:DeleteSecret", secret_arn, "implicitDeny"),
-            ("secretsmanager:GetSecretValue", "*", "implicitDeny"),
-            ("ssm:ListCommands", "*", "implicitDeny"),
-            ("ssm:ListCommandInvocations", "*", "implicitDeny"),
-            ("ssm:GetCommandInvocation", "*", "implicitDeny"),
-            ("ec2:DescribeInstances", "*", "allowed"),
-            ("autoscaling:DescribeAutoScalingInstances", "*", "allowed"),
-            ("autoscaling:SetInstanceProtection", asg_arn, "allowed"),
-        ]
-        iam_client = self._session.client("iam")
-        for action, resource_arn, decision in expected:
-            actual = iam_client.simulate_principal_policy(
-                PolicySourceArn=role_arn,
-                ActionNames=[action],
-                ResourceArns=[resource_arn],
-            )["EvaluationResults"][0]["EvalDecision"]
-            LOG.info("%s: %s on %s: %s", role_arn, action, resource_arn, actual)
-            assert (
-                actual == decision
-            ), f"Instance role {role_arn}: {action} on {resource_arn} is {actual}, expected {decision}."
+        self._assert_decisions(
+            role_arn,
+            [
+                ("secretsmanager:GetSecretValue", token_secret_arn, "explicitDeny"),
+                ("secretsmanager:DeleteSecret", token_secret_arn, "explicitDeny"),
+                ("secretsmanager:GetSecretValue", other_secret_arn, "implicitDeny"),
+                ("ssm:ListCommands", "*", "implicitDeny"),
+                ("ssm:ListCommandInvocations", "*", "implicitDeny"),
+                ("ssm:GetCommandInvocation", "*", "implicitDeny"),
+                ("ssm:GetParameter", parameter_arn, "allowed"),
+                ("ec2:DescribeInstances", "*", "allowed"),
+                ("autoscaling:DescribeAutoScalingInstances", "*", "allowed"),
+                ("autoscaling:SetInstanceProtection", asg_arn, "allowed"),
+            ],
+        )
+        self._assert_decisions(
+            role_arn,
+            [
+                ("secretsmanager:GetSecretValue", token_secret_arn, "explicitDeny"),
+                ("secretsmanager:DeleteSecret", token_secret_arn, "explicitDeny"),
+                ("secretsmanager:GetSecretValue", other_secret_arn, "allowed"),
+                ("autoscaling:SetInstanceProtection", asg_arn, "allowed"),
+            ],
+            policy_inputs=[WILDCARD_SECRETS_POLICY],
+        )
 
     def assert_no_token_secrets(self) -> None:
         """
@@ -229,6 +250,39 @@ class PoolRegistrationChecks:
         )["AutoScalingGroups"][0]
 
     # --- Protected methods ---
+
+    def _assert_decisions(
+        self,
+        role_arn: str,
+        expected: List[Tuple[str, str, str]],
+        policy_inputs: Optional[List[str]] = None,
+    ) -> None:
+        """
+        Fail unless ``iam:SimulatePrincipalPolicy`` decides each action on its resource as expected.
+
+        :param role_arn: The role.
+        :param expected: Each action, its resource and the decision: ``allowed``, ``explicitDeny`` or
+            ``implicitDeny``.
+        :param policy_inputs: Policies to evaluate along with the role's own.
+        :raises AssertionError: If a decision differs.
+        """
+        iam_client = self._session.client("iam")
+        for action, resource_arn, decision in expected:
+            actual = iam_client.simulate_principal_policy(
+                PolicySourceArn=role_arn,
+                PolicyInputList=policy_inputs or [],
+                ActionNames=[action],
+                ResourceArns=[resource_arn],
+            )["EvaluationResults"][0]["EvalDecision"]
+            context = (
+                f" with {len(policy_inputs)} added policies" if policy_inputs else ""
+            )
+            LOG.info(
+                "%s%s: %s on %s: %s", role_arn, context, action, resource_arn, actual
+            )
+            assert (
+                actual == decision
+            ), f"Instance role {role_arn}{context}: {action} on {resource_arn} is {actual}, expected {decision}."
 
     def _deliveries(self, instance_id: str) -> Tuple[int, int]:
         """
