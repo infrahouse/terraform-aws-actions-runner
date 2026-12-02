@@ -273,18 +273,32 @@ def _lifecycle_event(hook_name: str) -> dict:
     :param hook_name: The lifecycle hook's name: ``registration`` or ``bootstrap``.
     :return: The event.
     """
-    return {"detail": {"LifecycleHookName": hook_name, "EC2InstanceId": INSTANCE_ID}}
+    return {
+        "detail": {
+            "AutoScalingGroupName": ASG_NAME,
+            "LifecycleHookName": hook_name,
+            "EC2InstanceId": INSTANCE_ID,
+        }
+    }
 
 
 def _mock_asg(module: ModuleType, monkeypatch) -> mock.MagicMock:
     """
     Replace the registration Lambda's ``ASGInstance``, ``ASG`` and hook handlers with mocks.
 
+    The registration hook takes the group's name from the event: the instance's ``asg_name``, an EC2 call
+    that can fail, fails the test if it's read.
+
     :param module: The imported registration Lambda.
     :param monkeypatch: pytest's monkeypatch fixture.
     :return: The ``ASG`` class mock; its ``return_value`` is the ASG.
     """
-    asg_instance = mock.MagicMock(instance_id=INSTANCE_ID, asg_name=ASG_NAME)
+    asg_instance = mock.MagicMock(instance_id=INSTANCE_ID)
+    type(asg_instance).asg_name = mock.PropertyMock(
+        side_effect=AssertionError(
+            "The registration hook read the group's name from EC2."
+        )
+    )
     monkeypatch.setattr(
         module, "ASGInstance", mock.MagicMock(return_value=asg_instance)
     )
@@ -514,7 +528,7 @@ class FakeRunnerInstance:
 
     :param events: Where to record what happens.
     :param signer: Who signs the identity document.
-    :param lifecycle_state: The Auto Scaling lifecycle state.
+    :param lifecycle_state: The Auto Scaling lifecycle state, or an exception reading it raises.
     """
 
     def __init__(
@@ -524,7 +538,6 @@ class FakeRunnerInstance:
         lifecycle_state: str = "Pending:Wait",
     ):
         self.instance_id = INSTANCE_ID
-        self.asg_name = ASG_NAME
         self.state = lifecycle_state
         self.document = signer.document()
         # What the key request and the delivery return instead of doing their work: an exception to raise, or
@@ -538,12 +551,20 @@ class FakeRunnerInstance:
         self._key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
     @property
+    def asg_name(self) -> str:
+        """
+        :raise AssertionError: always. ``ASGInstance.asg_name`` reads the instance's tags from EC2, a call that can
+            fail before the action is abandoned: the Lambda takes the group's name from the event.
+        """
+        raise AssertionError("The registration hook read the group's name from EC2.")
+
+    @property
     def lifecycle_state(self) -> str:
         """
         :return: The Auto Scaling lifecycle state, as ``ASGInstance.lifecycle_state`` reads it.
         """
         self._events.append(("lifecycle_state", self.state))
-        return self.state
+        return self._outcome(self.state)
 
     def execute_command(
         self, command: str, send_timeout: int = 600, execution_timeout: int = 60
@@ -597,7 +618,7 @@ class FakeRunnerInstance:
         return 0, reply, ""
 
     @staticmethod
-    def _outcome(outcome) -> Optional[Tuple[int, str, str]]:
+    def _outcome(outcome):
         """
         :return: The planned outcome, or ``None`` to run the command; raises it if it's an exception.
         """
@@ -919,6 +940,16 @@ def _mint_fails(registration) -> None:
     )
 
 
+def _mint_response_without_token(registration) -> None:
+    """GitHub answers 201 with no ``token``: infrahouse-core 1.5.1 raises KeyError."""
+    registration.gha.mint_error = KeyError("token")
+
+
+def _gone_on_reread(registration) -> None:
+    """Auto Scaling lists no such instance when the state is read again: infrahouse-core 1.5.1 raises IndexError."""
+    registration.instance.state = IndexError("list index out of range")
+
+
 REGISTRATION_FAILURES = [
     _Failure(
         "ssm-agent-never-online",
@@ -982,7 +1013,11 @@ REGISTRATION_FAILURES = [
         IHTokenDeliveryRejected,
         "lifecycle_state",
     ),
+    _Failure("gone-on-reread", _gone_on_reread, RuntimeError, "lifecycle_state"),
     _Failure("mint-fails", _mint_fails, requests.HTTPError, "mint"),
+    _Failure(
+        "mint-response-without-token", _mint_response_without_token, ValueError, "mint"
+    ),
     _Failure(
         "delivery-exit-1",
         _set_instance("delivery_outcome", (1, "", "flock: timeout")),
@@ -1025,6 +1060,98 @@ def test_registration_failure_abandons_and_raises(registration, failure):
         assert "mint" not in names
         assert registration.instance.ciphertext_b64 is None
     assert registration.instance.decrypted_token is None
+
+
+def test_group_name_comes_from_the_event(registration):
+    """
+    The action is completed in the group the event names: the Lambda reads no group name from the instance's tags,
+    an EC2 call that could fail before the action is abandoned (``FakeRunnerInstance.asg_name`` raises).
+    """
+    registration.run()
+
+    registration.module.ASG.assert_called_once_with(
+        asg_name=ASG_NAME, session=registration.module._session
+    )
+    assert _completions(registration.events) == ["CONTINUE"]
+
+
+def test_bad_function_arn_abandons(registration):
+    """An ARN the account and region can't be read from fails like any other step: ABANDON, then raise."""
+    with pytest.raises(ValueError, match="Not a Lambda function ARN"):
+        registration.run(
+            FakeContext(function_arn=f"arn:aws:iam::{ACCOUNT_ID}:role/registration")
+        )
+
+    assert "key_request" not in _names(registration.events)
+    assert _completions(registration.events) == ["ABANDON"]
+
+
+def _reject_completion(registration, rejections: Dict[str, str]) -> List[ClientError]:
+    """
+    Make completing the action fail for the given results, after the attempt is recorded.
+
+    :param rejections: The AWS error code each rejected result gets, by result.
+    :return: The errors the rejected completions raised, in order; filled as they happen.
+    """
+    raised: List[ClientError] = []
+    original = registration.asg.complete_lifecycle_action.side_effect
+
+    def complete(**kwargs):
+        original(**kwargs)
+        if kwargs["result"] in rejections:
+            raised.append(
+                ClientError(
+                    {"Error": {"Code": rejections[kwargs["result"]], "Message": "No."}},
+                    "CompleteLifecycleAction",
+                )
+            )
+            raise raised[-1]
+
+    registration.asg.complete_lifecycle_action.side_effect = complete
+    return raised
+
+
+@pytest.mark.parametrize(
+    "listed, delivered",
+    [([True], False), ([False, False, True], True)],
+    ids=["listed-at-start", "listed-after-delivery"],
+)
+def test_rejected_continue_abandons(registration, listed, delivered):
+    """
+    Once GitHub listed the runner at the start, or this invocation delivered its token, the action is this
+    invocation's: when CONTINUE fails, it completes the action with ABANDON and raises. GitHub listing the runner
+    doesn't make it another invocation's, so GitHub isn't asked again.
+    """
+    registration.gha._listed = listed
+    rejected = _reject_completion(registration, {"CONTINUE": "ThrottlingException"})
+
+    with pytest.raises(ClientError) as raised:
+        registration.run()
+
+    assert raised.value is rejected[0]
+    names = _names(registration.events)
+    # Nothing after the rejected CONTINUE but ABANDON: no second look at GitHub.
+    assert names[names.index("complete") :] == ["complete", "complete"]
+    assert _completions(registration.events) == ["CONTINUE", "ABANDON"]
+    assert "ensure_secret" not in names
+    assert (registration.instance.decrypted_token == REGISTRATION_TOKEN) is delivered
+
+
+def test_continue_and_abandon_both_rejected(registration):
+    """
+    When the action isn't pending any more, ABANDON fails as CONTINUE did: that error propagates, chained to the
+    first, so the alarm fires.
+    """
+    rejected = _reject_completion(
+        registration, {"CONTINUE": "ValidationError", "ABANDON": "ValidationError"}
+    )
+
+    with pytest.raises(ClientError) as raised:
+        registration.run()
+
+    assert raised.value is rejected[1]
+    assert raised.value.__context__ is rejected[0]
+    assert _completions(registration.events) == ["CONTINUE", "ABANDON"]
 
 
 def test_wrong_account_from_context_gets_no_token(registration):
