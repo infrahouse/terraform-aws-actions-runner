@@ -73,8 +73,9 @@ MIN_KEY_REQUEST_SEND_TIMEOUT = 30
 
 # What the registration of an instance can raise: a delivery step refused or failed
 # (IHTokenDelivery*, an IHCoreException), an SSM, Auto Scaling or Secrets Manager error, a GitHub
-# error or an unexpected GitHub response (ValueError), an instance that is gone (RuntimeError), or a
-# timeout. Each completes the action with ABANDON (unless GitHub lists the runner) and is re-raised.
+# error, a GitHub response without a token or a function ARN that isn't a Lambda's (ValueError), an
+# instance that is gone (RuntimeError), or a timeout. Each completes the action with ABANDON (unless
+# another invocation delivered) and is re-raised.
 REGISTRATION_ERRORS = (
     IHCoreException,
     ClientError,
@@ -101,12 +102,16 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
     An instance GitHub lists is back from the warm pool and registered: it gets nothing, and its action
     is completed with ``CONTINUE``.
 
-    Any failure completes the action with ``ABANDON``, unless GitHub lists the runner by then: another
-    invocation for the same action (EventBridge delivers at least once) delivered the token, the runner
-    registered, and that invocation completes the action. Either way, the error is re-raised, so the
-    invocation fails and the function's error alarm fires.
+    Any failure before the token is delivered completes the action with ``ABANDON``, unless GitHub lists the
+    runner by then: another invocation for the same action (EventBridge delivers at least once) delivered the
+    token, the runner registered, and that invocation completes the action. Once this invocation has delivered
+    the token, or found the runner listed at the start, the action is its own to complete: if ``CONTINUE``
+    fails, it completes the action with ``ABANDON``. Either way, the error is re-raised, so the invocation
+    fails and the function's error alarm fires.
 
     :param asg_instance: The instance the action is for.
+    :param asg_name: The name of the instance's Auto Scaling group, from the lifecycle event: completing the
+        action needs no lookup that could fail first.
     :param hook_name: The lifecycle hook's name.
     :param gha: The organization's runners on GitHub.
     :param context: The Lambda context: the time left, and the function's ARN, which gives the account
@@ -120,6 +125,7 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
     def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         asg_instance: ASGInstance,
+        asg_name: str,
         hook_name: str,
         gha: GitHubActions,
         context: Any,
@@ -127,6 +133,8 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         session: boto3.Session,
         certificates: InstanceIdentityCertificates,
     ):
+        # Nothing here calls AWS or GitHub, or can fail on the event's values: whatever can fail runs in
+        # handle(), which abandons the action when it does.
         self._asg_instance = asg_instance
         self._hook_name = hook_name
         self._gha = gha
@@ -134,10 +142,7 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         self._secret_prefix = secret_prefix
         self._session = session
         self._certificates = certificates
-        self._account_id, self._region = self._account_and_region(
-            context.invoked_function_arn
-        )
-        self._asg = ASG(asg_name=asg_instance.asg_name, session=session)
+        self._asg = ASG(asg_name=asg_name, session=session)
 
     # --- Public methods ---
 
@@ -148,7 +153,6 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         :raises Exception: One of ``REGISTRATION_ERRORS``, after the action is completed with ``ABANDON``
             or left to the invocation that delivered.
         """
-        listed = False
         try:
             listed = self._runner_is_listed()
             if listed:
@@ -158,12 +162,15 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
                 )
             else:
                 self._deliver_token()
-            self._complete_action("CONTINUE")
         except REGISTRATION_ERRORS as err:
             LOG.error("The registration of %s failed: %s", self._instance_id, err)
             self._abandon_unless_listed()
             raise
 
+        # GitHub listed the runner at the start, or this invocation delivered its token: the action is this
+        # invocation's to complete. A runner GitHub lists from here on is that runner, not proof that another
+        # invocation took the action over.
+        self._continue_or_abandon()
         if listed:
             # After the action is complete, so that a failed delete can't hold up a registered runner.
             self._remove_leftover_secret()
@@ -181,7 +188,8 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
 
     def _abandon_unless_listed(self) -> None:
         """
-        Complete the action with ``ABANDON``, unless GitHub lists the runner now.
+        After a failure before this invocation delivered the token: complete the action with ``ABANDON``,
+        unless GitHub lists the runner now, which only another invocation's delivery can explain.
 
         If GitHub can't be checked, the action is abandoned too, and that error propagates.
         """
@@ -215,6 +223,27 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
             result,
         )
 
+    def _continue_or_abandon(self) -> None:
+        """
+        Complete the action with ``CONTINUE``. If that fails, complete it with ``ABANDON`` and raise.
+
+        Completing with ``ABANDON`` fails too when the action isn't pending any more, and then that error
+        propagates, chained to the first.
+
+        :raises Exception: One of ``REGISTRATION_ERRORS``.
+        """
+        try:
+            self._complete_action("CONTINUE")
+        except REGISTRATION_ERRORS as err:
+            LOG.error(
+                "Couldn't complete lifecycle hook %s for %s with CONTINUE: %s. Abandoning it.",
+                self._hook_name,
+                self._instance_id,
+                err,
+            )
+            self._complete_action("ABANDON")
+            raise
+
     def _deliver_token(self) -> None:
         """
         Deliver a new registration token to the instance, in the order the sender requires.
@@ -222,10 +251,13 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         :raises IHTokenDeliveryRejected: When the instance's reply or state fails a check, or GitHub
             lists the runner by the time the token would be minted.
         """
+        account_id, region = self._account_and_region(
+            self._context.invoked_function_arn
+        )
         sender = RegistrationTokenSender(
             self._asg_instance,
-            self._account_id,
-            self._region,
+            account_id,
+            region,
             certificates=self._certificates,
         )
         sender.request_key(send_timeout=self._key_request_send_timeout())
@@ -233,18 +265,13 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         self._asg.record_lifecycle_action_heartbeat(
             hook_name=self._hook_name, instance_id=self._instance_id
         )
-        # A new ASGInstance: the state must be read now, not from a cache made before the key request.
-        sender.ensure_pending_wait(
-            ASGInstance(
-                instance_id=self._instance_id, session=self._session
-            ).lifecycle_state
-        )
+        sender.ensure_pending_wait(self._lifecycle_state())
         if self._runner_is_listed():
             raise IHTokenDeliveryRejected(
                 f"GitHub lists the runner of {self._instance_id} now: it gets no token."
             )
         # The token is minted here and lives only in this call.
-        sender.deliver(self._gha.registration_token)
+        sender.deliver(self._registration_token())
 
     def _key_request_send_timeout(self) -> int:
         """
@@ -263,6 +290,33 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
                 "Lambda's timeout, to 300 or more."
             )
         return send_timeout
+
+    def _lifecycle_state(self) -> str:
+        """
+        :return: The instance's lifecycle state, read now: from a new ASGInstance, not from the cache of one
+            made before the key request.
+        :raises RuntimeError: When Auto Scaling lists no such instance now, or no state for it.
+        """
+        try:
+            return ASGInstance(
+                instance_id=self._instance_id, session=self._session
+            ).lifecycle_state
+        except (IndexError, KeyError) as err:
+            raise RuntimeError(
+                f"Auto Scaling has no lifecycle state for {self._instance_id}: it isn't in a group now."
+            ) from err
+
+    def _registration_token(self) -> str:
+        """
+        :return: A new registration token from GitHub. Only the caller holds it.
+        :raises ValueError: When GitHub's response holds no token. The message has nothing of the response.
+        """
+        try:
+            return self._gha.registration_token
+        except (KeyError, TypeError) as err:
+            raise ValueError(
+                "GitHub's response to the registration token request holds no token."
+            ) from err
 
     def _remove_leftover_secret(self) -> None:
         """
@@ -360,7 +414,10 @@ def lambda_handler(event, context):
         instance_id=event["detail"]["EC2InstanceId"], session=_session
     )
     if hook_name == HOOK_REGISTRATION:
-        github_token = _get_github_token_or_abandon(asg_instance, hook_name)
+        # The group's name from the event, not from the instance's tags: abandoning the action must not
+        # depend on an EC2 call that can fail first.
+        asg_name = event["detail"]["AutoScalingGroupName"]
+        github_token = _get_github_token_or_abandon(asg_instance, asg_name, hook_name)
     else:
         github_token = _get_github_token(environ["GITHUB_ORG_NAME"])
     github = GitHubAuth(github_token, environ["GITHUB_ORG_NAME"])
@@ -376,6 +433,7 @@ def lambda_handler(event, context):
         """
         RegistrationHook(
             asg_instance,
+            asg_name,
             hook_name,
             gha,
             context,
@@ -400,7 +458,9 @@ def lambda_handler(event, context):
         LOG.info(f"Ignoring hook {hook_name}")
 
 
-def _get_github_token_or_abandon(asg_instance: ASGInstance, hook_name: str) -> str:
+def _get_github_token_or_abandon(
+    asg_instance: ASGInstance, asg_name: str, hook_name: str
+) -> str:
     """
     Return a GitHub token for the registration hook, or abandon the instance's lifecycle action.
 
@@ -409,6 +469,7 @@ def _get_github_token_or_abandon(asg_instance: ASGInstance, hook_name: str) -> s
     invocation fails, and the function's error alarm fires.
 
     :param asg_instance: The instance the lifecycle action is for.
+    :param asg_name: The name of the instance's Auto Scaling group, from the lifecycle event.
     :param hook_name: The lifecycle hook's name.
     :return: The GitHub token.
     :raises Exception: What getting the token raised, one of ``GITHUB_TOKEN_ERRORS``.
@@ -422,7 +483,7 @@ def _get_github_token_or_abandon(asg_instance: ASGInstance, hook_name: str) -> s
             hook_name,
             asg_instance.instance_id,
         )
-        ASG(asg_name=asg_instance.asg_name, session=_session).complete_lifecycle_action(
+        ASG(asg_name=asg_name, session=_session).complete_lifecycle_action(
             hook_name=hook_name,
             result="ABANDON",
             instance_id=asg_instance.instance_id,
