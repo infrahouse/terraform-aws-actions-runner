@@ -38,13 +38,16 @@ All in `tests/`, all by `awesome`:
      which have no such output, from the same directory, and writes `main.tf` for each version, so `write_main_tf()`
      adds the pass-through for the current version only. The id has had the same address
      (`random_uuid.installation-id`) since 2.13.1, so the upgrade keeps it.
-   - The migration test reads the label from phase 1's runners (by `instance_id:<id>`), since the old releases have
-     no such output, and checks that phase 2's output is the same id: the new Lambdas manage the old runners only if
-     it is.
+   - The migration test reads the id from phase 1's state (`module.actions-runner.random_uuid.installation-id`), since
+     the old releases have no such output, before it looks up any runner. It then checks each instance in service is
+     one of the pool's runners, and that phase 2's output is the same id: the new Lambdas manage the old runners only
+     if it is. (Round 1 of the review; at first it read the label from the runners found by `instance_id:<id>`.)
    - The label is `f"installation_id:{...}"` in the two tests, not a new helper.
    - `ensure_runners()`, `assert_no_inspector_exclusion_tag()` and `assert_deregistration_token_deletes_runner()` take
      the pool's label (`installation_id:<uuid>`) as an argument, with no `awesome` default.
    - Both teardowns deregister only runners with that label, offline ones included.
+   - Every runner lookup is among the pool's runners (`PoolRunners`, in `conftest.py`), never in the whole organization
+     by another label such as `instance_id:<id>`. (Round 1.)
    - `extra_labels = ["awesome"]` stays in the fixtures. Finding runners by it was the only check that extra labels
      reach the runners, so `ensure_runners()` asserts that each runner in service carries `awesome`
      (`GitHubActionsRunner.labels`).
@@ -62,6 +65,8 @@ All in `tests/`, all by `awesome`:
      the destroy. Phase 1's apply can fail after runners registered: the pool's instances bootstrap during the apply,
      and the id is in the launch template, so it is in state before any runner exists.
    - Once phase 2's `terraform_apply` is entered, its own `finally` destroys, as today.
+
+   Round 1 of the review replaced the last bullet: see "Review of `d6fb3df`".
 
 ## Alternative to the new output
 
@@ -82,3 +87,38 @@ one the module's Lambdas use. The output is the smaller change.
 - `test_module_migration[from-4.4.1]` locally, the oldest case that runs (3.0.3 is skipped), twice: as it is, and with
   a local-only `raise` after phase 1's apply and before phase 2's `terraform_apply`, to check the failure path destroys
   the stack and deregisters the pool's runners. The runs are recorded in the PR.
+
+## Review of `d6fb3df`
+
+Round 1 asked for changes (six findings). Finding 1 was a design question for Aleks.
+
+1. **The label from the state first** (Aleks: yes). Phase 1 reads the id from the state right after its apply, then
+   matches each instance in service among the pool's runners. No lookup in the whole organization by `instance_id:<id>`
+   decides which runners the clean-up deletes.
+2. **Lookups among the pool's runners.** `PoolRunners` lists the pool's runners once per check.
+   - `ensure_runners()` seeds the ASG from an online runner of the pool, requires at least one instance, and matches
+     each instance among the pool's runners, listed again after the refresh. An instance without an online runner of
+     the pool is retried, not an `AttributeError`. `awesome` is checked on those matched runners.
+   - `assert_deregistration_token_deletes_runner()` checks the deleted runner's id is gone from the pool's runners.
+3. **One clean-up that owns the destroy** (`MigrationStack`, in the migration test). Both phases apply with
+   `destroy_after=False`. Whatever stage the test reached, the clean-up runs once (not with `--keep-after`):
+   1. If the switch to the local source didn't finish its init, put the old `main.tf` back and initialize it.
+   2. Read the id from the state: phase 1 may have failed before the test read it, phase 2's apply before its output.
+   3. Destroy.
+   4. Delete the registration token secrets, by the outputs' prefixes.
+   5. Deregister the runners of each label: phase 1's, phase 2's output (if the upgrade changed the id), the state's.
+
+   Each step runs whether or not an earlier one failed. A failed step (Terraform, the file system, GitHub, AWS) is
+   logged. If the test failed, the failure is noted on the test's error (`add_note`), and the test's error is re-raised.
+   If it passed, the clean-up raises an `ExceptionGroup`. Any other error is a bug in the test, and stops the clean-up.
+4. **The switch to the local source is guarded.** `main.tf` is replaced whole (`main.tf.new`, then renamed), so a
+   failed write leaves the old one. The switch runs `terraform init` itself, inside the guard. Until that init
+   succeeds, the clean-up destroys with the old `main.tf`.
+5. **The runner sweep covers all of phase 2**, including an apply that fails before its output and a check before the
+   runner checks. In `test_module`, the sweep runs whether or not the secret clean-up failed.
+6. **Sweeps list, then delete.** A deletion while the organization's listing is paged through shifts later runners
+   onto pages already read. A runner already gone (404) counts as deregistered.
+
+Checked with mocked GitHub, AWS and Terraform (not committed): each failure point in both phases cleans up once and
+re-raises the test's error, the destroy runs with the `main.tf` the last init initialized, and other pools' runners
+are never touched.
