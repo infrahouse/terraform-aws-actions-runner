@@ -15,9 +15,10 @@ When an EC2 instance launches in the Auto Scaling Group:
    - If GitHub lists the instance's runner already (back from the warm pool), completes the lifecycle action and
      delivers nothing
    - Otherwise delivers a registration token to the instance over SSM, with infrahouse-core's
-     `RegistrationTokenSender`: the instance makes a key in a ramfs and replies with its identity document signed by
-     AWS; the Lambda verifies it, records a heartbeat, checks the instance is still `*Pending:Wait` and its runner
-     still unlisted, then mints the token and writes it encrypted to that key. The token is never in a secret
+     `RegistrationTokenSender`: after a heartbeat, the instance makes a key in a ramfs and replies with its identity
+     document signed by AWS; the Lambda verifies it, records another heartbeat, checks the instance is still
+     `*Pending:Wait` and its runner still unlisted, then mints the token and writes it encrypted to that key. The
+     token is never in a secret
    - Completes the lifecycle action, allowing the instance to continue launching; Puppet on the instance registers
      the runner with the delivered token
 
@@ -69,10 +70,10 @@ When the function can't get a GitHub token on the registration hook (for example
 unreachable, or GitHub refuses the App's JWT), it completes the lifecycle action with `ABANDON` at once, so the ASG
 replaces the instance, and the invocation fails, so the error alarm fires.
 
-A failed delivery does the same: the SSM agent not online within 240 seconds, a reply whose identity document doesn't
+A failed delivery does the same: the SSM agent not online within 180 seconds, a reply whose identity document doesn't
 verify, an instance no longer waiting in its launch hook, or a failed SSM command. One exception: if GitHub lists the
 runner by then, another invocation for the same lifecycle action delivered the token, and the function leaves the
-action to it, but still fails. The function's timeout (`lambda_timeout`) must be 300 seconds or more.
+action to it, but still fails. The function's timeout (`lambda_timeout`) must be 420 seconds or more.
 
 If instances fail to register:
 - Verify the GitHub credentials are valid (with `kms`, that the Lambda role may `kms:Sign` with the key)

@@ -39,8 +39,9 @@ no secret, and their role can't read one. There is no input that keeps the old w
 - An instance that comes back from the warm pool is registered already: it gets nothing, as before.
 - No input or output is removed. The `registration_token_secret_prefix` output is deprecated: the Lambdas still delete
   secrets with that prefix that an earlier version left, and it goes in a major release.
-- `allowed_drain_time` is the registration Lambda's timeout. The key request waits up to 240 seconds for a new
-  instance's SSM agent, so keep it at 300 or more (the default is 900).
+- `allowed_drain_time` is the registration Lambda's timeout. The key request waits up to 180 seconds for a new
+  instance's SSM agent, and the rest of the delivery takes up to 240 more, so keep it at 420 or more (the default is
+  900).
 
 ### What the instance does
 

@@ -29,8 +29,9 @@ Triggered by ASG lifecycle hook when an instance launches:
    App's key through `kms:Sign` or with the key from Secrets Manager
 2. If GitHub lists the instance's runner already (it came back from the warm pool), completes the lifecycle hook and
    stops there
-3. Asks the instance over SSM for a key: the instance makes one in a ramfs at `/run/gha-registration` and replies
-   with its public key and its identity document signed by AWS
+3. Extends the hook's heartbeat, and asks the instance over SSM for a key: the instance makes one in a ramfs at
+   `/run/gha-registration` and replies with its public key and its identity document signed by AWS. The request waits
+   up to 180 seconds for the instance's SSM agent
 4. Verifies the signature against AWS's certificate for the region, and that the document names the instance, the
    account and the region; extends the hook's heartbeat
 5. Checks that the instance is still `Pending:Wait` or `Warmed:Pending:Wait` and that GitHub still doesn't list its

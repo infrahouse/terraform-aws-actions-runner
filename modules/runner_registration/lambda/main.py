@@ -61,15 +61,34 @@ GITHUB_TOKEN_ERRORS = (
     TimeoutError,
 )
 
-# The registration token goes to a new instance over SSM (SEC-46). The key request waits for the
-# instance's SSM agent, which may not be online yet when the hook fires, for up to this many seconds...
-KEY_REQUEST_SEND_TIMEOUT = 240
-# ... and leaves this much of the invocation for the rest: running the key request, the heartbeat, the
-# checks, minting the token, the delivery and completing the action.
-DELIVERY_RESERVE_SECONDS = 120
+# The registration token goes to a new instance over SSM (SEC-46), within two deadlines: the registration
+# hook's heartbeat timeout, 300 seconds (main.tf; the provider replaces the group to change it), and the
+# invocation's own (allowed_drain_time).
+#
+# The key request waits for the instance's SSM agent, which may not be online yet when the hook fires, for
+# up to this many seconds. The agent answered within 46 seconds of the first try on every instance of the
+# integration runs. With the request's run, at most 240 seconds pass between the heartbeats before and after
+# it.
+KEY_REQUEST_SEND_TIMEOUT = 180
+KEY_REQUEST_EXECUTION_TIMEOUT = 60
+DELIVERY_SEND_TIMEOUT = 60
+DELIVERY_EXECUTION_TIMEOUT = 60
+# For the heartbeat, the lifecycle state, the second look at GitHub, minting the token and completing the
+# action, ABANDON included.
+CHECKS_SECONDS = 60
+# What the invocation keeps after the key request's send: the request's run, the delivery and the checks.
+DELIVERY_RESERVE_SECONDS = (
+    KEY_REQUEST_EXECUTION_TIMEOUT
+    + DELIVERY_SEND_TIMEOUT
+    + DELIVERY_EXECUTION_TIMEOUT
+    + CHECKS_SECONDS
+)
 # Less time than this to wait for the SSM agent fails at once, with ABANDON, instead of waiting for
 # an agent that a shorter wait won't see online.
 MIN_KEY_REQUEST_SEND_TIMEOUT = 30
+# The invocation's timeout that leaves the key request its longest wait: allowed_drain_time's documented
+# minimum.
+MIN_LAMBDA_TIMEOUT = KEY_REQUEST_SEND_TIMEOUT + DELIVERY_RESERVE_SECONDS
 
 # What the registration of an instance can raise: a delivery step refused or failed
 # (IHTokenDelivery*, an IHCoreException), an SSM, Auto Scaling or Secrets Manager error, a GitHub
@@ -260,22 +279,29 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
             region,
             certificates=self._certificates,
         )
-        sender.request_key(send_timeout=self._key_request_send_timeout())
-        # The key request may take minutes: reset the hook's heartbeat timeout before the delivery.
-        self._asg.record_lifecycle_action_heartbeat(
-            hook_name=self._hook_name, instance_id=self._instance_id
+        send_timeout = self._key_request_send_timeout()
+        # The key request may take minutes: it gets a whole heartbeat timeout, and the delivery another.
+        self._record_heartbeat()
+        sender.request_key(
+            send_timeout=send_timeout, execution_timeout=KEY_REQUEST_EXECUTION_TIMEOUT
         )
+        self._record_heartbeat()
         sender.ensure_pending_wait(self._lifecycle_state())
         if self._runner_is_listed():
             raise IHTokenDeliveryRejected(
                 f"GitHub lists the runner of {self._instance_id} now: it gets no token."
             )
         # The token is minted here and lives only in this call.
-        sender.deliver(self._registration_token())
+        sender.deliver(
+            self._registration_token(),
+            send_timeout=DELIVERY_SEND_TIMEOUT,
+            execution_timeout=DELIVERY_EXECUTION_TIMEOUT,
+        )
 
     def _key_request_send_timeout(self) -> int:
         """
-        :return: How long the key request may wait for the instance's SSM agent, from the time left.
+        :return: How long the key request may wait for the instance's SSM agent: up to
+            ``KEY_REQUEST_SEND_TIMEOUT``, leaving ``DELIVERY_RESERVE_SECONDS`` of the time left.
         :raises TimeoutError: When that's under ``MIN_KEY_REQUEST_SEND_TIMEOUT`` seconds.
         """
         remaining = self._context.get_remaining_time_in_millis() // 1000
@@ -287,7 +313,7 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
                 f"{remaining} seconds are left to deliver the registration token to {self._instance_id}: "
                 f"too few to wait {MIN_KEY_REQUEST_SEND_TIMEOUT} for its SSM agent and keep "
                 f"{DELIVERY_RESERVE_SECONDS} for the rest. Set allowed_drain_time, the registration "
-                "Lambda's timeout, to 300 or more."
+                f"Lambda's timeout, to {MIN_LAMBDA_TIMEOUT} or more."
             )
         return send_timeout
 
@@ -305,6 +331,14 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
             raise RuntimeError(
                 f"Auto Scaling has no lifecycle state for {self._instance_id}: it isn't in a group now."
             ) from err
+
+    def _record_heartbeat(self) -> None:
+        """
+        Reset the lifecycle hook's heartbeat timeout.
+        """
+        self._asg.record_lifecycle_action_heartbeat(
+            hook_name=self._hook_name, instance_id=self._instance_id
+        )
 
     def _registration_token(self) -> str:
         """

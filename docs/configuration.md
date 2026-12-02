@@ -45,7 +45,7 @@ compatibility; the token is then used. See [Authentication](authentication.md).
 | `autoscaling_step` | number | `1` | Instances to add/remove per scaling action. |
 | `autoscaling_scaleout_evaluation_period` | number | `60` | Seconds to evaluate before scaling out. |
 | `max_instance_lifetime_days` | number | `30` | Max days before instance recycling. 0 to disable. |
-| `allowed_drain_time` | number | `900` | Timeout of the registration and deregistration Lambdas, in seconds. Max 900. The registration token's SSM delivery needs 300 or more. |
+| `allowed_drain_time` | number | `900` | Timeout of the registration and deregistration Lambdas, in seconds. Max 900. The registration token's SSM delivery needs 420 or more. |
 
 ### Warm Pool
 
