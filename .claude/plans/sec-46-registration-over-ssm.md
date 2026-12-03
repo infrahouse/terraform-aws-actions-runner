@@ -140,4 +140,5 @@ Two findings, neither `design:`. Aleks decided point 3 of finding 2 on SEC-46.
    is now bounded at 10 s, with the deadline check before the mint (see "Time budget"). The receiver's 300 s wait
    started when Puppet reached it, which nothing ordered after the key request: Aleks chose to have puppet-code wait
    600 s (`--registration-token-wait 600`, exec timeout 720, inside the bootstrap hook's 1200 s), in its own
-   puppet-code PR, released before PR 5 moves the pools.
+   puppet-code PR, released before PR 5 moves the pools. That is puppet-code#309 (issue #308), released as
+   `0.1.0-1build339`; `docs/upgrading.md` requires it.
