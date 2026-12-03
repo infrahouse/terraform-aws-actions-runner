@@ -88,8 +88,9 @@ Keep the secret path while you run pools on 6.1.1 or earlier: those set only `re
 
 ### What you need to change
 
-Nothing in the module call. Pools on InfraHouse's Puppet code need `puppet-code` 0.1.0-1build338 or later and
+Nothing in the module call. Pools on InfraHouse's Puppet code need `puppet-code` 0.1.0-1build339 or later and
 infrahouse-toolkit 2.70.0 or later, which the instances install from InfraHouse's APT repository at boot.
+`puppet-code` 0.1.0-1build338 takes the SSM path too, but waits only 300 seconds for the token.
 
 After the refresh, check that no registration-token secret is left, with `<prefix>` the module's
 `registration_token_secret_prefix` output:
