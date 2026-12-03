@@ -44,17 +44,29 @@ token to the new instance over SSM, encrypted to a key the instance makes for th
 
 ### Time budget
 
-Two deadlines: the registration hook's heartbeat timeout, 300 s, and the invocation's (`allowed_drain_time`). The
-hook stays at 300 s: every field of the provider's `initial_lifecycle_hook` is `ForceNew`, so changing it would replace
-each pool's ASG.
+Three deadlines: the registration hook's heartbeat timeout, 300 s; the invocation's (`allowed_drain_time`); and the
+instance's wait for the token. The hook stays at 300 s: every field of the provider's `initial_lifecycle_hook` is
+`ForceNew`, so changing it would replace each pool's ASG.
 
-- Between the heartbeats before and after the key request: its send, at most 180 s (the SSM agent answered within
-  46 s of the first try on all 11 instances of the last two integration runs), and its run, 60 s.
+- Every call to Auto Scaling (a heartbeat, the lifecycle state, completing the action) and to GitHub (the GitHub
+  token, a look for the runner, the mint) runs in a worker thread, and the Lambda waits for it at most 10 s
+  (`CALL_SECONDS`): botocore and infrahouse-core retry a call for minutes. Past that it raises `TimeoutError`, and
+  the action is abandoned. The SSM commands stay in the main thread, bounded by infrahouse-core's SIGALRM timeouts.
+- The heartbeat comes first, then the key request's wait for the SSM agent is computed from the time left: at most
+  180 s (the agent answered within 46 s of the first try on all 11 instances of the integration runs), and its run,
+  60 s, both between the two heartbeats.
 - After the key request's send, the invocation keeps 240 s: the request's run (60), the delivery's send and run (60
-  each), and 60 for the heartbeat, the checks, the mint and completing the action, `ABANDON` included. So
-  `allowed_drain_time`'s documented minimum is 420 (180 + 240); the variable stays unvalidated.
-- The receiver waits 300 s for the ciphertext, from when Puppet runs `ih-github runner register`. From the key
-  request's run to the delivery is at most the 240 s reserve.
+  each), and 60 for six calls of 10 s: a heartbeat, the lifecycle state, a look at GitHub, the mint, `CONTINUE` and
+  an `ABANDON` if it fails (after a failure: a look at GitHub and `ABANDON` instead). So `allowed_drain_time`'s
+  documented minimum stays 420 (180 + 240); the variable stays unvalidated.
+- Before the mint, the Lambda checks that the mint, the delivery and completing the action, `ABANDON` included, end
+  before its deadline; that the mint, the delivery and `CONTINUE` end before the hook's heartbeat timeout; and that
+  the delivery lands within the instance's wait. If not, it mints nothing and abandons the action.
+- The instance's receiver waits 600 s (puppet-code's `--registration-token-wait`), counted from when Puppet runs
+  `ih-github runner register`, which may come before the key request. So the Lambda counts it from the hook firing,
+  at most 60 s before the invocation (EventBridge's delivery and a cold start). Its worst case to the delivery's end
+  is about 490 s: 60 + 10 (GitHub token) + 10 (look) + 10 (heartbeat) + 240 (key request) + 10 + 10 + 10 + 10
+  (heartbeat, state, look, mint) + 120 (delivery).
 
 ## IAM
 
@@ -87,7 +99,10 @@ linked from the README. Every doc that says the token is in Secrets Manager is c
 - Unit (`tests/test_lambdas.py`): the order; `deliver` only after a fresh `*Pending:Wait` check and the second GitHub
   check; each failure `ABANDON`s and raises; a duplicate that finds the runner listed completes nothing and raises; a
   rejected `CONTINUE` on the listed and the delivered paths `ABANDON`s and raises; a listed instance gets no SSM
-  command; `send_timeout` from the remaining time; every SSM command run to its timeouts still fits both deadlines;
+  command; `send_timeout` from the remaining time; with every SSM command run to its timeouts and every other call
+  taking 10 s, the action is still completed before all three deadlines; a call that never returns abandons after
+  10 s, at each point it can happen; too little time before any deadline abandons before the mint; a minted token
+  that isn't a non-empty string abandons, and isn't in the error;
   the token and the ciphertext are in no log line, also with infrahouse-core's real `execute_command()` and
   botocore's serialization at DEBUG. The real `RegistrationTokenSender` runs against a fake instance with a test
   signer, so the ciphertext the instance gets decrypts to the minted token.
@@ -114,3 +129,15 @@ Eight findings; 6, 7 and 8 were `design:` items, which Aleks decided on SEC-46.
 7. `>= 1.5.1` in all three Lambdas.
 8. CI doesn't run the migration test: for this PR, the local log from each head stands in (attached to SEC-46). The
    migration test moves into CI in its own PR, after the tests' runners are isolated by pool.
+
+## Review of `e5190c8`
+
+Two findings, neither `design:`. Aleks decided point 3 of finding 2 on SEC-46.
+
+1. A minted token that isn't a non-empty string reached `token.encode()` in the sender and raised `AttributeError`,
+   which skipped `ABANDON`: the Lambda raises `ValueError` for it, without the value.
+2. The time budget wasn't enforced. infrahouse-core retries a GitHub call for minutes, and botocore an AWS call: each
+   is now bounded at 10 s, with the deadline check before the mint (see "Time budget"). The receiver's 300 s wait
+   started when Puppet reached it, which nothing ordered after the key request: Aleks chose to have puppet-code wait
+   600 s (`--registration-token-wait 600`, exec timeout 720, inside the bootstrap hook's 1200 s), in its own
+   puppet-code PR, released before PR 5 moves the pools.
