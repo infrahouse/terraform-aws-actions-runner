@@ -17,7 +17,7 @@ import shlex
 from datetime import datetime, timedelta, timezone
 from os import path as osp
 from types import ModuleType, SimpleNamespace
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from unittest import mock
 
 import boto3
@@ -649,6 +649,8 @@ class FakeGitHubActions:
 
     def __init__(self, events: List[tuple], listed: List = None):
         self.mint_error: Optional[BaseException] = None
+        # What the mint returns: the token, or a malformed "token" from a malformed response.
+        self.minted: Any = REGISTRATION_TOKEN
         # When set, every call takes GITHUB_CALL_SECONDS on it.
         self.clock: Optional[FakeContext] = None
         self._events = events
@@ -664,7 +666,7 @@ class FakeGitHubActions:
             self.clock.spend(GITHUB_CALL_SECONDS)
         if self.mint_error:
             raise self.mint_error
-        return REGISTRATION_TOKEN
+        return self.minted
 
     def ensure_registration_token(
         self, registration_token_secret: str, present: bool = True
@@ -1148,6 +1150,17 @@ def _mint_response_without_token(registration) -> None:
     registration.gha.mint_error = KeyError("token")
 
 
+def _mint_returns(value):
+    """
+    :return: A setup in which GitHub answers the mint with ``value`` as its ``token``: not a non-empty string.
+    """
+
+    def setup(registration) -> None:
+        registration.gha.minted = value
+
+    return setup
+
+
 def _gone_on_reread(registration) -> None:
     """Auto Scaling lists no such instance when the state is read again: infrahouse-core 1.5.1 raises IndexError."""
     registration.instance.state = IndexError("list index out of range")
@@ -1222,6 +1235,10 @@ REGISTRATION_FAILURES = [
     _Failure(
         "mint-response-without-token", _mint_response_without_token, ValueError, "mint"
     ),
+    # The sender would raise AttributeError at token.encode(), which no handler expects.
+    _Failure("mint-returns-a-number", _mint_returns(12345), ValueError, "mint"),
+    _Failure("mint-returns-empty", _mint_returns(""), ValueError, "mint"),
+    _Failure("mint-returns-none", _mint_returns(None), ValueError, "mint"),
     _Failure(
         "delivery-exit-1",
         _set_instance("delivery_outcome", (1, "", "flock: timeout")),
@@ -1277,6 +1294,18 @@ def test_group_name_comes_from_the_event(registration):
         asg_name=ASG_NAME, session=registration.module._session
     )
     assert _completions(registration.events) == ["CONTINUE"]
+
+
+def test_malformed_token_is_not_in_the_error(registration):
+    """A malformed token from GitHub abandons the instance with an error that doesn't carry it."""
+    registration.gha.minted = 987654321
+
+    with pytest.raises(ValueError) as raised:
+        registration.run()
+
+    assert "987654321" not in str(raised.value)
+    assert _completions(registration.events) == ["ABANDON"]
+    assert registration.instance.ciphertext_b64 is None
 
 
 def test_bad_function_arn_abandons(registration):
