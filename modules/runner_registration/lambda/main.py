@@ -1,6 +1,8 @@
 import logging
+from concurrent.futures import Future
 from os import environ
-from typing import Any, Optional, Tuple
+from threading import Thread
+from typing import Any, Callable, Optional, Tuple, TypeVar
 
 from infrahouse_core.github import (
     GitHubActions,
@@ -66,9 +68,17 @@ GITHUB_TOKEN_ERRORS = (
     TimeoutError,
 )
 
-# The registration token goes to a new instance over SSM (SEC-46), within two deadlines: the registration
-# hook's heartbeat timeout, 300 seconds (main.tf; the provider replaces the group to change it), and the
-# invocation's own (allowed_drain_time).
+# The registration token goes to a new instance over SSM (SEC-46), within three deadlines: the registration
+# hook's heartbeat timeout, the invocation's own (allowed_drain_time), and the instance's wait for the token.
+#
+# The registration hook's heartbeat timeout, as main.tf sets it (the provider replaces the group to change it).
+HOOK_HEARTBEAT_TIMEOUT = 300
+# How long the instance waits for the token: puppet-code's --registration-token-wait for `ih-github runner
+# register`. Puppet may start that wait before the key request has run, so the delivery must land within it
+# counted from the hook firing, whichever of the two runs first.
+RECEIVER_WAIT_SECONDS = 600
+# From the hook firing to this invocation's start, at most: EventBridge's delivery and a cold start.
+INVOCATION_DELAY_SECONDS = 60
 #
 # The key request waits for the instance's SSM agent, which may not be online yet when the hook fires, for
 # up to this many seconds. The agent answered within 46 seconds of the first try on every instance of the
@@ -78,9 +88,14 @@ KEY_REQUEST_SEND_TIMEOUT = 180
 KEY_REQUEST_EXECUTION_TIMEOUT = 60
 DELIVERY_SEND_TIMEOUT = 60
 DELIVERY_EXECUTION_TIMEOUT = 60
-# For the heartbeat, the lifecycle state, the second look at GitHub, minting the token and completing the
-# action, ABANDON included.
-CHECKS_SECONDS = 60
+# The longest the Lambda waits for one call to Auto Scaling (a heartbeat, the lifecycle state, completing the
+# action) or to GitHub (the GitHub token, a look for the runner, the mint). botocore and infrahouse-core retry a
+# call for minutes; past this, the call raises TimeoutError and the action is abandoned. The SSM commands have
+# their own timeouts, above.
+CALL_SECONDS = 10
+# The calls after the key request: a heartbeat, the lifecycle state, a look at GitHub and the mint, then CONTINUE
+# and, if it fails, ABANDON. After a failure instead: a look at GitHub and ABANDON.
+CHECKS_SECONDS = 6 * CALL_SECONDS
 # What the invocation keeps after the key request's send: the request's run, the delivery and the checks.
 DELIVERY_RESERVE_SECONDS = (
     KEY_REQUEST_EXECUTION_TIMEOUT
@@ -111,6 +126,59 @@ REGISTRATION_ERRORS = (
     ValueError,
 )
 
+T = TypeVar("T")
+
+
+class TimeLimitedCall:  # pylint: disable=too-few-public-methods
+    """
+    Run a call in a worker thread, and wait for it at most ``seconds``.
+
+    The registration hook's deadlines need every call to Auto Scaling and GitHub to end in time, and botocore and
+    infrahouse-core retry a call for minutes. Past the limit the caller gets ``TimeoutError``. The worker thread
+    finishes on its own, and what the call returns then is dropped: a registration token minted that late is never
+    delivered, and GitHub expires it unused. The SSM commands stay in the caller's thread: infrahouse-core bounds
+    them with SIGALRM, which only the main thread gets.
+
+    :param seconds: The time limit.
+    """
+
+    def __init__(self, seconds: float):
+        self._seconds = seconds
+
+    def run(self, what: str, call: Callable[[], T]) -> T:
+        """
+        Run the call, and wait for it at most the time limit.
+
+        :param what: What the call does, for the timeout's message.
+        :param call: The call.
+        :return: What the call returns.
+        :raises TimeoutError: When the call doesn't end within the limit.
+        :raises Exception: What the call raises.
+        """
+        future: Future = Future()
+        Thread(target=self._work, args=(future, call), name=what, daemon=True).start()
+        try:
+            return future.result(timeout=self._seconds)
+        except TimeoutError:
+            if future.done():
+                # The call itself raised TimeoutError.
+                raise
+        raise TimeoutError(f"{what} took more than {self._seconds} seconds.")
+
+    @staticmethod
+    def _work(future: Future, call: Callable[[], Any]) -> None:
+        """
+        Run the call in the worker thread, and hand its result or its exception to the caller's thread.
+
+        :param future: Where the caller's thread waits for the outcome.
+        :param call: The call.
+        """
+        try:
+            future.set_result(call())
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            # Not handled here: the caller's thread re-raises it from future.result().
+            future.set_exception(err)
+
 
 # One lifecycle action, handled once: its state is what the steps share, and handle() is all a caller needs.
 class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-instance-attributes
@@ -133,6 +201,12 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
     fails, it completes the action with ``ABANDON``. Either way, the error is re-raised, so the invocation
     fails and the function's error alarm fires.
 
+    Every call to Auto Scaling and GitHub ends within ``CALL_SECONDS``, and the SSM commands within their
+    timeouts, so the action is completed, ``ABANDON`` included, before the invocation's deadline. Before the
+    token is minted, the hook checks that the mint, the delivery and completing the action still fit before the
+    invocation's deadline and the hook's heartbeat timeout, and that the delivery lands within the instance's
+    wait for it, ``RECEIVER_WAIT_SECONDS`` from the hook firing. If they don't, it abandons the action instead.
+
     :param asg_instance: The instance the action is for.
     :param asg_name: The name of the instance's Auto Scaling group, from the lifecycle event: completing the
         action needs no lookup that could fail first.
@@ -144,6 +218,7 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         this one created.
     :param session: The boto3 session for the AWS clients.
     :param certificates: AWS's certificates for instance identity documents.
+    :param started_left: The time left in the invocation when the handler started, in seconds.
     """
 
     def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -156,6 +231,7 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         secret_prefix: str,
         session: boto3.Session,
         certificates: InstanceIdentityCertificates,
+        started_left: float,
     ):
         # Nothing here calls AWS or GitHub, or can fail on the event's values: whatever can fail runs in
         # handle(), which abandons the action when it does.
@@ -167,6 +243,11 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         self._session = session
         self._certificates = certificates
         self._asg = ASG(asg_name=asg_name, session=session)
+        self._call = TimeLimitedCall(CALL_SECONDS)
+        # Moments as the invocation's time left: the hook fired at most INVOCATION_DELAY_SECONDS before the
+        # handler started, and its heartbeat timeout runs from then until the first heartbeat.
+        self._fired_left = started_left + INVOCATION_DELAY_SECONDS
+        self._heartbeat_left = self._fired_left
 
     # --- Public methods ---
 
@@ -208,6 +289,13 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         """
         return self._asg_instance.instance_id
 
+    @property
+    def _left(self) -> float:
+        """
+        :return: The time left in the invocation, in seconds.
+        """
+        return self._context.get_remaining_time_in_millis() / 1000
+
     # --- Protected methods ---
 
     def _abandon_unless_listed(self) -> None:
@@ -237,8 +325,11 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
 
         :param result: ``CONTINUE`` or ``ABANDON``.
         """
-        self._asg.complete_lifecycle_action(
-            hook_name=self._hook_name, result=result, instance_id=self._instance_id
+        self._call.run(
+            f"Completing lifecycle hook {self._hook_name} for {self._instance_id} with {result}",
+            lambda: self._asg.complete_lifecycle_action(
+                hook_name=self._hook_name, result=result, instance_id=self._instance_id
+            ),
         )
         LOG.info(
             "Lifecycle hook %s for %s is complete with %s.",
@@ -284,11 +375,12 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
             region,
             certificates=self._certificates,
         )
-        send_timeout = self._key_request_send_timeout()
-        # The key request may take minutes: it gets a whole heartbeat timeout, and the delivery another.
+        # The key request may take minutes: it gets a whole heartbeat timeout, and the delivery another. Its wait
+        # for the SSM agent comes from the time left after the heartbeat, so the rest keeps its whole reserve.
         self._record_heartbeat()
         sender.request_key(
-            send_timeout=send_timeout, execution_timeout=KEY_REQUEST_EXECUTION_TIMEOUT
+            send_timeout=self._key_request_send_timeout(),
+            execution_timeout=KEY_REQUEST_EXECUTION_TIMEOUT,
         )
         self._record_heartbeat()
         sender.ensure_pending_wait(self._lifecycle_state())
@@ -296,6 +388,7 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
             raise IHTokenDeliveryRejected(
                 f"GitHub lists the runner of {self._instance_id} now: it gets no token."
             )
+        self._ensure_time_to_deliver()
         # The token is minted here and lives only in this call.
         sender.deliver(
             self._registration_token(),
@@ -303,13 +396,40 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
             execution_timeout=DELIVERY_EXECUTION_TIMEOUT,
         )
 
+    def _ensure_time_to_deliver(self) -> None:
+        """
+        Before the token is minted: make sure the mint, the delivery and completing the action end in time.
+
+        The mint, the delivery, ``CONTINUE`` and an ``ABANDON`` after it must end before the invocation's
+        deadline (a failed delivery's look at GitHub and ``ABANDON`` take no longer). The mint, the delivery
+        and ``CONTINUE`` must end before the hook's heartbeat timeout, and the delivery must land within the
+        instance's wait for the token, counted from the hook firing.
+
+        :raises TimeoutError: When one of them doesn't. Nothing is minted, and the action is abandoned in
+            the time left.
+        """
+        delivery = DELIVERY_SEND_TIMEOUT + DELIVERY_EXECUTION_TIMEOUT
+        left = self._left
+        hook_left = HOOK_HEARTBEAT_TIMEOUT - (self._heartbeat_left - left)
+        receiver_left = RECEIVER_WAIT_SECONDS - (self._fired_left - left)
+        if (
+            left < CALL_SECONDS + delivery + 2 * CALL_SECONDS
+            or hook_left < CALL_SECONDS + delivery + CALL_SECONDS
+            or receiver_left < CALL_SECONDS + delivery
+        ):
+            raise TimeoutError(
+                f"Too little time is left to deliver the registration token to {self._instance_id}: "
+                f"{left:.0f} seconds in the invocation, {hook_left:.0f} before the lifecycle hook times out, "
+                f"and {receiver_left:.0f} before the instance stops waiting for the token."
+            )
+
     def _key_request_send_timeout(self) -> int:
         """
         :return: How long the key request may wait for the instance's SSM agent: up to
             ``KEY_REQUEST_SEND_TIMEOUT``, leaving ``DELIVERY_RESERVE_SECONDS`` of the time left.
         :raises TimeoutError: When that's under ``MIN_KEY_REQUEST_SEND_TIMEOUT`` seconds.
         """
-        remaining = self._context.get_remaining_time_in_millis() // 1000
+        remaining = int(self._left)
         send_timeout = min(
             KEY_REQUEST_SEND_TIMEOUT, remaining - DELIVERY_RESERVE_SECONDS
         )
@@ -329,9 +449,12 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         :raises RuntimeError: When Auto Scaling lists no such instance now, or no state for it.
         """
         try:
-            return ASGInstance(
-                instance_id=self._instance_id, session=self._session
-            ).lifecycle_state
+            return self._call.run(
+                f"Reading the lifecycle state of {self._instance_id}",
+                lambda: ASGInstance(
+                    instance_id=self._instance_id, session=self._session
+                ).lifecycle_state,
+            )
         except (IndexError, KeyError) as err:
             raise RuntimeError(
                 f"Auto Scaling has no lifecycle state for {self._instance_id}: it isn't in a group now."
@@ -340,9 +463,15 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
     def _record_heartbeat(self) -> None:
         """
         Reset the lifecycle hook's heartbeat timeout.
+
+        The timeout counts from the call's start: Auto Scaling resets it no earlier.
         """
-        self._asg.record_lifecycle_action_heartbeat(
-            hook_name=self._hook_name, instance_id=self._instance_id
+        self._heartbeat_left = self._left
+        self._call.run(
+            f"The heartbeat of lifecycle hook {self._hook_name} for {self._instance_id}",
+            lambda: self._asg.record_lifecycle_action_heartbeat(
+                hook_name=self._hook_name, instance_id=self._instance_id
+            ),
         )
 
     def _registration_token(self) -> str:
@@ -352,7 +481,10 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
             message has nothing of the response.
         """
         try:
-            token = self._gha.registration_token
+            token = self._call.run(
+                f"Minting a registration token for {self._instance_id}",
+                lambda: self._gha.registration_token,
+            )
         except (KeyError, TypeError) as err:
             raise ValueError(
                 "GitHub's response to the registration token request holds no token."
@@ -371,17 +503,21 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         Delete the registration-token secret that a module version before this one created for the
         instance, if it is there.
         """
-        self._gha.ensure_registration_token(
-            f"{self._secret_prefix}-{self._instance_id}", present=False
+        self._call.run(
+            f"Deleting the leftover registration-token secret of {self._instance_id}",
+            lambda: self._gha.ensure_registration_token(
+                f"{self._secret_prefix}-{self._instance_id}", present=False
+            ),
         )
 
     def _runner_is_listed(self) -> bool:
         """
         :return: Whether GitHub lists a runner with the label ``instance_id:<instance id>``.
         """
-        return (
-            self._gha.find_runner_by_label(f"instance_id:{self._instance_id}")
-            is not None
+        return self._call.run(
+            f"Looking for the runner of {self._instance_id} on GitHub",
+            lambda: self._gha.find_runner_by_label(f"instance_id:{self._instance_id}")
+            is not None,
         )
 
     @staticmethod
@@ -462,6 +598,8 @@ def lambda_handler(event, context):
         instance_id=event["detail"]["EC2InstanceId"], session=_session
     )
     if hook_name == HOOK_REGISTRATION:
+        # Before anything else: the registration hook's deadlines count from here.
+        started_left = context.get_remaining_time_in_millis() / 1000
         # The group's name from the event, not from the instance's tags: abandoning the action must not
         # depend on an EC2 call that can fail first.
         asg_name = event["detail"]["AutoScalingGroupName"]
@@ -488,6 +626,7 @@ def lambda_handler(event, context):
             environ["REGISTRATION_TOKEN_SECRET_PREFIX"],
             session=_session,
             certificates=_certificates,
+            started_left=started_left,
         ).handle()
 
     elif hook_name == HOOK_BOOTSTRAP:
@@ -523,7 +662,10 @@ def _get_github_token_or_abandon(
     :raises Exception: What getting the token raised, one of ``GITHUB_TOKEN_ERRORS``.
     """
     try:
-        return _get_github_token(environ["GITHUB_ORG_NAME"])
+        return TimeLimitedCall(CALL_SECONDS).run(
+            "Getting a GitHub token",
+            lambda: _get_github_token(environ["GITHUB_ORG_NAME"]),
+        )
     except GITHUB_TOKEN_ERRORS as err:
         LOG.error(
             "Couldn't get a GitHub token: %s. Abandoning lifecycle hook %s for %s.",
@@ -531,10 +673,13 @@ def _get_github_token_or_abandon(
             hook_name,
             asg_instance.instance_id,
         )
-        ASG(asg_name=asg_name, session=_session).complete_lifecycle_action(
-            hook_name=hook_name,
-            result="ABANDON",
-            instance_id=asg_instance.instance_id,
+        TimeLimitedCall(CALL_SECONDS).run(
+            f"Completing lifecycle hook {hook_name} for {asg_instance.instance_id} with ABANDON",
+            lambda: ASG(asg_name=asg_name, session=_session).complete_lifecycle_action(
+                hook_name=hook_name,
+                result="ABANDON",
+                instance_id=asg_instance.instance_id,
+            ),
         )
         raise
 

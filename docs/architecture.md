@@ -38,7 +38,9 @@ Triggered by ASG lifecycle hook when an instance launches:
    runner
 6. Generates a runner registration token, encrypts it to the instance's key (RSA-OAEP, SHA-256) and writes the
    ciphertext to the instance over SSM. The token is never in a secret, an SSM parameter or a log
-7. Completes the lifecycle hook, with `ABANDON` if any step failed
+7. Completes the lifecycle hook, with `ABANDON` if any step failed. Each call to Auto Scaling or GitHub gets at most
+   10 seconds, and before step 6 the function checks that the delivery and completing the hook still fit before its
+   own timeout and the hook's, and that the token lands within the instance's 600-second wait for it
 
 #### 2. Deregistration Lambda (`runner_deregistration`)
 

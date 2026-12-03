@@ -44,7 +44,8 @@ no secret, and their role can't read one. There is no input that keeps the old w
   secrets with that prefix that an earlier version left, and it goes in a major release.
 - `allowed_drain_time` is the registration Lambda's timeout. The key request waits up to 180 seconds for a new
   instance's SSM agent, and the rest of the delivery takes up to 240 more, so keep it at 420 or more (the default is
-  900).
+  900). Each call the Lambda makes to Auto Scaling or GitHub gets at most 10 seconds. Past that, or when the
+  delivery and completing the lifecycle hook can no longer finish in time, it abandons the instance.
 
 ### What the instance does
 
@@ -52,8 +53,10 @@ On `registration_token_delivery = "ssm"`, InfraHouse's `puppet-code` runs
 `ih-github runner register --registration-token-delivery ssm --runner-user github-runner …` as root, from its
 `profile::github_runner::register`. Your Puppet code must do the same, in this order:
 
-1. Wait for `/run/gha-registration/token.enc`, without the lock, which the Lambda's commands need (InfraHouse's
-   waits up to 300 seconds). Then take the lock `/run/gha-registration.lock` and hold it for the rest.
+1. Wait for `/run/gha-registration/token.enc` for at least 600 seconds, without the lock, which the Lambda's commands
+   need. Puppet may start waiting before the Lambda has asked the instance for its key, and the Lambda delivers
+   within 600 seconds of the launch hook firing, or abandons the instance. Then take the lock
+   `/run/gha-registration.lock` and hold it for the rest.
 2. Check that `/run/gha-registration` is a ramfs, and decrypt the token in memory with `key.pem`: RSA-OAEP,
    SHA-256, MGF1 SHA-256.
 3. Run `config.sh` as the runner's user with the token in the environment variable `ACTIONS_RUNNER_INPUT_TOKEN`, never
@@ -65,10 +68,10 @@ All of it has to fit in the bootstrap lifecycle hook's 1200 seconds. The simples
 
 - `ih-github runner register --registration-token-delivery ssm` from
   [infrahouse-toolkit](https://github.com/infrahouse/infrahouse-toolkit) 2.70.0 or later, as root, with
-  `--runner-user <user>`;
+  `--runner-user <user>` and `--registration-token-wait 600`;
 - or, in Python, `RegistrationTokenReceiver` from
   [infrahouse-core](https://github.com/infrahouse/infrahouse-core)'s `infrahouse_core.registration_token_delivery`
-  (1.5.0 or later), with the registration inside its `registration_token()` context manager;
+  (1.5.0 or later), with `wait_seconds=600` and the registration inside its `registration_token()` context manager;
 - InfraHouse's [puppet-code](https://github.com/infrahouse/puppet-code), `profile::github_runner::register`, shows
   both paths, chosen by the fact.
 
