@@ -348,14 +348,23 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
     def _registration_token(self) -> str:
         """
         :return: A new registration token from GitHub. Only the caller holds it.
-        :raises ValueError: When GitHub's response holds no token. The message has nothing of the response.
+        :raises ValueError: When GitHub's response holds no token, or one that isn't a non-empty string. The
+            message has nothing of the response.
         """
         try:
-            return self._gha.registration_token
+            token = self._gha.registration_token
         except (KeyError, TypeError) as err:
             raise ValueError(
                 "GitHub's response to the registration token request holds no token."
             ) from err
+        # The sender encrypts token.encode(): anything but a string would raise AttributeError there, which no
+        # handler expects, and the action wouldn't be abandoned.
+        if not isinstance(token, str) or not token:
+            raise ValueError(
+                "GitHub's response to the registration token request holds no usable token: "
+                "it isn't a non-empty string."
+            )
+        return token
 
     def _remove_leftover_secret(self) -> None:
         """
