@@ -71,7 +71,8 @@ unreachable, or GitHub refuses the App's JWT), it completes the lifecycle action
 replaces the instance, and the invocation fails, so the error alarm fires.
 
 A failed delivery does the same: the SSM agent not online within 180 seconds, a reply whose identity document doesn't
-verify, an instance no longer waiting in its launch hook, or a failed SSM command. One exception: if GitHub lists the
+verify, an instance no longer waiting in its launch hook, a failed SSM command, a call to Auto Scaling or GitHub that
+takes more than 10 seconds, or too little time left to deliver and complete the hook before a deadline. One exception: if GitHub lists the
 runner by then, another invocation for the same lifecycle action delivered the token, and the function leaves the
 action to it, but still fails. The function's timeout (`lambda_timeout`) must be 420 seconds or more.
 

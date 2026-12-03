@@ -14,10 +14,11 @@ import json
 import logging
 import re
 import shlex
+import threading
 from datetime import datetime, timedelta, timezone
 from os import path as osp
 from types import ModuleType, SimpleNamespace
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from unittest import mock
 
 import boto3
@@ -383,7 +384,7 @@ def test_registration_abandons_without_token(
     core_mocks.get_secret.side_effect = error
 
     with pytest.raises(type(error)) as raised:
-        module.lambda_handler(_lifecycle_event("registration"), None)
+        module.lambda_handler(_lifecycle_event("registration"), FakeContext())
 
     assert raised.value is error
     asg_class.assert_called_once_with(asg_name=ASG_NAME, session=module._session)
@@ -519,6 +520,40 @@ class IdentitySigner:
         ).encode()
 
 
+class Hang:
+    """
+    Make one call of the registration Lambda's never return, until the test ends.
+
+    The fakes call ``check()`` at the start of each call they take. The ``number``-th call of the kind ``set()``
+    names blocks until ``release`` is set, which the ``registration`` fixture does when the test ends.
+    """
+
+    def __init__(self):
+        self.release = threading.Event()
+        self._call: Optional[str] = None
+        self._number = 0
+        self._counts: Dict[str, int] = {}
+
+    def set(self, call: str, number: int = 1) -> None:
+        """
+        :param call: The kind of call: ``github_token``, ``find_runner``, ``mint``, ``heartbeat``,
+            ``lifecycle_state`` or ``complete``.
+        :param number: Which call of that kind hangs, from 1.
+        """
+        self._call = call
+        self._number = number
+
+    def check(self, call: str) -> None:
+        """
+        Count a call, and block if it's the one that hangs.
+
+        :param call: The kind of call.
+        """
+        self._counts[call] = self._counts.get(call, 0) + 1
+        if call == self._call and self._counts[call] == self._number:
+            self.release.wait()
+
+
 class FakeRunnerInstance:
     """
     A new runner instance as the registration Lambda sees it: its Auto Scaling state, and the instance's side of the
@@ -539,6 +574,7 @@ class FakeRunnerInstance:
         events: List[tuple],
         signer: IdentitySigner,
         lifecycle_state: str = "Pending:Wait",
+        hang: Optional[Hang] = None,
     ):
         self.instance_id = INSTANCE_ID
         self.state = lifecycle_state
@@ -548,11 +584,17 @@ class FakeRunnerInstance:
         self.key_request_outcome = None
         self.delivery_outcome = None
         # When set, every command takes as long as its timeouts allow: the SSM agent answers at the last moment.
+        # Reading the lifecycle state takes call_seconds on it, and a command overrun seconds more.
         self.clock: Optional[FakeContext] = None
+        self.call_seconds = 0
+        self.overrun = 0
+        # When the delivery ended, on the clock.
+        self.delivered_at: Optional[int] = None
         self.ciphertext_b64: Optional[str] = None
         self.decrypted_token: Optional[str] = None
         self._events = events
         self._signer = signer
+        self._hang = hang or Hang()
         self._key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
     @property
@@ -568,7 +610,10 @@ class FakeRunnerInstance:
         """
         :return: The Auto Scaling lifecycle state, as ``ASGInstance.lifecycle_state`` reads it.
         """
+        self._hang.check("lifecycle_state")
         self._events.append(("lifecycle_state", self.state))
+        if self.clock:
+            self.clock.spend(self.call_seconds)
         return self._outcome(self.state)
 
     def execute_command(
@@ -584,12 +629,14 @@ class FakeRunnerInstance:
         """
         script = bash_script(command)
         if self.clock:
-            self.clock.spend(send_timeout + execution_timeout)
+            self.clock.spend(send_timeout + execution_timeout + self.overrun)
         if KEY_REQUEST_MARK in script:
             self._events.append(("key_request", send_timeout))
             return self._outcome(self.key_request_outcome) or self._key_reply()
         if DELIVERY_MARK in script:
             self._events.append(("deliver", send_timeout))
+            if self.clock:
+                self.delivered_at = self.clock.elapsed
             self.ciphertext_b64 = CIPHERTEXT_IN_COMMAND.search(script).group("b64")
             outcome = self._outcome(self.delivery_outcome)
             if outcome:
@@ -634,10 +681,6 @@ class FakeRunnerInstance:
         return outcome
 
 
-# How long a GitHub call takes on a FakeContext's clock.
-GITHUB_CALL_SECONDS = 10
-
-
 class FakeGitHubActions:
     """
     The organization's runners as the registration Lambda sees them, recording every call to ``events``.
@@ -645,25 +688,31 @@ class FakeGitHubActions:
     :param events: Where to record what happens.
     :param listed: What each ``find_runner_by_label()`` call answers, in order: True when GitHub lists the runner,
         or an exception to raise. The last answer repeats.
+    :param hang: Which call never returns, if any.
     """
 
-    def __init__(self, events: List[tuple], listed: List = None):
+    def __init__(
+        self, events: List[tuple], listed: List = None, hang: Optional[Hang] = None
+    ):
         self.mint_error: Optional[BaseException] = None
         # What the mint returns: the token, or a malformed "token" from a malformed response.
         self.minted: Any = REGISTRATION_TOKEN
-        # When set, every call takes GITHUB_CALL_SECONDS on it.
+        # When set, every call takes call_seconds on it.
         self.clock: Optional[FakeContext] = None
+        self.call_seconds = 10
         self._events = events
         self._listed = list(listed or [False])
+        self._hang = hang or Hang()
 
     @property
     def registration_token(self) -> str:
         """
         :return: A new registration token, as ``GitHubActions.registration_token`` mints it.
         """
+        self._hang.check("mint")
         self._events.append(("mint",))
         if self.clock:
-            self.clock.spend(GITHUB_CALL_SECONDS)
+            self.clock.spend(self.call_seconds)
         if self.mint_error:
             raise self.mint_error
         return self.minted
@@ -680,9 +729,10 @@ class FakeGitHubActions:
         """
         :return: A runner when GitHub lists it, else ``None``.
         """
+        self._hang.check("find_runner")
         self._events.append(("find_runner", label))
         if self.clock:
-            self.clock.spend(GITHUB_CALL_SECONDS)
+            self.clock.spend(self.call_seconds)
         answer = self._listed.pop(0) if len(self._listed) > 1 else self._listed[0]
         if isinstance(answer, BaseException):
             raise answer
@@ -812,12 +862,13 @@ def identity_signer() -> IdentitySigner:
 
 
 @pytest.fixture
-def registration(core_mocks, identity_signer, monkeypatch) -> SimpleNamespace:
+def registration(core_mocks, identity_signer, monkeypatch) -> Iterator[SimpleNamespace]:
     """
     The registration Lambda, with a fake instance, a fake GitHub and a mock ASG, all recording to one list of events.
 
-    :return: ``module``, ``events``, ``instance``, ``gha``, ``asg`` (the ASG mock) and ``run(context=None,
-        event=None)``, which invokes the handler.
+    :return: ``module``, ``events``, ``instance``, ``gha``, ``asg`` (the ASG mock), ``hang`` (which call never
+        returns), ``core_mocks`` and ``run(context=None, event=None)``, which invokes the handler. When the test
+        ends, a hung call returns.
     """
     module = _load_lambda("runner_registration", ENVIRONMENTS["kms"], monkeypatch)
     monkeypatch.setenv("GITHUB_ORG_NAME", GITHUB_ORG_NAME)
@@ -825,20 +876,32 @@ def registration(core_mocks, identity_signer, monkeypatch) -> SimpleNamespace:
         "REGISTRATION_TOKEN_SECRET_PREFIX", REGISTRATION_TOKEN_SECRET_PREFIX
     )
     events: List[tuple] = []
-    instance = FakeRunnerInstance(events, identity_signer)
-    gha = FakeGitHubActions(events)
+    hang = Hang()
+    instance = FakeRunnerInstance(events, identity_signer, hang=hang)
+    gha = FakeGitHubActions(events, hang=hang)
 
     def new_asg_instance(**kwargs) -> FakeRunnerInstance:
         events.append(("ASGInstance", kwargs["instance_id"]))
         return instance
 
+    def heartbeat(**kwargs) -> None:
+        hang.check("heartbeat")
+        events.append(("heartbeat", kwargs["hook_name"], kwargs["instance_id"]))
+
+    def complete(**kwargs) -> None:
+        hang.check("complete")
+        events.append(
+            ("complete", kwargs["result"], kwargs["hook_name"], kwargs["instance_id"])
+        )
+
+    def github_token(*args, **kwargs) -> str:
+        hang.check("github_token")
+        return GITHUB_TOKEN
+
     asg = mock.MagicMock()
-    asg.record_lifecycle_action_heartbeat.side_effect = lambda **kwargs: events.append(
-        ("heartbeat", kwargs["hook_name"], kwargs["instance_id"])
-    )
-    asg.complete_lifecycle_action.side_effect = lambda **kwargs: events.append(
-        ("complete", kwargs["result"], kwargs["hook_name"], kwargs["instance_id"])
-    )
+    asg.record_lifecycle_action_heartbeat.side_effect = heartbeat
+    asg.complete_lifecycle_action.side_effect = complete
+    core_mocks.source.return_value.installation_token.side_effect = github_token
     monkeypatch.setattr(module, "ASGInstance", new_asg_instance)
     monkeypatch.setattr(module, "ASG", mock.MagicMock(return_value=asg))
     monkeypatch.setattr(module, "GitHubActions", mock.MagicMock(return_value=gha))
@@ -849,9 +912,17 @@ def registration(core_mocks, identity_signer, monkeypatch) -> SimpleNamespace:
             event or _lifecycle_event("registration"), context or FakeContext()
         )
 
-    return SimpleNamespace(
-        module=module, events=events, instance=instance, gha=gha, asg=asg, run=run
+    yield SimpleNamespace(
+        module=module,
+        events=events,
+        instance=instance,
+        gha=gha,
+        asg=asg,
+        hang=hang,
+        core_mocks=core_mocks,
+        run=run,
     )
+    hang.release.set()
 
 
 def _names(events: List[tuple]) -> List[str]:
@@ -1001,10 +1072,53 @@ def _registration_hook_heartbeat_timeout() -> int:
     return int(match.group(1))
 
 
+def _time_every_call(registration, context: FakeContext) -> SimpleNamespace:
+    """
+    Make every call of the registration Lambda as slow as it may be, on the context's clock: each SSM command takes
+    as long as its timeouts allow (the SSM agent answers at the last moment), and each call to Auto Scaling or GitHub
+    takes CALL_SECONDS, the most the Lambda waits for one.
+
+    :return: ``resets``, when the hook's heartbeat timeout restarted: the hook firing, INVOCATION_DELAY_SECONDS before
+        the invocation, then each heartbeat's start; and ``completed``, when each completion of the action ended.
+    """
+    module = registration.module
+    call_seconds = module.CALL_SECONDS
+    registration.instance.clock = context
+    registration.instance.call_seconds = call_seconds
+    registration.gha.clock = context
+    registration.gha.call_seconds = call_seconds
+    marks = SimpleNamespace(resets=[-module.INVOCATION_DELAY_SECONDS], completed=[])
+    token_source = registration.core_mocks.source.return_value.installation_token
+    github_token = token_source.side_effect
+
+    def slow_github_token(*args, **kwargs) -> str:
+        context.spend(call_seconds)
+        return github_token(*args, **kwargs)
+
+    token_source.side_effect = slow_github_token
+    heartbeat = registration.asg.record_lifecycle_action_heartbeat
+    complete = registration.asg.complete_lifecycle_action
+
+    def slow_heartbeat(original=heartbeat.side_effect, **kwargs) -> None:
+        marks.resets.append(context.elapsed)
+        context.spend(call_seconds)
+        original(**kwargs)
+
+    def slow_complete(original=complete.side_effect, **kwargs) -> None:
+        context.spend(call_seconds)
+        original(**kwargs)
+        marks.completed.append(context.elapsed)
+
+    heartbeat.side_effect = slow_heartbeat
+    complete.side_effect = slow_complete
+    return marks
+
+
 @pytest.mark.parametrize(
     "remaining_seconds",
-    # The least: the first GitHub check's GITHUB_CALL_SECONDS, then a 30-second wait for the SSM agent.
-    [900, 420, 280],
+    # The least: the GitHub token, the first look and the heartbeat, a 30-second wait for the SSM agent, and the
+    # reserve.
+    [900, 420, 300],
     ids=["default-timeout", "documented-minimum", "the-least"],
 )
 @pytest.mark.parametrize(
@@ -1012,28 +1126,20 @@ def _registration_hook_heartbeat_timeout() -> int:
     [None, TimeoutError("Executing timed out after 60 seconds")],
     ids=["delivered", "delivery-times-out"],
 )
-def test_slow_ssm_fits_the_deadlines(registration, remaining_seconds, delivery_outcome):
+def test_slow_calls_fit_the_deadlines(
+    registration, remaining_seconds, delivery_outcome
+):
     """
-    Each SSM command takes as long as its timeouts allow: the SSM agent answers the key request at the last moment,
-    and the delivery succeeds or times out at the last moment; each GitHub call takes GITHUB_CALL_SECONDS. The
-    Lambda still completes the action, CONTINUE or ABANDON, before its deadline, with what the GitHub calls after
-    the key request left of CHECKS_SECONDS. And no stretch between the hook's start, a heartbeat and the completion
-    outlasts the key request, which leaves CHECKS_SECONDS of the registration hook's heartbeat timeout in main.tf.
+    With every SSM command as slow as its timeouts allow and every call to Auto Scaling and GitHub taking
+    CALL_SECONDS, the Lambda delivers (or the delivery times out) and completes the action, CONTINUE or ABANDON,
+    before its deadline. No stretch between the hook firing, a heartbeat and the completion outlasts the registration
+    hook's heartbeat timeout in main.tf, and the delivery lands within the instance's wait for the token, counted from
+    the hook firing.
     """
     module = registration.module
     context = FakeContext(remaining_seconds=remaining_seconds)
-    registration.instance.clock = context
-    registration.gha.clock = context
+    marks = _time_every_call(registration, context)
     registration.instance.delivery_outcome = delivery_outcome
-    marks = [0]
-    for method in ("record_lifecycle_action_heartbeat", "complete_lifecycle_action"):
-        mocked = getattr(registration.asg, method)
-
-        def timed(original=mocked.side_effect, **kwargs):
-            original(**kwargs)
-            marks.append(context.elapsed)
-
-        mocked.side_effect = timed
 
     if delivery_outcome:
         with pytest.raises(TimeoutError):
@@ -1042,22 +1148,103 @@ def test_slow_ssm_fits_the_deadlines(registration, remaining_seconds, delivery_o
     else:
         registration.run(context)
         assert _completions(registration.events) == ["CONTINUE"]
+        assert registration.instance.decrypted_token == REGISTRATION_TOKEN
+
+    assert context.remaining_seconds >= 0
+    windows = marks.resets + marks.completed[:1]
+    assert (
+        max(later - earlier for earlier, later in zip(windows, windows[1:]))
+        <= _registration_hook_heartbeat_timeout()
+    )
+    assert (
+        registration.instance.delivered_at + module.INVOCATION_DELAY_SECONDS
+        <= module.RECEIVER_WAIT_SECONDS
+    )
+
+
+HANGS = [
+    # (which call, the how-many-th of its kind, whether the token was delivered before it)
+    ("github_token", 1, False),
+    ("find_runner", 1, False),
+    ("heartbeat", 1, False),
+    ("heartbeat", 2, False),
+    ("lifecycle_state", 1, False),
+    ("find_runner", 2, False),
+    ("mint", 1, False),
+    ("complete", 1, True),
+]
+
+
+@pytest.mark.parametrize(
+    "call, number, delivered",
+    HANGS,
+    ids=[
+        "github-token",
+        "first-look",
+        "first-heartbeat",
+        "second-heartbeat",
+        "lifecycle-state",
+        "second-look",
+        "mint",
+        "continue",
+    ],
+)
+def test_hung_call_abandons(registration, monkeypatch, call, number, delivered):
+    """
+    A call to Auto Scaling or GitHub that never returns raises TimeoutError after CALL_SECONDS: the Lambda abandons
+    the action and raises, instead of waiting for it until the invocation's deadline. Nothing is delivered unless the
+    hung call came after the delivery.
+    """
+    # Short enough for a test; the Lambda's budget, computed at import, still counts CALL_SECONDS at its real value.
+    monkeypatch.setattr(registration.module, "CALL_SECONDS", 0.2)
+    registration.hang.set(call, number)
+
+    with pytest.raises(TimeoutError, match="took more than 0.2 seconds"):
+        registration.run()
+
+    assert _completions(registration.events) == ["ABANDON"]
+    assert (registration.instance.decrypted_token == REGISTRATION_TOKEN) is delivered
+
+
+@pytest.mark.parametrize("deadline", ["invocation", "hook", "receiver"])
+def test_too_little_time_to_deliver_abandons(registration, monkeypatch, deadline):
+    """
+    When the mint, the delivery and completing the action can't end before the invocation's deadline or the hook's
+    heartbeat timeout, or the delivery can't land within the instance's wait for the token, the Lambda mints
+    nothing, abandons the action in the time left and raises.
+    """
+    module = registration.module
+    context = FakeContext(remaining_seconds=420)
+    registration.instance.clock = context
+    if deadline == "invocation":
+        # The key request overruns its timeouts: 140 seconds are left, not the reserve's 180.
+        registration.instance.overrun = 40
+    elif deadline == "hook":
+        monkeypatch.setattr(module, "HOOK_HEARTBEAT_TIMEOUT", 100)
+    else:
+        # The hook fired 300 seconds before the check: the wait has 100 seconds left.
+        monkeypatch.setattr(module, "RECEIVER_WAIT_SECONDS", 400)
+
+    with pytest.raises(TimeoutError, match="Too little time is left"):
+        registration.run(context)
 
     names = _names(registration.events)
-    github_calls_after_key_request = sum(
-        name in ("find_runner", "mint") for name in names[names.index("key_request") :]
-    )
-    assert (
-        context.remaining_seconds
-        >= module.CHECKS_SECONDS - github_calls_after_key_request * GITHUB_CALL_SECONDS
-        > 0
-    )
-    longest = max(later - earlier for earlier, later in zip(marks, marks[1:]))
-    assert (
-        longest
-        <= module.KEY_REQUEST_SEND_TIMEOUT + module.KEY_REQUEST_EXECUTION_TIMEOUT
-    )
-    assert longest + module.CHECKS_SECONDS <= _registration_hook_heartbeat_timeout()
+    assert "mint" not in names
+    assert "deliver" not in names
+    assert _completions(registration.events) == ["ABANDON"]
+    assert context.remaining_seconds >= 0
+
+
+def test_budget_is_the_decided_one(registration):
+    """
+    The registration hook's heartbeat timeout is main.tf's, and the budget is the one decided on SEC-46: 180 seconds
+    for the SSM agent, and a 240-second reserve after it with 60 seconds for the six calls after the key request.
+    """
+    module = registration.module
+    assert module.HOOK_HEARTBEAT_TIMEOUT == _registration_hook_heartbeat_timeout()
+    assert module.KEY_REQUEST_SEND_TIMEOUT == 180
+    assert module.CHECKS_SECONDS == 6 * module.CALL_SECONDS == 60
+    assert module.DELIVERY_RESERVE_SECONDS == 240
 
 
 def test_documented_minimum_is_the_lambdas(registration):
@@ -1067,6 +1254,20 @@ def test_documented_minimum_is_the_lambdas(registration):
     for doc in ("variables.tf", "docs/configuration.md", "docs/upgrading.md"):
         with open(osp.join(REPO_ROOT, doc), encoding="utf-8") as text:
             assert f"{minimum} or more" in " ".join(text.read().split()), doc
+
+
+def test_receiver_wait_is_documented(registration):
+    """
+    The Upgrading note tells pools with their own Puppet code to wait as long for the token as the Lambda's budget
+    counts on, from the hook firing: puppet-code's --registration-token-wait.
+    """
+    wait = registration.module.RECEIVER_WAIT_SECONDS
+    assert wait == 600
+    with open(osp.join(REPO_ROOT, "docs/upgrading.md"), encoding="utf-8") as text:
+        upgrading = " ".join(text.read().split())
+    assert f"for at least {wait} seconds" in upgrading
+    assert f"--registration-token-wait {wait}" in upgrading
+    assert f"wait_seconds={wait}" in upgrading
 
 
 def _client_error(operation: str) -> ClientError:
