@@ -22,11 +22,13 @@ module "actions-runner" {
   packages = [
     "infrahouse-puppet-data"
   ]
-  extra_labels    = ["awesome"]
-  github_app_id   = var.github_app_id
-  ubuntu_codename = var.ubuntu_codename
-  architecture    = var.architecture
-  python_version  = var.python_version
+  extra_labels = ["awesome"]
+  # A caller's grants, one of them overlapping the registration-token secrets: see datasources.tf.
+  extra_instance_profile_permissions = data.aws_iam_policy_document.caller_grants.json
+  github_app_id                      = var.github_app_id
+  ubuntu_codename                    = var.ubuntu_codename
+  architecture                       = var.architecture
+  python_version                     = var.python_version
   alarm_emails = [
     "aleks+terraform-aws-actions-runner@infrahouse.com"
   ]

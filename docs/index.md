@@ -61,8 +61,11 @@ There are several community modules for GitHub Actions runners on AWS. Here's wh
   (`github_app_kms_key_arn`, the Lambdas sign with `kms:Sign`) or in Secrets Manager (`github_app_pem_secret_arn`),
   with `github_app_id`; or a classic token in Secrets Manager (`github_token_secret_arn`). As a GitHub App, each Lambda
   asks GitHub for an installation token with only the permissions it needs.
-- **Registration Lambda** on the launch lifecycle hook: it creates a runner registration token and stores it in
-  Secrets Manager for the new instance.
+- **Registration Lambda** on the launch lifecycle hook: it delivers the new instance's runner registration token
+  over SSM, encrypted to a key the instance makes for that delivery, once it has verified the instance's identity
+  document signed by AWS. The token is never in a secret, and the instance role, which any job can use, has no
+  Secrets Manager access. A pool with its own Puppet code must support this before it upgrades: see
+  [Upgrading](upgrading.md#upgrading-past-611-registration-token-over-ssm).
 - **Deregistration Lambda** on the termination lifecycle hook, plus a sweep every 30 minutes that removes orphaned
   runners from GitHub.
 - **Bootstrap lifecycle hook**: an instance whose cloud-init or Puppet run fails is abandoned and never enters

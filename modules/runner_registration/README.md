@@ -12,9 +12,15 @@ When an EC2 instance launches in the Auto Scaling Group:
 3. The Lambda function:
    - Gets a GitHub token: a classic token from Secrets Manager, or an installation token of the GitHub App, signed
      with the App key from Secrets Manager or through `kms:Sign`
-   - Obtains a registration token from GitHub API
-   - Registers the instance as a self-hosted runner
-   - Completes the lifecycle action, allowing the instance to continue launching
+   - If GitHub lists the instance's runner already (back from the warm pool), completes the lifecycle action and
+     delivers nothing
+   - Otherwise delivers a registration token to the instance over SSM, with infrahouse-core's
+     `RegistrationTokenSender`: after a heartbeat, the instance makes a key in a ramfs and replies with its identity
+     document signed by AWS; the Lambda verifies it, records another heartbeat, checks the instance is still
+     `*Pending:Wait` and its runner still unlisted, then mints the token and writes it encrypted to that key. The
+     token is never in a secret
+   - Completes the lifecycle action, allowing the instance to continue launching; Puppet on the instance registers
+     the runner with the delivered token
 
 The module uses the [`infrahouse/lambda-monitored/aws`](https://registry.infrahouse.com/module/infrahouse/lambda-monitored/aws)
 module for standardized monitoring and error alerting.
@@ -44,6 +50,9 @@ Before using this module, ensure you have:
 - **Retry Prevention**: Automatic retries disabled to prevent consuming lifecycle hook timeout
 - **Secure Credential Handling**: GitHub credentials retrieved at runtime; with `kms`, the Lambda can sign with the
   App key but can't read it
+- **Registration token over SSM**: no secret is created, and the token, which exists only in the Lambda's memory, is
+  encrypted to a key only the instance holds. The Lambda deletes a registration-token secret that an earlier module
+  version left for an instance back from the warm pool
 
 ## Troubleshooting
 
@@ -52,13 +61,23 @@ Before using this module, ensure you have:
 If you see timeout errors in CloudWatch Logs:
 - Check VPC connectivity - Lambda must reach GitHub API (api.github.com)
 - Verify security groups allow outbound HTTPS (port 443)
-- Consider NAT Gateway or VPC endpoints for AWS services (Secrets Manager, EC2, and KMS with `kms`)
+- Consider NAT Gateway or VPC endpoints for AWS services (Secrets Manager, EC2, SSM, Auto Scaling, and KMS with
+  `kms`)
 
 ### Registration Failures
 
 When the function can't get a GitHub token on the registration hook (for example `kms:Sign` is denied, KMS is
 unreachable, or GitHub refuses the App's JWT), it completes the lifecycle action with `ABANDON` at once, so the ASG
 replaces the instance, and the invocation fails, so the error alarm fires.
+
+A failed delivery does the same: the SSM agent not online within 180 seconds, a reply whose identity document doesn't
+verify, an instance no longer waiting in its launch hook, a failed SSM command, a call to Auto Scaling or GitHub that
+takes more than 10 seconds, or too little time left to deliver and complete the hook before a deadline. One exception:
+if GitHub lists the runner by then, the runner registered, so the function completes the action with `CONTINUE`
+instead, and still fails. That happens when the delivery ran but its result was lost, or when another invocation for
+the same lifecycle action delivered the token (EventBridge delivers at least once). Of two invocations for one action,
+the one that completes it second fails too, and the error alarm fires, although the runner registered. The function's
+timeout (`lambda_timeout`) must be 430 seconds or more.
 
 If instances fail to register:
 - Verify the GitHub credentials are valid (with `kms`, that the Lambda role may `kms:Sign` with the key)
@@ -107,7 +126,7 @@ If you receive an error alert:
 
 | Name | Source | Version |
 |------|--------|---------|
-| <a name="module_lambda_monitored"></a> [lambda\_monitored](#module\_lambda\_monitored) | registry.infrahouse.com/infrahouse/lambda-monitored/aws | 2.2.0 |
+| <a name="module_lambda_monitored"></a> [lambda\_monitored](#module\_lambda\_monitored) | registry.infrahouse.com/infrahouse/lambda-monitored/aws | 2.2.1 |
 
 ## Resources
 
@@ -134,7 +153,7 @@ If you receive an error alert:
 | <a name="input_github_org_name"></a> [github\_org\_name](#input\_github\_org\_name) | GitHub organization name. | `string` | n/a | yes |
 | <a name="input_lambda_timeout"></a> [lambda\_timeout](#input\_lambda\_timeout) | Time in seconds to let lambda run. | `number` | `900` | no |
 | <a name="input_python_version"></a> [python\_version](#input\_python\_version) | Python runtime for the Lambda function: python3.12 or python3.13. terraform-aws-lambda-monitored<br/>validates it, because only the Amazon Linux 2023 runtimes can load the manylinux\_2\_28 wheels it installs. | `string` | `"python3.12"` | no |
-| <a name="input_registration_token_secret_prefix"></a> [registration\_token\_secret\_prefix](#input\_registration\_token\_secret\_prefix) | Secret name prefix that will store a registration token | `string` | n/a | yes |
+| <a name="input_registration_token_secret_prefix"></a> [registration\_token\_secret\_prefix](#input\_registration\_token\_secret\_prefix) | Deprecated, to be removed in a major version. The name prefix of the registration-token secrets that<br/>earlier versions of the module created. The Lambda deletes the leftover secret of an instance that comes<br/>back from the warm pool. | `string` | n/a | yes |
 | <a name="input_role_name_prefix"></a> [role\_name\_prefix](#input\_role\_name\_prefix) | Name prefix for the Lambda execution role, passed to terraform-aws-lambda-monitored as role\_name\_prefix.<br/>It is used verbatim and Terraform appends a 26-character suffix, so end it with "-".<br/>1 to 38 characters from letters, digits and +=,.@\_-. | `string` | n/a | yes |
 | <a name="input_security_group_ids"></a> [security\_group\_ids](#input\_security\_group\_ids) | List of security group ids where the lambda will be created. | `list(string)` | n/a | yes |
 | <a name="input_subnet_ids"></a> [subnet\_ids](#input\_subnet\_ids) | List of subnet ids where the actions runner instances will be created. | `list(string)` | n/a | yes |

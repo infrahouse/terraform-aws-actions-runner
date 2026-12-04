@@ -1,4 +1,7 @@
-infrahouse-core ~= 1.4
+# 1.10: ASG's lifecycle calls take the lifecycle action's token, and ASG takes a botocore Config for its Auto
+# Scaling client (infrahouse/infrahouse-core#185). It keeps 1.5.1's fix: the delivery commands hand their scripts to
+# bash (infrahouse/infrahouse-core#164).
+infrahouse-core ~= 1.10
 
 # Security floor for a transitive dependency (pulled in via infrahouse-core ->
 # PyGithub -> PyJWT). cryptography wheels < 48.0.1 statically link a vulnerable

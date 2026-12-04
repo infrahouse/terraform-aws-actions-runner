@@ -65,7 +65,6 @@ with Diagram(
         # Secrets and credentials
         with Cluster("Secrets Manager"):
             secrets = SecretsManager("\nGitHub Token\nor App PEM")
-            reg_token = SecretsManager("\nRegistration\nTokens")
         
         with Cluster("VPC"):
             # sg = VPC("Security Group\n(SSH, ICMP, Egress)")
@@ -141,7 +140,7 @@ with Diagram(
             )
         
         # SSM
-        ssm = SystemsManager("\nSSM\nsystemctl start")
+        ssm = SystemsManager("\nSSM\nRun Command")
         
         # IAM
         # iam = IAM("Instance Profile\n+ Lambda Roles")
@@ -158,11 +157,11 @@ with Diagram(
     
     # Registration lambda flow
     secrets >> Edge(label="Get token") >> lambda_reg
-    lambda_reg >> Edge(label="Store token") >> reg_token
-    lambda_reg >> Edge(label="Configure runner") >> ssm
-    
-    # Runners get registration token
-    reg_token >> Edge(style="dashed") >> runners[1]
+    # SEC-46: the registration token goes over SSM, encrypted to a key the instance makes; no secret holds it
+    lambda_reg >> Edge(label="Registration token,\nencrypted to the\ninstance's key") >> ssm
+
+    # Runners get the registration token over SSM
+    ssm >> Edge(style="dashed") >> runners[1]
     
     # Deregistration lambda
     secrets >> Edge(label="Get credentials") >> lambda_dereg
