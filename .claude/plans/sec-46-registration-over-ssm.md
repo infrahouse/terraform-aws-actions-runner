@@ -78,21 +78,24 @@ instance's wait for the token. The hook stays at 300 s: every field of the provi
 - The heartbeat comes first, then the key request's wait for the SSM agent is computed from the time left: at most
   180 s (the agent answered within 46 s of the first try on all 11 instances of the integration runs), and its run,
   60 s, both between the two heartbeats.
-- After the key request's send, the invocation keeps 250 s: the request's run (60), the delivery's send and run (60
-  each), and 70 for seven calls of 10 s: a heartbeat, the lifecycle state, a look at GitHub and the mint before the
-  delivery; after a failed delivery, a look at GitHub, `CONTINUE` if it lists the runner, and `ABANDON` if not or if
-  `CONTINUE` fails (after a delivery: `CONTINUE` and `ABANDON`, one call fewer). So `allowed_drain_time`'s
-  documented minimum is 430 (180 + 250; Aleks chose it on SEC-46 over 420 in the review of `da47186`); the variable
-  stays unvalidated.
+- After the key request's send, the invocation keeps 255 s: the request's run (60), the delivery's send and run (60
+  each), 70 for seven calls of 10 s, and 5 for the Lambda's own work between the calls (`WORK_SECONDS`). The seven
+  calls: a heartbeat, the lifecycle state, a look at GitHub and the mint before the delivery; after a failed
+  delivery, a look at GitHub, `CONTINUE` if it lists the runner, and `ABANDON` if not or if `CONTINUE` fails (after
+  a delivery: `CONTINUE` and `ABANDON`, one call fewer). `allowed_drain_time`'s documented minimum is 430 (Aleks
+  chose it on SEC-46 over 420 in the review of `da47186`, and kept it in the review of `22b8ddd`); there the key
+  request waits up to 175 s. The variable stays unvalidated.
 - Before the mint, the Lambda checks that the mint, the delivery and the longest completion (a look at GitHub,
   `CONTINUE` and `ABANDON`) end before its deadline; that the mint, the delivery, a look at GitHub and `CONTINUE` end
-  before the hook's heartbeat timeout; and that the delivery lands within the instance's wait. If not, it mints
-  nothing and abandons the action.
+  before the hook's heartbeat timeout; and that the delivery lands within the instance's wait. Each also keeps
+  2.5 s, half of `WORK_SECONDS`, for the Lambda's work after the check; the other half covers its work between the
+  key request's send and the check. If not, it mints nothing and abandons the action.
 - The instance's receiver waits 600 s (puppet-code's `--registration-token-wait`), counted from when Puppet runs
   `ih-github runner register`, which may come before the key request. So the Lambda counts it from the hook firing:
   the lifecycle event's `time`. EventBridge may deliver the event late, or retry it, so the time isn't assumed.
-- The key request's wait for the SSM agent also leaves 220 s of the instance's wait: the request's run (60), a
-  heartbeat, the lifecycle state, a look at GitHub and the mint (40), and the delivery (120). So the delivery lands
+- The key request's wait for the SSM agent also leaves 225 s of the instance's wait: the request's run (60), a
+  heartbeat, the lifecycle state, a look at GitHub and the mint (40), the delivery (120), and the Lambda's own work
+  (5). So the delivery lands
   within the 600 s, however late the event came. The wait is checked twice: before the first heartbeat, so that an
   event too late for any wait of 30 s abandons the action at once, and after it, for the wait itself.
 - The hook's heartbeat timeout also counts from the event's time until the first heartbeat.
@@ -129,8 +132,9 @@ linked from the README. Every doc that says the token is in Secrets Manager is c
   check; each failure `ABANDON`s and raises; a runner listed after a failure (a duplicate, a lost delivery result,
   a failed first look) is completed with `CONTINUE`, and a duplicate that completes second is refused and raises; a
   rejected `CONTINUE` on the listed and the delivered paths `ABANDON`s and raises; a listed instance gets no SSM
-  command; `send_timeout` from the remaining time; with every SSM command run to its timeouts and every other call
-  taking 10 s, the action is still completed before all three deadlines; a call that never returns abandons after
+  command; `send_timeout` from the remaining time; with every SSM command run to its timeouts, every other call
+  taking 10 s and 250 ms of the Lambda's own work before each call, the action is still completed before all three
+  deadlines, with time left; a call that never returns abandons after
   10 s, at each point it can happen, and the action's final outcome is checked after the hung call returns; too
   little time before any deadline abandons before the mint; a minted token that isn't a non-empty string abandons,
   and isn't in the error; every heartbeat and completion carries the event's token on the bounded client, and an
@@ -204,3 +208,15 @@ One `design:` finding, decided by Aleks on SEC-46.
    `ABANDON` if that `CONTINUE` fails. In a duplicate, the second completion is refused and that invocation raises:
    the alarm stays. The extra call after a failed delivery makes the reserve 250 s, and Aleks chose the minimum
    `allowed_drain_time` of 430 over keeping 420 without that `ABANDON`.
+
+## Review of `22b8ddd`
+
+One finding, in the fifth round, the agreed limit. Aleks chose on SEC-46 to fix it in a sixth.
+
+1. The budget left nothing for the Lambda's own work between the calls: at 430, with every call at its limit, the
+   fallback `ABANDON` ended at exactly 430 s, and 250 ms of work pushed it past the deadline. The hook's 300 s and
+   the instance's wait had the same zero margin. Aleks chose a 5 s margin that keeps the 430 minimum, split into two
+   halves of 2.5 s: one for the work up to the check before the mint, and one for the work after it, which the check
+   requires at each deadline. The invocation keeps 255 s after the key request's send, and the instance's wait 225,
+   so at 430 the key request waits up to 175 s. The slow-call test adds 250 ms of work before every call and
+   requires time left at each deadline.
