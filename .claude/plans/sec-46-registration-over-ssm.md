@@ -13,6 +13,10 @@ was abandoned. 1.5.1 hands each script to bash (infrahouse/infrahouse-core#164).
 instance accepts only a command dash can run. The receiver didn't change, so the instance side (toolkit 2.70.x, on
 1.5.0) needs nothing.
 
+Update, after the review of `03556d9`: the registration Lambda requires infrahouse-core `~= 1.10`. 1.10.0
+(infrahouse/infrahouse-core#185) scopes `ASG`'s lifecycle calls to a `LifecycleActionToken` and takes a botocore
+`Config` for its Auto Scaling client. The other two Lambdas stay on `>= 1.5.1`.
+
 ## Goal
 
 The runner's instance role can't read or delete any registration-token secret. The registration Lambda hands the
@@ -37,8 +41,24 @@ token to the new instance over SSM, encrypted to a key the instance makes for th
   `CONTINUE` fails, complete `ABANDON` and re-raise. A listed runner then is no sign of another owner.
 - The group's name comes from the lifecycle event, not from the instance's tags (an EC2 call). Account and region
   from the function's ARN in the context, parsed in the guarded path. A GitHub response without a token (`KeyError` in
-  infrahouse-core 1.5.1) raises `ValueError`; an instance Auto Scaling no longer lists (`IndexError`) raises
-  `RuntimeError`: both abandon. The certificate bundle is loaded once per execution environment. No crypto of its own.
+  infrahouse-core) raises `ValueError`; an instance Auto Scaling no longer lists raises `IHASGInstanceNotFound`
+  (infrahouse-core 1.10): both abandon. The certificate bundle is loaded once per execution environment. No crypto of
+  its own.
+- `LifecycleAction` (new code, so a class) makes the action's heartbeats and completions. Each carries the event's
+  `LifecycleActionToken`, so it is for that action only: Auto Scaling refuses the token of an action that is over,
+  even while the instance has a newer action pending on the same hook (infrahouse-core#185's live check). A warm-pool
+  instance gets a launch action when it goes into the pool and another when it leaves; a late or duplicate invocation
+  for the first can't touch the second. Each call goes to Auto Scaling once: the client has `total_max_attempts: 1`,
+  a 3 s connect timeout and a 5 s read timeout, and the Lambda waits for it at most `CALL_SECONDS`.
+- A completion that got no answer may still have reached Auto Scaling, once. Auto Scaling completes an action once:
+  whichever of a late `CONTINUE` and the `ABANDON` after it arrives first completes the action, and the other is
+  refused with `ValidationError` "No active Lifecycle Action found with token …". So when `CONTINUE` fails, the
+  Lambda sends `ABANDON` with the token, and its answer settles the outcome: accepted, the action is abandoned and a
+  late `CONTINUE` will be refused; refused, the action was over already, and if `CONTINUE` got no answer, it took
+  (unless the hook timed out first). Either way the Lambda raises `CONTINUE`'s error. The same holds for every
+  `ABANDON`: refused because the action is over, it is logged, and the caller's own error propagates. The lifecycle
+  state can't tell whether `CONTINUE` took: both launch hooks fire together, so the instance stays in `Pending:Wait`
+  until Puppet completes the bootstrap hook.
 - The boto3 and botocore loggers are set to INFO: botocore logs each request's parameters and each response's body at
   DEBUG, and the delivery's `SendCommand` carries the ciphertext.
 
@@ -63,10 +83,13 @@ instance's wait for the token. The hook stays at 300 s: every field of the provi
   before its deadline; that the mint, the delivery and `CONTINUE` end before the hook's heartbeat timeout; and that
   the delivery lands within the instance's wait. If not, it mints nothing and abandons the action.
 - The instance's receiver waits 600 s (puppet-code's `--registration-token-wait`), counted from when Puppet runs
-  `ih-github runner register`, which may come before the key request. So the Lambda counts it from the hook firing,
-  at most 60 s before the invocation (EventBridge's delivery and a cold start). Its worst case to the delivery's end
-  is about 490 s: 60 + 10 (GitHub token) + 10 (look) + 10 (heartbeat) + 240 (key request) + 10 + 10 + 10 + 10
-  (heartbeat, state, look, mint) + 120 (delivery).
+  `ih-github runner register`, which may come before the key request. So the Lambda counts it from the hook firing:
+  the lifecycle event's `time`. EventBridge may deliver the event late, or retry it, so the time isn't assumed.
+- The key request's wait for the SSM agent also leaves 220 s of the instance's wait: the request's run (60), a
+  heartbeat, the lifecycle state, a look at GitHub and the mint (40), and the delivery (120). So the delivery lands
+  within the 600 s, however late the event came. The wait is checked twice: before the first heartbeat, so that an
+  event too late for any wait of 30 s abandons the action at once, and after it, for the wait itself.
+- The hook's heartbeat timeout also counts from the event's time until the first heartbeat.
 
 ## IAM
 
@@ -101,8 +124,12 @@ linked from the README. Every doc that says the token is in Secrets Manager is c
   rejected `CONTINUE` on the listed and the delivered paths `ABANDON`s and raises; a listed instance gets no SSM
   command; `send_timeout` from the remaining time; with every SSM command run to its timeouts and every other call
   taking 10 s, the action is still completed before all three deadlines; a call that never returns abandons after
-  10 s, at each point it can happen; too little time before any deadline abandons before the mint; a minted token
-  that isn't a non-empty string abandons, and isn't in the error;
+  10 s, at each point it can happen, and the action's final outcome is checked after the hung call returns; too
+  little time before any deadline abandons before the mint; a minted token that isn't a non-empty string abandons,
+  and isn't in the error; every heartbeat and completion carries the event's token on the bounded client, and an
+  invocation whose action is over changes nothing on the instance's newer one; a `CONTINUE` without an answer that
+  lands before the `ABANDON`, and one that lands after it; the key request's wait from the event's time, an event
+  240 s late still delivered within the instance's 600 s, and an event too late abandoned before the heartbeat;
   the token and the ciphertext are in no log line, also with infrahouse-core's real `execute_command()` and
   botocore's serialization at DEBUG. The real `RegistrationTokenSender` runs against a fake instance with a test
   signer, so the ciphertext the instance gets decrypts to the minted token.
@@ -142,3 +169,19 @@ Two findings, neither `design:`. Aleks decided point 3 of finding 2 on SEC-46.
    600 s (`--registration-token-wait 600`, exec timeout 720, inside the bootstrap hook's 1200 s), in its own
    puppet-code PR, released before PR 5 moves the pools. That is puppet-code#309 (issue #308), released as
    `0.1.0-1build339`; `docs/upgrading.md` requires it.
+
+## Review of `03556d9`
+
+Two `design:` findings. Aleks chose on SEC-46 to put the lifecycle token and the bounded client in infrahouse-core
+first: infrahouse/infrahouse-core#185, released as 1.10.0.
+
+1. A lifecycle write the Lambda stopped waiting for kept running, with botocore's retries, so a late `CONTINUE` could
+   race the `ABANDON` after it; the hung-call test asserted before the hung call returned. Now each write goes to
+   Auto Scaling once, scoped to the action's token, and the `ABANDON` after a failed `CONTINUE` settles the outcome
+   (see `LifecycleAction` above). The escalation on SEC-46 said the Lambda would read the lifecycle state to tell
+   whether `CONTINUE` took; it can't, because the bootstrap hook keeps the instance in `Pending:Wait`. The tests let
+   each hung call end before they check the action's final outcome, with a `CONTINUE` that lands before the
+   `ABANDON` and one that lands after it.
+2. The instance's 600 s were counted from a guess, 60 s before the invocation; an event 240 s late could deliver at
+   670 s. Now they count from the event's `time`, and the key request's wait leaves the delivery its time within
+   them. Heartbeats and completions carry the event's `LifecycleActionToken`.
