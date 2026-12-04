@@ -33,7 +33,7 @@ from cryptography.hazmat.primitives.serialization import pkcs7
 from cryptography.x509.oid import NameOID
 from github import GithubException
 from infrahouse_core.aws.ec2_instance import EC2Instance
-from infrahouse_core.aws.exceptions import IHSecretNotFound
+from infrahouse_core.aws.exceptions import IHASGInstanceNotFound, IHSecretNotFound
 from infrahouse_core.aws.instance_identity import InstanceIdentityCertificates
 from infrahouse_core.registration_token_delivery import (
     IHAlreadyRegistered,
@@ -268,6 +268,10 @@ def test_registration_token_is_not_logged(registration, delivery_outcome, caplog
 
 INSTANCE_ID = "i-0123456789abcdef0"
 ASG_NAME = "actions-runner-asg"
+# The lifecycle action's token, as its event carries it, and the token of a newer action of the same instance on the
+# same hook: what a warm-pool instance gets when it leaves the pool.
+LIFECYCLE_ACTION_TOKEN = "3f1c2b4a-5d6e-4f70-8a9b-0c1d2e3f4a5b"
+NEWER_LIFECYCLE_ACTION_TOKEN = "9e8d7c6b-5a4f-4e3d-2c1b-0a9f8e7d6c5b"
 
 
 def _lifecycle_event(hook_name: str) -> dict:
@@ -279,6 +283,7 @@ def _lifecycle_event(hook_name: str) -> dict:
     """
     return {
         "detail": {
+            "LifecycleActionToken": LIFECYCLE_ACTION_TOKEN,
             "AutoScalingGroupName": ASG_NAME,
             "LifecycleHookName": hook_name,
             "EC2InstanceId": INSTANCE_ID,
@@ -387,9 +392,16 @@ def test_registration_abandons_without_token(
         module.lambda_handler(_lifecycle_event("registration"), FakeContext())
 
     assert raised.value is error
-    asg_class.assert_called_once_with(asg_name=ASG_NAME, session=module._session)
+    asg_class.assert_called_once_with(
+        asg_name=ASG_NAME,
+        session=module._session,
+        client_config=module.LIFECYCLE_CLIENT_CONFIG,
+    )
     asg_class.return_value.complete_lifecycle_action.assert_called_once_with(
-        hook_name="registration", result="ABANDON", instance_id=INSTANCE_ID
+        hook_name="registration",
+        result="ABANDON",
+        instance_id=INSTANCE_ID,
+        lifecycle_action_token=LIFECYCLE_ACTION_TOKEN,
     )
     module.RegistrationHook.assert_not_called()
 
@@ -522,10 +534,11 @@ class IdentitySigner:
 
 class Hang:
     """
-    Make one call of the registration Lambda's never return, until the test ends.
+    Make one call of the registration Lambda's never return, until the test releases it or ends.
 
-    The fakes call ``check()`` at the start of each call they take. The ``number``-th call of the kind ``set()``
-    names blocks until ``release`` is set, which the ``registration`` fixture does when the test ends.
+    The fakes call ``check()`` at the start of each call they take, and a completion also after Auto Scaling has
+    completed the action, before it answers. The ``number``-th call of the kind ``set()`` names blocks until
+    ``release`` is set, which the ``registration`` fixture does when the test ends.
     """
 
     def __init__(self):
@@ -537,7 +550,8 @@ class Hang:
     def set(self, call: str, number: int = 1) -> None:
         """
         :param call: The kind of call: ``github_token``, ``find_runner``, ``mint``, ``heartbeat``,
-            ``lifecycle_state`` or ``complete``.
+            ``lifecycle_state`` or ``complete``; or ``complete_answer``, the answer to a completion that Auto
+            Scaling has made.
         :param number: Which call of that kind hangs, from 1.
         """
         self._call = call
@@ -739,6 +753,91 @@ class FakeGitHubActions:
         return SimpleNamespace(name=f"runner-{INSTANCE_ID}") if answer else None
 
 
+class FakeLifecycleAction:
+    """
+    The instance's pending action on the registration hook, as Auto Scaling keeps it, behind the ``ASG`` mock.
+
+    A heartbeat or a completion with the action's token is for that action; one with any other token, or none, is
+    refused. Once a completion is accepted, the action is over, and every later call is refused: Auto Scaling completes
+    an action once. A refusal is the ``ValidationError`` Auto Scaling answers with (infrahouse-core#185's live check).
+    Every attempt goes to ``events`` before it is accepted or refused.
+
+    :param events: Where to record what happens.
+    :param hang: Which call never returns, if any.
+    """
+
+    def __init__(self, events: List[tuple], hang: Hang):
+        # The token of the action the instance has pending: the event's, unless a test makes it a newer one's.
+        self.token = LIFECYCLE_ACTION_TOKEN
+        # The result the action was completed with, once it is over.
+        self.result: Optional[str] = None
+        # The calls Auto Scaling refused, in order: ("heartbeat",) or ("complete", result); and the errors it refused
+        # them with.
+        self.refused: List[tuple] = []
+        self.refusals: List[ClientError] = []
+        # Results Auto Scaling rejects without completing the action, by result: an error code, e.g. throttling.
+        self.rejections: Dict[str, str] = {}
+        self._events = events
+        self._hang = hang
+
+    def record_heartbeat(self, **kwargs) -> None:
+        """
+        ``ASG.record_lifecycle_action_heartbeat()``.
+        """
+        self._hang.check("heartbeat")
+        self._events.append(("heartbeat", kwargs["hook_name"], kwargs["instance_id"]))
+        self._ensure_pending(
+            ("heartbeat",),
+            kwargs.get("lifecycle_action_token"),
+            "RecordLifecycleActionHeartbeat",
+        )
+
+    def complete(self, **kwargs) -> None:
+        """
+        ``ASG.complete_lifecycle_action()``. With ``complete_answer`` hung, the action is complete before the call hangs:
+        the caller doesn't know.
+        """
+        result = kwargs["result"]
+        self._hang.check("complete")
+        self._events.append(
+            ("complete", result, kwargs["hook_name"], kwargs["instance_id"])
+        )
+        if result in self.rejections:
+            raise ClientError(
+                {"Error": {"Code": self.rejections[result], "Message": "No."}},
+                "CompleteLifecycleAction",
+            )
+        self._ensure_pending(
+            ("complete", result),
+            kwargs.get("lifecycle_action_token"),
+            "CompleteLifecycleAction",
+        )
+        self.result = result
+        self._hang.check("complete_answer")
+
+    def _ensure_pending(
+        self, call: tuple, token: Optional[str], operation: str
+    ) -> None:
+        """
+        :raise ClientError: When the call's token isn't the pending action's, or the action is over.
+        """
+        if token == self.token and self.result is None:
+            return
+        self.refused.append(call)
+        self.refusals.append(
+            ClientError(
+                {
+                    "Error": {
+                        "Code": "ValidationError",
+                        "Message": f"No active Lifecycle Action found with token {token}",
+                    }
+                },
+                operation,
+            )
+        )
+        raise self.refusals[-1]
+
+
 class FakeContext:
     """
     The Lambda context: the function's ARN and the time left, on a clock that only ``spend()`` moves.
@@ -864,11 +963,12 @@ def identity_signer() -> IdentitySigner:
 @pytest.fixture
 def registration(core_mocks, identity_signer, monkeypatch) -> Iterator[SimpleNamespace]:
     """
-    The registration Lambda, with a fake instance, a fake GitHub and a mock ASG, all recording to one list of events.
+    The registration Lambda, with a fake instance, a fake GitHub and a mock ASG in front of a fake lifecycle action,
+    all recording to one list of events.
 
-    :return: ``module``, ``events``, ``instance``, ``gha``, ``asg`` (the ASG mock), ``hang`` (which call never
-        returns), ``core_mocks`` and ``run(context=None, event=None)``, which invokes the handler. When the test
-        ends, a hung call returns.
+    :return: ``module``, ``events``, ``instance``, ``gha``, ``asg`` (the ASG mock), ``lifecycle`` (the action),
+        ``hang`` (which call never returns), ``workers`` (the threads the Lambda ran calls in), ``core_mocks`` and
+        ``run(context=None, event=None)``, which invokes the handler. When the test ends, a hung call returns.
     """
     module = _load_lambda("runner_registration", ENVIRONMENTS["kms"], monkeypatch)
     monkeypatch.setenv("GITHUB_ORG_NAME", GITHUB_ORG_NAME)
@@ -879,33 +979,33 @@ def registration(core_mocks, identity_signer, monkeypatch) -> Iterator[SimpleNam
     hang = Hang()
     instance = FakeRunnerInstance(events, identity_signer, hang=hang)
     gha = FakeGitHubActions(events, hang=hang)
+    lifecycle = FakeLifecycleAction(events, hang)
+    workers: List[threading.Thread] = []
+
+    class Worker(threading.Thread):
+        """A thread of TimeLimitedCall's, kept so that a test can wait for it to end."""
+
+        def start(self) -> None:
+            workers.append(self)
+            super().start()
 
     def new_asg_instance(**kwargs) -> FakeRunnerInstance:
         events.append(("ASGInstance", kwargs["instance_id"]))
         return instance
-
-    def heartbeat(**kwargs) -> None:
-        hang.check("heartbeat")
-        events.append(("heartbeat", kwargs["hook_name"], kwargs["instance_id"]))
-
-    def complete(**kwargs) -> None:
-        hang.check("complete")
-        events.append(
-            ("complete", kwargs["result"], kwargs["hook_name"], kwargs["instance_id"])
-        )
 
     def github_token(*args, **kwargs) -> str:
         hang.check("github_token")
         return GITHUB_TOKEN
 
     asg = mock.MagicMock()
-    asg.record_lifecycle_action_heartbeat.side_effect = heartbeat
-    asg.complete_lifecycle_action.side_effect = complete
+    asg.record_lifecycle_action_heartbeat.side_effect = lifecycle.record_heartbeat
+    asg.complete_lifecycle_action.side_effect = lifecycle.complete
     core_mocks.source.return_value.installation_token.side_effect = github_token
     monkeypatch.setattr(module, "ASGInstance", new_asg_instance)
     monkeypatch.setattr(module, "ASG", mock.MagicMock(return_value=asg))
     monkeypatch.setattr(module, "GitHubActions", mock.MagicMock(return_value=gha))
     monkeypatch.setattr(module, "_certificates", identity_signer.certificates)
+    monkeypatch.setattr(module, "Thread", Worker)
 
     def run(context: Optional[FakeContext] = None, event: Optional[dict] = None):
         return module.lambda_handler(
@@ -918,11 +1018,24 @@ def registration(core_mocks, identity_signer, monkeypatch) -> Iterator[SimpleNam
         instance=instance,
         gha=gha,
         asg=asg,
+        lifecycle=lifecycle,
         hang=hang,
+        workers=workers,
         core_mocks=core_mocks,
         run=run,
     )
     hang.release.set()
+
+
+def _finish_late_calls(registration) -> None:
+    """
+    Let the hung call return, and wait until every call the Lambda stopped waiting for has ended: then what it did
+    to the lifecycle action is done too.
+    """
+    registration.hang.release.set()
+    for worker in registration.workers:
+        worker.join(timeout=5)
+        assert not worker.is_alive(), f"{worker.name} didn't end."
 
 
 def _names(events: List[tuple]) -> List[str]:
@@ -1163,20 +1276,19 @@ def test_slow_calls_fit_the_deadlines(
 
 
 HANGS = [
-    # (which call, the how-many-th of its kind, whether the token was delivered before it)
-    ("github_token", 1, False),
-    ("find_runner", 1, False),
-    ("heartbeat", 1, False),
-    ("heartbeat", 2, False),
-    ("lifecycle_state", 1, False),
-    ("find_runner", 2, False),
-    ("mint", 1, False),
-    ("complete", 1, True),
+    # (which call, the how-many-th of its kind): every call before the delivery.
+    ("github_token", 1),
+    ("find_runner", 1),
+    ("heartbeat", 1),
+    ("heartbeat", 2),
+    ("lifecycle_state", 1),
+    ("find_runner", 2),
+    ("mint", 1),
 ]
 
 
 @pytest.mark.parametrize(
-    "call, number, delivered",
+    "call, number",
     HANGS,
     ids=[
         "github-token",
@@ -1186,14 +1298,13 @@ HANGS = [
         "lifecycle-state",
         "second-look",
         "mint",
-        "continue",
     ],
 )
-def test_hung_call_abandons(registration, monkeypatch, call, number, delivered):
+def test_hung_call_abandons(registration, monkeypatch, call, number):
     """
     A call to Auto Scaling or GitHub that never returns raises TimeoutError after CALL_SECONDS: the Lambda abandons
-    the action and raises, instead of waiting for it until the invocation's deadline. Nothing is delivered unless the
-    hung call came after the delivery.
+    the action and raises, instead of waiting for it until the invocation's deadline. When the hung call returns after
+    all, the action stays abandoned: a late heartbeat is refused, and a late token is never delivered.
     """
     # Short enough for a test; the Lambda's budget, computed at import, still counts CALL_SECONDS at its real value.
     monkeypatch.setattr(registration.module, "CALL_SECONDS", 0.2)
@@ -1201,9 +1312,49 @@ def test_hung_call_abandons(registration, monkeypatch, call, number, delivered):
 
     with pytest.raises(TimeoutError, match="took more than 0.2 seconds"):
         registration.run()
+    _finish_late_calls(registration)
 
     assert _completions(registration.events) == ["ABANDON"]
-    assert (registration.instance.decrypted_token == REGISTRATION_TOKEN) is delivered
+    assert registration.lifecycle.result == "ABANDON"
+    assert registration.instance.ciphertext_b64 is None
+
+
+@pytest.mark.parametrize(
+    "hung, outcome, refused",
+    [
+        # CONTINUE reaches Auto Scaling only after the Lambda's ABANDON: Auto Scaling refuses it.
+        ("complete", "ABANDON", [("complete", "CONTINUE")]),
+        # Auto Scaling completes the action with CONTINUE, and its answer never comes: it refuses ABANDON.
+        ("complete_answer", "CONTINUE", [("complete", "ABANDON")]),
+    ],
+    ids=["continue-lands-after-abandon", "continue-landed-before-abandon"],
+)
+def test_continue_without_an_answer(
+    registration, monkeypatch, caplog, hung, outcome, refused
+):
+    """
+    After the delivery, CONTINUE gets no answer within CALL_SECONDS, so the Lambda doesn't know whether it reached Auto
+    Scaling. It sends ABANDON with the action's token and raises CONTINUE's TimeoutError. Auto Scaling completes the
+    action once: whichever of the two arrives first is the action's outcome, and the other is refused. The outcome is
+    checked after the hung CONTINUE has ended, and the log says which it is.
+    """
+    monkeypatch.setattr(registration.module, "CALL_SECONDS", 0.2)
+    registration.hang.set(hung)
+
+    with pytest.raises(TimeoutError, match="with CONTINUE took more than 0.2 seconds"):
+        registration.run()
+    _finish_late_calls(registration)
+
+    assert registration.instance.decrypted_token == REGISTRATION_TOKEN
+    assert registration.lifecycle.result == outcome
+    assert registration.lifecycle.refused == refused
+    if outcome == "ABANDON":
+        assert "is complete with ABANDON" in caplog.text
+    else:
+        assert "refused ABANDON" in caplog.text
+        assert (
+            "CONTINUE took, unless lifecycle hook registration timed out" in caplog.text
+        )
 
 
 @pytest.mark.parametrize("deadline", ["invocation", "hook", "receiver"])
@@ -1363,8 +1514,8 @@ def _mint_returns(value):
 
 
 def _gone_on_reread(registration) -> None:
-    """Auto Scaling lists no such instance when the state is read again: infrahouse-core 1.5.1 raises IndexError."""
-    registration.instance.state = IndexError("list index out of range")
+    """Auto Scaling lists no such instance when the state is read again: infrahouse-core 1.10 raises IHASGInstanceNotFound."""
+    registration.instance.state = IHASGInstanceNotFound(INSTANCE_ID)
 
 
 REGISTRATION_FAILURES = [
@@ -1431,7 +1582,9 @@ REGISTRATION_FAILURES = [
         IHTokenDeliveryRejected,
         "lifecycle_state",
     ),
-    _Failure("gone-on-reread", _gone_on_reread, RuntimeError, "lifecycle_state"),
+    _Failure(
+        "gone-on-reread", _gone_on_reread, IHASGInstanceNotFound, "lifecycle_state"
+    ),
     _Failure("mint-fails", _mint_fails, requests.HTTPError, "mint"),
     _Failure(
         "mint-response-without-token", _mint_response_without_token, ValueError, "mint"
@@ -1492,9 +1645,58 @@ def test_group_name_comes_from_the_event(registration):
     registration.run()
 
     registration.module.ASG.assert_called_once_with(
-        asg_name=ASG_NAME, session=registration.module._session
+        asg_name=ASG_NAME,
+        session=registration.module._session,
+        client_config=registration.module.LIFECYCLE_CLIENT_CONFIG,
     )
     assert _completions(registration.events) == ["CONTINUE"]
+
+
+def test_lifecycle_calls_are_scoped_and_bounded(registration):
+    """
+    Every heartbeat and completion carries the event's LifecycleActionToken, and goes to Auto Scaling once, on a
+    client whose socket timeouts end within CALL_SECONDS.
+    """
+    module = registration.module
+
+    registration.run()
+
+    asg = registration.asg
+    calls = (
+        asg.record_lifecycle_action_heartbeat.call_args_list
+        + asg.complete_lifecycle_action.call_args_list
+    )
+    assert len(calls) == 3
+    for call in calls:
+        assert call.kwargs["lifecycle_action_token"] == LIFECYCLE_ACTION_TOKEN
+        assert call.kwargs["instance_id"] == INSTANCE_ID
+    config = module.LIFECYCLE_CLIENT_CONFIG
+    assert config.retries == {"total_max_attempts": 1}
+    assert config.connect_timeout + config.read_timeout < module.CALL_SECONDS
+    assert registration.lifecycle.result == "CONTINUE"
+
+
+@pytest.mark.parametrize("listed", [False, True], ids=["unlisted", "listed"])
+def test_old_token_changes_nothing(registration, listed):
+    """
+    An invocation for an action that is over, late or repeated, can't act on the instance's newer action on the same
+    hook, e.g. when a warm-pool instance leaves the pool: Auto Scaling refuses its token. Unlisted, its first heartbeat
+    is refused, and it sends no SSM command; listed, its CONTINUE is. Its ABANDON is refused too, and it raises the
+    first refusal.
+    """
+    registration.lifecycle.token = NEWER_LIFECYCLE_ACTION_TOKEN
+    registration.gha._listed = [listed]
+
+    with pytest.raises(ClientError) as raised:
+        registration.run()
+
+    assert raised.value is registration.lifecycle.refusals[0]
+    assert registration.lifecycle.result is None
+    first = ("complete", "CONTINUE") if listed else ("heartbeat",)
+    assert registration.lifecycle.refused == [first, ("complete", "ABANDON")]
+    names = _names(registration.events)
+    assert "key_request" not in names
+    assert "ensure_secret" not in names
 
 
 def test_malformed_token_is_not_in_the_error(registration):
@@ -1522,24 +1724,22 @@ def test_bad_function_arn_abandons(registration):
 
 def _reject_completion(registration, rejections: Dict[str, str]) -> List[ClientError]:
     """
-    Make completing the action fail for the given results, after the attempt is recorded.
+    Make Auto Scaling reject completing the action with the given results, after the attempt is recorded. A rejected
+    completion doesn't complete the action.
 
     :param rejections: The AWS error code each rejected result gets, by result.
     :return: The errors the rejected completions raised, in order; filled as they happen.
     """
     raised: List[ClientError] = []
     original = registration.asg.complete_lifecycle_action.side_effect
+    registration.lifecycle.rejections = rejections
 
     def complete(**kwargs):
-        original(**kwargs)
-        if kwargs["result"] in rejections:
-            raised.append(
-                ClientError(
-                    {"Error": {"Code": rejections[kwargs["result"]], "Message": "No."}},
-                    "CompleteLifecycleAction",
-                )
-            )
-            raise raised[-1]
+        try:
+            original(**kwargs)
+        except ClientError as err:
+            raised.append(err)
+            raise
 
     registration.asg.complete_lifecycle_action.side_effect = complete
     return raised
@@ -1573,11 +1773,12 @@ def test_rejected_continue_abandons(registration, listed, delivered):
 
 def test_continue_and_abandon_both_rejected(registration):
     """
-    When the action isn't pending any more, ABANDON fails as CONTINUE did: that error propagates, chained to the
-    first, so the alarm fires.
+    When Auto Scaling rejects ABANDON as it rejected CONTINUE, for a reason other than the action being over, that
+    error propagates, chained to the first, so the alarm fires.
     """
     rejected = _reject_completion(
-        registration, {"CONTINUE": "ValidationError", "ABANDON": "ValidationError"}
+        registration,
+        {"CONTINUE": "ThrottlingException", "ABANDON": "ThrottlingException"},
     )
 
     with pytest.raises(ClientError) as raised:
@@ -1586,6 +1787,30 @@ def test_continue_and_abandon_both_rejected(registration):
     assert raised.value is rejected[1]
     assert raised.value.__context__ is rejected[0]
     assert _completions(registration.events) == ["CONTINUE", "ABANDON"]
+    assert registration.lifecycle.result is None
+
+
+def test_abandon_of_an_action_that_is_over(registration, caplog):
+    """
+    A failure after which Auto Scaling refuses ABANDON because the action is over already (timed out, or completed by
+    another invocation) raises the failure itself, and the log says the action was over.
+    """
+    error = TimeoutError("Executing timed out after 240 seconds")
+
+    def key_request_times_out(*args, **kwargs):
+        # The hook times out with its default result while the key request waits for an SSM agent that never answers.
+        registration.lifecycle.result = "ABANDON"
+        raise error
+
+    with mock.patch.object(
+        registration.instance, "execute_command", side_effect=key_request_times_out
+    ):
+        with pytest.raises(TimeoutError) as raised:
+            registration.run()
+
+    assert raised.value is error
+    assert registration.lifecycle.refused == [("complete", "ABANDON")]
+    assert "refused ABANDON of lifecycle hook registration" in caplog.text
 
 
 def test_wrong_account_from_context_gets_no_token(registration):

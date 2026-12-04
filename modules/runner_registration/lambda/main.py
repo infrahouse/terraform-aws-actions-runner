@@ -13,6 +13,7 @@ from infrahouse_core.github import (
     PEMSecretSigner,
 )
 
+from botocore.config import Config
 from botocore.exceptions import ClientError, BotoCoreError
 from infrahouse_core.aws import get_secret
 from infrahouse_core.aws.asg import ASG
@@ -93,6 +94,12 @@ DELIVERY_EXECUTION_TIMEOUT = 60
 # call for minutes; past this, the call raises TimeoutError and the action is abandoned. The SSM commands have
 # their own timeouts, above.
 CALL_SECONDS = 10
+# The Auto Scaling client of the heartbeats and completions: one attempt per call, so that nothing sends a write
+# again after the Lambda stopped waiting for it, and socket timeouts that end most stalled calls within
+# CALL_SECONDS. They don't bound a call's whole time (DNS isn't under them): CALL_SECONDS does.
+LIFECYCLE_CLIENT_CONFIG = Config(
+    connect_timeout=3, read_timeout=5, retries={"total_max_attempts": 1}
+)
 # The calls after the key request: a heartbeat, the lifecycle state, a look at GitHub and the mint, then CONTINUE
 # and, if it fails, ABANDON. After a failure instead: a look at GitHub and ABANDON.
 CHECKS_SECONDS = 6 * CALL_SECONDS
@@ -111,10 +118,11 @@ MIN_KEY_REQUEST_SEND_TIMEOUT = 30
 MIN_LAMBDA_TIMEOUT = KEY_REQUEST_SEND_TIMEOUT + DELIVERY_RESERVE_SECONDS
 
 # What the registration of an instance can raise: a delivery step refused or failed
-# (IHTokenDelivery*, an IHCoreException), an SSM, Auto Scaling or Secrets Manager error, a GitHub
-# error, a GitHub response without a token or a function ARN that isn't a Lambda's (ValueError), an
-# instance that is gone (RuntimeError), or a timeout. Each completes the action with ABANDON (unless
-# another invocation delivered) and is re-raised.
+# (IHTokenDelivery*, an IHCoreException), an instance Auto Scaling no longer lists (IHASGInstanceNotFound, an
+# IHCoreException too), an SSM, Auto Scaling or Secrets Manager error, a GitHub error, a GitHub response
+# without a token or a function ARN that isn't a Lambda's (ValueError), an instance that is terminated
+# (RuntimeError, from the SSM command), or a timeout. Each completes the action with ABANDON (unless another
+# invocation delivered) and is re-raised.
 REGISTRATION_ERRORS = (
     IHCoreException,
     ClientError,
@@ -136,8 +144,9 @@ class TimeLimitedCall:  # pylint: disable=too-few-public-methods
     The registration hook's deadlines need every call to Auto Scaling and GitHub to end in time, and botocore and
     infrahouse-core retry a call for minutes. Past the limit the caller gets ``TimeoutError``. The worker thread
     finishes on its own, and what the call returns then is dropped: a registration token minted that late is never
-    delivered, and GitHub expires it unused. The SSM commands stay in the caller's thread: infrahouse-core bounds
-    them with SIGALRM, which only the main thread gets.
+    delivered, and GitHub expires it unused. A heartbeat or a completion may still reach Auto Scaling then:
+    :class:`LifecycleAction` says what follows. The SSM commands stay in the caller's thread: infrahouse-core
+    bounds them with SIGALRM, which only the main thread gets.
 
     :param seconds: The time limit.
     """
@@ -180,6 +189,118 @@ class TimeLimitedCall:  # pylint: disable=too-few-public-methods
             future.set_exception(err)
 
 
+class LifecycleAction:
+    """
+    One lifecycle action of an instance, as its lifecycle event names it: its heartbeats and its completion (SEC-46).
+
+    Each call carries the event's ``LifecycleActionToken``, so it is for this action only. Auto Scaling refuses the
+    token of an action that is over, even while the instance has a newer action pending on the same hook
+    (infrahouse/infrahouse-core#185). An instance in a warm pool gets a launch action when it launches into the
+    pool and another when it leaves it: a late or duplicate invocation for the first can't heartbeat, continue or
+    abandon the second.
+
+    Each call goes to Auto Scaling once (``LIFECYCLE_CLIENT_CONFIG``), and the Lambda waits for it at most
+    ``CALL_SECONDS``. A call that got no answer in time may still reach Auto Scaling, but only once. Auto Scaling
+    completes an action once, so of a late ``CONTINUE`` and the ``ABANDON`` sent after it, whichever arrives first
+    completes the action, and Auto Scaling refuses the other. ``ABANDON``'s answer tells which.
+
+    :param asg_name: The name of the instance's Auto Scaling group, from the lifecycle event.
+    :param hook_name: The lifecycle hook's name.
+    :param instance_id: The instance's ID.
+    :param lifecycle_action_token: The action's token, from the lifecycle event.
+    :param session: The boto3 session for the Auto Scaling client.
+    """
+
+    def __init__(  # pylint: disable=too-many-arguments
+        self,
+        asg_name: str,
+        hook_name: str,
+        instance_id: str,
+        lifecycle_action_token: str,
+        session: boto3.Session,
+    ):
+        self.hook_name = hook_name
+        self.instance_id = instance_id
+        self._lifecycle_action_token = lifecycle_action_token
+        self._asg = ASG(
+            asg_name=asg_name, session=session, client_config=LIFECYCLE_CLIENT_CONFIG
+        )
+        self._call = TimeLimitedCall(CALL_SECONDS)
+
+    # --- Public methods ---
+
+    def abandon(self) -> bool:
+        """
+        Complete the action with ``ABANDON``.
+
+        :return: True when Auto Scaling abandoned the action. False when it refused because the action is over
+            already: completed (by a ``CONTINUE`` that got no answer in time, or by another invocation) or timed
+            out. Then there is nothing left to abandon, and the caller raises its own error.
+        :raises Exception: What completing the action raised otherwise.
+        """
+        try:
+            self.complete("ABANDON")
+        except ClientError as err:
+            if not self._is_over(err):
+                raise
+            LOG.warning(
+                "Auto Scaling refused ABANDON of lifecycle hook %s for %s: the action is over already. %s",
+                self.hook_name,
+                self.instance_id,
+                err,
+            )
+            return False
+        return True
+
+    def complete(self, result: str) -> None:
+        """
+        Complete the action.
+
+        :param result: ``CONTINUE`` or ``ABANDON``.
+        """
+        self._call.run(
+            f"Completing lifecycle hook {self.hook_name} for {self.instance_id} with {result}",
+            lambda: self._asg.complete_lifecycle_action(
+                hook_name=self.hook_name,
+                result=result,
+                instance_id=self.instance_id,
+                lifecycle_action_token=self._lifecycle_action_token,
+            ),
+        )
+        LOG.info(
+            "Lifecycle hook %s for %s is complete with %s.",
+            self.hook_name,
+            self.instance_id,
+            result,
+        )
+
+    def record_heartbeat(self) -> None:
+        """
+        Reset the action's heartbeat timeout.
+        """
+        self._call.run(
+            f"The heartbeat of lifecycle hook {self.hook_name} for {self.instance_id}",
+            lambda: self._asg.record_lifecycle_action_heartbeat(
+                hook_name=self.hook_name,
+                instance_id=self.instance_id,
+                lifecycle_action_token=self._lifecycle_action_token,
+            ),
+        )
+
+    # --- Protected methods ---
+
+    @staticmethod
+    def _is_over(err: ClientError) -> bool:
+        """
+        :return: Whether Auto Scaling refused the call because the action is over: ``ValidationError``,
+            "No active Lifecycle Action found with token ...".
+        """
+        error = err.response.get("Error", {})
+        return error.get("Code") == "ValidationError" and (
+            "No active Lifecycle Action" in error.get("Message", "")
+        )
+
+
 # One lifecycle action, handled once: its state is what the steps share, and handle() is all a caller needs.
 class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-instance-attributes
     """
@@ -198,8 +319,9 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
     runner by then: another invocation for the same action (EventBridge delivers at least once) delivered the
     token, the runner registered, and that invocation completes the action. Once this invocation has delivered
     the token, or found the runner listed at the start, the action is its own to complete: if ``CONTINUE``
-    fails, it completes the action with ``ABANDON``. Either way, the error is re-raised, so the invocation
-    fails and the function's error alarm fires.
+    fails, it completes the action with ``ABANDON``. If Auto Scaling refuses that ``ABANDON`` because the action
+    is over, a ``CONTINUE`` that got no answer took, unless the hook timed out first. Either way, the error is
+    re-raised, so the invocation fails and the function's error alarm fires.
 
     Every call to Auto Scaling and GitHub ends within ``CALL_SECONDS``, and the SSM commands within their
     timeouts, so the action is completed, ``ABANDON`` included, before the invocation's deadline. Before the
@@ -208,9 +330,8 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
     wait for it, ``RECEIVER_WAIT_SECONDS`` from the hook firing. If they don't, it abandons the action instead.
 
     :param asg_instance: The instance the action is for.
-    :param asg_name: The name of the instance's Auto Scaling group, from the lifecycle event: completing the
-        action needs no lookup that could fail first.
-    :param hook_name: The lifecycle hook's name.
+    :param action: The lifecycle action, as the lifecycle event names it: completing it needs no lookup that could
+        fail first.
     :param gha: The organization's runners on GitHub.
     :param context: The Lambda context: the time left, and the function's ARN, which gives the account
         and the region the instance must be in.
@@ -224,8 +345,7 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
     def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         asg_instance: ASGInstance,
-        asg_name: str,
-        hook_name: str,
+        action: LifecycleAction,
         gha: GitHubActions,
         context: Any,
         secret_prefix: str,
@@ -236,13 +356,12 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         # Nothing here calls AWS or GitHub, or can fail on the event's values: whatever can fail runs in
         # handle(), which abandons the action when it does.
         self._asg_instance = asg_instance
-        self._hook_name = hook_name
+        self._action = action
         self._gha = gha
         self._context = context
         self._secret_prefix = secret_prefix
         self._session = session
         self._certificates = certificates
-        self._asg = ASG(asg_name=asg_name, session=session)
         self._call = TimeLimitedCall(CALL_SECONDS)
         # Moments as the invocation's time left: the hook fired at most INVOCATION_DELAY_SECONDS before the
         # handler started, and its heartbeat timeout runs from then until the first heartbeat.
@@ -314,49 +433,39 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
                     "GitHub lists the runner of %s now: another invocation delivered its token. "
                     "Leaving lifecycle hook %s to that invocation.",
                     self._instance_id,
-                    self._hook_name,
+                    self._action.hook_name,
                 )
             else:
-                self._complete_action("ABANDON")
-
-    def _complete_action(self, result: str) -> None:
-        """
-        Complete the instance's lifecycle action.
-
-        :param result: ``CONTINUE`` or ``ABANDON``.
-        """
-        self._call.run(
-            f"Completing lifecycle hook {self._hook_name} for {self._instance_id} with {result}",
-            lambda: self._asg.complete_lifecycle_action(
-                hook_name=self._hook_name, result=result, instance_id=self._instance_id
-            ),
-        )
-        LOG.info(
-            "Lifecycle hook %s for %s is complete with %s.",
-            self._hook_name,
-            self._instance_id,
-            result,
-        )
+                self._action.abandon()
 
     def _continue_or_abandon(self) -> None:
         """
         Complete the action with ``CONTINUE``. If that fails, complete it with ``ABANDON`` and raise.
 
-        Completing with ``ABANDON`` fails too when the action isn't pending any more, and then that error
-        propagates, chained to the first.
+        A ``CONTINUE`` that got no answer may still reach Auto Scaling, and Auto Scaling completes the action once:
+        if ``ABANDON`` comes first, the late ``CONTINUE`` is refused; if Auto Scaling refuses ``ABANDON`` because
+        the action is over, the ``CONTINUE`` took, unless the hook timed out first. Either way, ``CONTINUE``'s
+        error propagates. If ``ABANDON`` fails otherwise, its error propagates, chained to the first.
 
         :raises Exception: One of ``REGISTRATION_ERRORS``.
         """
         try:
-            self._complete_action("CONTINUE")
+            self._action.complete("CONTINUE")
         except REGISTRATION_ERRORS as err:
             LOG.error(
                 "Couldn't complete lifecycle hook %s for %s with CONTINUE: %s. Abandoning it.",
-                self._hook_name,
+                self._action.hook_name,
                 self._instance_id,
                 err,
             )
-            self._complete_action("ABANDON")
+            if not self._action.abandon() and not isinstance(err, ClientError):
+                # Auto Scaling didn't refuse CONTINUE, and refused ABANDON.
+                LOG.warning(
+                    "CONTINUE for %s got no answer, and the action is over: CONTINUE took, unless "
+                    "lifecycle hook %s timed out first.",
+                    self._instance_id,
+                    self._action.hook_name,
+                )
             raise
 
     def _deliver_token(self) -> None:
@@ -446,19 +555,14 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         """
         :return: The instance's lifecycle state, read now: from a new ASGInstance, not from the cache of one
             made before the key request.
-        :raises RuntimeError: When Auto Scaling lists no such instance now, or no state for it.
+        :raises IHASGInstanceNotFound: When Auto Scaling lists no such instance now.
         """
-        try:
-            return self._call.run(
-                f"Reading the lifecycle state of {self._instance_id}",
-                lambda: ASGInstance(
-                    instance_id=self._instance_id, session=self._session
-                ).lifecycle_state,
-            )
-        except (IndexError, KeyError) as err:
-            raise RuntimeError(
-                f"Auto Scaling has no lifecycle state for {self._instance_id}: it isn't in a group now."
-            ) from err
+        return self._call.run(
+            f"Reading the lifecycle state of {self._instance_id}",
+            lambda: ASGInstance(
+                instance_id=self._instance_id, session=self._session
+            ).lifecycle_state,
+        )
 
     def _record_heartbeat(self) -> None:
         """
@@ -467,12 +571,7 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         The timeout counts from the call's start: Auto Scaling resets it no earlier.
         """
         self._heartbeat_left = self._left
-        self._call.run(
-            f"The heartbeat of lifecycle hook {self._hook_name} for {self._instance_id}",
-            lambda: self._asg.record_lifecycle_action_heartbeat(
-                hook_name=self._hook_name, instance_id=self._instance_id
-            ),
-        )
+        self._action.record_heartbeat()
 
     def _registration_token(self) -> str:
         """
@@ -601,9 +700,16 @@ def lambda_handler(event, context):
         # Before anything else: the registration hook's deadlines count from here.
         started_left = context.get_remaining_time_in_millis() / 1000
         # The group's name from the event, not from the instance's tags: abandoning the action must not
-        # depend on an EC2 call that can fail first.
-        asg_name = event["detail"]["AutoScalingGroupName"]
-        github_token = _get_github_token_or_abandon(asg_instance, asg_name, hook_name)
+        # depend on an EC2 call that can fail first. The action's token from the event too: every heartbeat
+        # and completion is for this action only.
+        action = LifecycleAction(
+            asg_name=event["detail"]["AutoScalingGroupName"],
+            hook_name=hook_name,
+            instance_id=asg_instance.instance_id,
+            lifecycle_action_token=event["detail"]["LifecycleActionToken"],
+            session=_session,
+        )
+        github_token = _get_github_token_or_abandon(action)
     else:
         github_token = _get_github_token(environ["GITHUB_ORG_NAME"])
     github = GitHubAuth(github_token, environ["GITHUB_ORG_NAME"])
@@ -619,8 +725,7 @@ def lambda_handler(event, context):
         """
         RegistrationHook(
             asg_instance,
-            asg_name,
-            hook_name,
+            action,
             gha,
             context,
             environ["REGISTRATION_TOKEN_SECRET_PREFIX"],
@@ -645,9 +750,7 @@ def lambda_handler(event, context):
         LOG.info(f"Ignoring hook {hook_name}")
 
 
-def _get_github_token_or_abandon(
-    asg_instance: ASGInstance, asg_name: str, hook_name: str
-) -> str:
+def _get_github_token_or_abandon(action: LifecycleAction) -> str:
     """
     Return a GitHub token for the registration hook, or abandon the instance's lifecycle action.
 
@@ -655,9 +758,7 @@ def _get_github_token_or_abandon(
     at once instead of waiting out the hook's heartbeat. The error is then re-raised: the
     invocation fails, and the function's error alarm fires.
 
-    :param asg_instance: The instance the lifecycle action is for.
-    :param asg_name: The name of the instance's Auto Scaling group, from the lifecycle event.
-    :param hook_name: The lifecycle hook's name.
+    :param action: The instance's lifecycle action.
     :return: The GitHub token.
     :raises Exception: What getting the token raised, one of ``GITHUB_TOKEN_ERRORS``.
     """
@@ -670,17 +771,10 @@ def _get_github_token_or_abandon(
         LOG.error(
             "Couldn't get a GitHub token: %s. Abandoning lifecycle hook %s for %s.",
             err,
-            hook_name,
-            asg_instance.instance_id,
+            action.hook_name,
+            action.instance_id,
         )
-        TimeLimitedCall(CALL_SECONDS).run(
-            f"Completing lifecycle hook {hook_name} for {asg_instance.instance_id} with ABANDON",
-            lambda: ASG(asg_name=asg_name, session=_session).complete_lifecycle_action(
-                hook_name=hook_name,
-                result="ABANDON",
-                instance_id=asg_instance.instance_id,
-            ),
-        )
+        action.abandon()
         raise
 
 
