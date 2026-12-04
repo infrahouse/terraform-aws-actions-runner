@@ -272,6 +272,8 @@ ASG_NAME = "actions-runner-asg"
 # same hook: what a warm-pool instance gets when it leaves the pool.
 LIFECYCLE_ACTION_TOKEN = "3f1c2b4a-5d6e-4f70-8a9b-0c1d2e3f4a5b"
 NEWER_LIFECYCLE_ACTION_TOKEN = "9e8d7c6b-5a4f-4e3d-2c1b-0a9f8e7d6c5b"
+# When the hook fired: the lifecycle event's time.
+EVENT_TIME = datetime(2026, 12, 3, 21, 0, 0, tzinfo=timezone.utc)
 
 
 def _lifecycle_event(hook_name: str) -> dict:
@@ -282,12 +284,13 @@ def _lifecycle_event(hook_name: str) -> dict:
     :return: The event.
     """
     return {
+        "time": EVENT_TIME.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "detail": {
             "LifecycleActionToken": LIFECYCLE_ACTION_TOKEN,
             "AutoScalingGroupName": ASG_NAME,
             "LifecycleHookName": hook_name,
             "EC2InstanceId": INSTANCE_ID,
-        }
+        },
     }
 
 
@@ -968,7 +971,9 @@ def registration(core_mocks, identity_signer, monkeypatch) -> Iterator[SimpleNam
 
     :return: ``module``, ``events``, ``instance``, ``gha``, ``asg`` (the ASG mock), ``lifecycle`` (the action),
         ``hang`` (which call never returns), ``workers`` (the threads the Lambda ran calls in), ``core_mocks`` and
-        ``run(context=None, event=None)``, which invokes the handler. When the test ends, a hung call returns.
+        ``run(context=None, event=None, event_age=0)``, which invokes the handler ``event_age`` seconds after the
+        lifecycle event's time. The function's clock moves with the context's. When the test ends, a hung call
+        returns.
     """
     module = _load_lambda("runner_registration", ENVIRONMENTS["kms"], monkeypatch)
     monkeypatch.setenv("GITHUB_ORG_NAME", GITHUB_ORG_NAME)
@@ -1007,10 +1012,18 @@ def registration(core_mocks, identity_signer, monkeypatch) -> Iterator[SimpleNam
     monkeypatch.setattr(module, "_certificates", identity_signer.certificates)
     monkeypatch.setattr(module, "Thread", Worker)
 
-    def run(context: Optional[FakeContext] = None, event: Optional[dict] = None):
-        return module.lambda_handler(
-            event or _lifecycle_event("registration"), context or FakeContext()
+    def run(
+        context: Optional[FakeContext] = None,
+        event: Optional[dict] = None,
+        event_age: int = 0,
+    ):
+        context = context or FakeContext()
+        monkeypatch.setattr(
+            module,
+            "_utcnow",
+            lambda: EVENT_TIME + timedelta(seconds=event_age + context.elapsed),
         )
+        return module.lambda_handler(event or _lifecycle_event("registration"), context)
 
     yield SimpleNamespace(
         module=module,
@@ -1172,6 +1185,54 @@ def test_too_little_time_left_abandons_at_once(registration):
     assert _completions(registration.events) == ["ABANDON"]
 
 
+@pytest.mark.parametrize(
+    "event_age, send_timeout",
+    [(200, 180), (300, 80), (350, 30)],
+    ids=["late", "later", "the-latest"],
+)
+def test_key_request_wait_leaves_the_instance_its_time(
+    registration, event_age, send_timeout
+):
+    """
+    The key request's wait for the SSM agent leaves 220 seconds of the instance's wait for the token, counted from the
+    lifecycle event's time: min(180, remaining - 240, 600 - event age - 220).
+    """
+    registration.run(event_age=event_age)
+
+    assert ("key_request", send_timeout) in registration.events
+    assert _completions(registration.events) == ["CONTINUE"]
+
+
+def test_too_late_event_abandons_at_once(registration):
+    """
+    An event too late for the delivery to land within the instance's wait, after a wait of 30 seconds for the SSM
+    agent, abandons the action before the heartbeat: nothing is sent or minted.
+    """
+    with pytest.raises(TimeoutError, match="The event came too late"):
+        registration.run(event_age=351)
+
+    names = _names(registration.events)
+    assert "heartbeat" not in names
+    assert "key_request" not in names
+    assert "mint" not in names
+    assert _completions(registration.events) == ["ABANDON"]
+
+
+@pytest.mark.parametrize(
+    "event_time", ["2026-12-03T21:00:00", "Thu, 03 Dec 2026 21:00:00 GMT"]
+)
+def test_event_time_without_a_zone_abandons(registration, event_time):
+    """A lifecycle event whose time isn't ISO 8601 with its zone abandons the action, as any other failure."""
+    event = _lifecycle_event("registration")
+    event["time"] = event_time
+
+    with pytest.raises(ValueError):
+        registration.run(event=event)
+
+    assert "key_request" not in _names(registration.events)
+    assert _completions(registration.events) == ["ABANDON"]
+
+
 def _registration_hook_heartbeat_timeout() -> int:
     """
     :return: The registration hook's heartbeat timeout, as ``main.tf`` sets it.
@@ -1185,14 +1246,17 @@ def _registration_hook_heartbeat_timeout() -> int:
     return int(match.group(1))
 
 
-def _time_every_call(registration, context: FakeContext) -> SimpleNamespace:
+def _time_every_call(
+    registration, context: FakeContext, event_age: int
+) -> SimpleNamespace:
     """
     Make every call of the registration Lambda as slow as it may be, on the context's clock: each SSM command takes
     as long as its timeouts allow (the SSM agent answers at the last moment), and each call to Auto Scaling or GitHub
     takes CALL_SECONDS, the most the Lambda waits for one.
 
-    :return: ``resets``, when the hook's heartbeat timeout restarted: the hook firing, INVOCATION_DELAY_SECONDS before
-        the invocation, then each heartbeat's start; and ``completed``, when each completion of the action ended.
+    :param event_age: How long before the invocation the hook fired.
+    :return: ``resets``, when the hook's heartbeat timeout restarted: the hook firing, then each heartbeat's start;
+        and ``completed``, when each completion of the action ended.
     """
     module = registration.module
     call_seconds = module.CALL_SECONDS
@@ -1200,7 +1264,7 @@ def _time_every_call(registration, context: FakeContext) -> SimpleNamespace:
     registration.instance.call_seconds = call_seconds
     registration.gha.clock = context
     registration.gha.call_seconds = call_seconds
-    marks = SimpleNamespace(resets=[-module.INVOCATION_DELAY_SECONDS], completed=[])
+    marks = SimpleNamespace(resets=[-event_age], completed=[])
     token_source = registration.core_mocks.source.return_value.installation_token
     github_token = token_source.side_effect
 
@@ -1239,27 +1303,34 @@ def _time_every_call(registration, context: FakeContext) -> SimpleNamespace:
     [None, TimeoutError("Executing timed out after 60 seconds")],
     ids=["delivered", "delivery-times-out"],
 )
+@pytest.mark.parametrize(
+    "event_age",
+    # Late, but the action is still pending: the first heartbeat, 20 seconds into the invocation, comes 260 seconds
+    # after the hook fired, within its 300.
+    [0, 240],
+    ids=["prompt-event", "event-240-s-late"],
+)
 def test_slow_calls_fit_the_deadlines(
-    registration, remaining_seconds, delivery_outcome
+    registration, remaining_seconds, delivery_outcome, event_age
 ):
     """
     With every SSM command as slow as its timeouts allow and every call to Auto Scaling and GitHub taking
     CALL_SECONDS, the Lambda delivers (or the delivery times out) and completes the action, CONTINUE or ABANDON,
     before its deadline. No stretch between the hook firing, a heartbeat and the completion outlasts the registration
     hook's heartbeat timeout in main.tf, and the delivery lands within the instance's wait for the token, counted from
-    the hook firing.
+    the hook firing: the lifecycle event's time, however late the event came.
     """
     module = registration.module
     context = FakeContext(remaining_seconds=remaining_seconds)
-    marks = _time_every_call(registration, context)
+    marks = _time_every_call(registration, context, event_age)
     registration.instance.delivery_outcome = delivery_outcome
 
     if delivery_outcome:
         with pytest.raises(TimeoutError):
-            registration.run(context)
+            registration.run(context, event_age=event_age)
         assert _completions(registration.events) == ["ABANDON"]
     else:
-        registration.run(context)
+        registration.run(context, event_age=event_age)
         assert _completions(registration.events) == ["CONTINUE"]
         assert registration.instance.decrypted_token == REGISTRATION_TOKEN
 
@@ -1270,8 +1341,7 @@ def test_slow_calls_fit_the_deadlines(
         <= _registration_hook_heartbeat_timeout()
     )
     assert (
-        registration.instance.delivered_at + module.INVOCATION_DELAY_SECONDS
-        <= module.RECEIVER_WAIT_SECONDS
+        registration.instance.delivered_at + event_age <= module.RECEIVER_WAIT_SECONDS
     )
 
 
@@ -1367,17 +1437,22 @@ def test_too_little_time_to_deliver_abandons(registration, monkeypatch, deadline
     module = registration.module
     context = FakeContext(remaining_seconds=420)
     registration.instance.clock = context
+    event_age = 0
     if deadline == "invocation":
         # The key request overruns its timeouts: 140 seconds are left, not the reserve's 180.
         registration.instance.overrun = 40
     elif deadline == "hook":
         monkeypatch.setattr(module, "HOOK_HEARTBEAT_TIMEOUT", 100)
     else:
-        # The hook fired 300 seconds before the check: the wait has 100 seconds left.
-        monkeypatch.setattr(module, "RECEIVER_WAIT_SECONDS", 400)
+        # The event came 200 seconds late, and the key request overruns its timeouts: the instance's wait has 120
+        # seconds left at the check, not the 130 the mint and the delivery take.
+        context = FakeContext(remaining_seconds=880)
+        registration.instance.clock = context
+        registration.instance.overrun = 40
+        event_age = 200
 
     with pytest.raises(TimeoutError, match="Too little time is left"):
-        registration.run(context)
+        registration.run(context, event_age=event_age)
 
     names = _names(registration.events)
     assert "mint" not in names
@@ -1390,12 +1465,14 @@ def test_budget_is_the_decided_one(registration):
     """
     The registration hook's heartbeat timeout is main.tf's, and the budget is the one decided on SEC-46: 180 seconds
     for the SSM agent, and a 240-second reserve after it with 60 seconds for the six calls after the key request.
+    Of the instance's wait for the token, the key request leaves 220 seconds for its run, four calls and the delivery.
     """
     module = registration.module
     assert module.HOOK_HEARTBEAT_TIMEOUT == _registration_hook_heartbeat_timeout()
     assert module.KEY_REQUEST_SEND_TIMEOUT == 180
     assert module.CHECKS_SECONDS == 6 * module.CALL_SECONDS == 60
     assert module.DELIVERY_RESERVE_SECONDS == 240
+    assert module.RECEIVER_RESERVE_SECONDS == 220
 
 
 def test_documented_minimum_is_the_lambdas(registration):

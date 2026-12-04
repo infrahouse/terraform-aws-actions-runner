@@ -1,5 +1,6 @@
 import logging
 from concurrent.futures import Future
+from datetime import datetime, timezone
 from os import environ
 from threading import Thread
 from typing import Any, Callable, Optional, Tuple, TypeVar
@@ -71,6 +72,7 @@ GITHUB_TOKEN_ERRORS = (
 
 # The registration token goes to a new instance over SSM (SEC-46), within three deadlines: the registration
 # hook's heartbeat timeout, the invocation's own (allowed_drain_time), and the instance's wait for the token.
+# The hook fired at the lifecycle event's time: EventBridge may deliver the event late, or retry it.
 #
 # The registration hook's heartbeat timeout, as main.tf sets it (the provider replaces the group to change it).
 HOOK_HEARTBEAT_TIMEOUT = 300
@@ -78,8 +80,6 @@ HOOK_HEARTBEAT_TIMEOUT = 300
 # register`. Puppet may start that wait before the key request has run, so the delivery must land within it
 # counted from the hook firing, whichever of the two runs first.
 RECEIVER_WAIT_SECONDS = 600
-# From the hook firing to this invocation's start, at most: EventBridge's delivery and a cold start.
-INVOCATION_DELAY_SECONDS = 60
 #
 # The key request waits for the instance's SSM agent, which may not be online yet when the hook fires, for
 # up to this many seconds. The agent answered within 46 seconds of the first try on every instance of the
@@ -109,6 +109,14 @@ DELIVERY_RESERVE_SECONDS = (
     + DELIVERY_SEND_TIMEOUT
     + DELIVERY_EXECUTION_TIMEOUT
     + CHECKS_SECONDS
+)
+# What the instance's wait keeps after the key request's send: the request's run, a heartbeat, the lifecycle
+# state, a look at GitHub, the mint and the delivery. Completing the action may come after the delivery lands.
+RECEIVER_RESERVE_SECONDS = (
+    KEY_REQUEST_EXECUTION_TIMEOUT
+    + 4 * CALL_SECONDS
+    + DELIVERY_SEND_TIMEOUT
+    + DELIVERY_EXECUTION_TIMEOUT
 )
 # Less time than this to wait for the SSM agent fails at once, with ABANDON, instead of waiting for
 # an agent that a shorter wait won't see online.
@@ -324,14 +332,18 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
     re-raised, so the invocation fails and the function's error alarm fires.
 
     Every call to Auto Scaling and GitHub ends within ``CALL_SECONDS``, and the SSM commands within their
-    timeouts, so the action is completed, ``ABANDON`` included, before the invocation's deadline. Before the
-    token is minted, the hook checks that the mint, the delivery and completing the action still fit before the
+    timeouts, so the action is completed, ``ABANDON`` included, before the invocation's deadline. The hook fired
+    at the lifecycle event's time, and the instance waits for the token ``RECEIVER_WAIT_SECONDS`` from then: the
+    key request's wait for the SSM agent leaves the rest of the delivery its time within both. Before the token is
+    minted, the hook checks that the mint, the delivery and completing the action still fit before the
     invocation's deadline and the hook's heartbeat timeout, and that the delivery lands within the instance's
-    wait for it, ``RECEIVER_WAIT_SECONDS`` from the hook firing. If they don't, it abandons the action instead.
+    wait. If they don't, it abandons the action instead.
 
     :param asg_instance: The instance the action is for.
     :param action: The lifecycle action, as the lifecycle event names it: completing it needs no lookup that could
         fail first.
+    :param event_time: The lifecycle event's ``time``, when the hook fired: ISO 8601, e.g.
+        ``2026-12-03T21:00:00Z``.
     :param gha: The organization's runners on GitHub.
     :param context: The Lambda context: the time left, and the function's ARN, which gives the account
         and the region the instance must be in.
@@ -339,34 +351,34 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         this one created.
     :param session: The boto3 session for the AWS clients.
     :param certificates: AWS's certificates for instance identity documents.
-    :param started_left: The time left in the invocation when the handler started, in seconds.
     """
 
     def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         asg_instance: ASGInstance,
         action: LifecycleAction,
+        event_time: str,
         gha: GitHubActions,
         context: Any,
         secret_prefix: str,
         session: boto3.Session,
         certificates: InstanceIdentityCertificates,
-        started_left: float,
     ):
         # Nothing here calls AWS or GitHub, or can fail on the event's values: whatever can fail runs in
         # handle(), which abandons the action when it does.
         self._asg_instance = asg_instance
         self._action = action
+        self._event_time = event_time
         self._gha = gha
         self._context = context
         self._secret_prefix = secret_prefix
         self._session = session
         self._certificates = certificates
         self._call = TimeLimitedCall(CALL_SECONDS)
-        # Moments as the invocation's time left: the hook fired at most INVOCATION_DELAY_SECONDS before the
-        # handler started, and its heartbeat timeout runs from then until the first heartbeat.
-        self._fired_left = started_left + INVOCATION_DELAY_SECONDS
-        self._heartbeat_left = self._fired_left
+        # Moments as the invocation's time left, set when the delivery starts: when the hook fired, and when its
+        # heartbeat timeout last restarted.
+        self._fired_left = 0.0
+        self._heartbeat_left = 0.0
 
     # --- Public methods ---
 
@@ -414,6 +426,13 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         :return: The time left in the invocation, in seconds.
         """
         return self._context.get_remaining_time_in_millis() / 1000
+
+    @property
+    def _receiver_left(self) -> float:
+        """
+        :return: The time left before the instance stops waiting for the token, in seconds.
+        """
+        return RECEIVER_WAIT_SECONDS - (self._fired_left - self._left)
 
     # --- Protected methods ---
 
@@ -484,6 +503,10 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
             region,
             certificates=self._certificates,
         )
+        self._start_clock()
+        # An event too late for the delivery to land within the instance's wait, or too little time left in the
+        # invocation, abandons the action now, before the heartbeat.
+        self._key_request_send_timeout()
         # The key request may take minutes: it gets a whole heartbeat timeout, and the delivery another. Its wait
         # for the SSM agent comes from the time left after the heartbeat, so the rest keeps its whole reserve.
         self._record_heartbeat()
@@ -512,7 +535,7 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         The mint, the delivery, ``CONTINUE`` and an ``ABANDON`` after it must end before the invocation's
         deadline (a failed delivery's look at GitHub and ``ABANDON`` take no longer). The mint, the delivery
         and ``CONTINUE`` must end before the hook's heartbeat timeout, and the delivery must land within the
-        instance's wait for the token, counted from the hook firing.
+        instance's wait for the token, counted from the lifecycle event's time.
 
         :raises TimeoutError: When one of them doesn't. Nothing is minted, and the action is abandoned in
             the time left.
@@ -520,7 +543,7 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         delivery = DELIVERY_SEND_TIMEOUT + DELIVERY_EXECUTION_TIMEOUT
         left = self._left
         hook_left = HOOK_HEARTBEAT_TIMEOUT - (self._heartbeat_left - left)
-        receiver_left = RECEIVER_WAIT_SECONDS - (self._fired_left - left)
+        receiver_left = self._receiver_left
         if (
             left < CALL_SECONDS + delivery + 2 * CALL_SECONDS
             or hook_left < CALL_SECONDS + delivery + CALL_SECONDS
@@ -535,21 +558,31 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
     def _key_request_send_timeout(self) -> int:
         """
         :return: How long the key request may wait for the instance's SSM agent: up to
-            ``KEY_REQUEST_SEND_TIMEOUT``, leaving ``DELIVERY_RESERVE_SECONDS`` of the time left.
+            ``KEY_REQUEST_SEND_TIMEOUT``, leaving ``DELIVERY_RESERVE_SECONDS`` of the time left in the invocation
+            and ``RECEIVER_RESERVE_SECONDS`` of the instance's wait for the token.
         :raises TimeoutError: When that's under ``MIN_KEY_REQUEST_SEND_TIMEOUT`` seconds.
         """
         remaining = int(self._left)
-        send_timeout = min(
-            KEY_REQUEST_SEND_TIMEOUT, remaining - DELIVERY_RESERVE_SECONDS
-        )
-        if send_timeout < MIN_KEY_REQUEST_SEND_TIMEOUT:
+        receiver_left = int(self._receiver_left)
+        if remaining - DELIVERY_RESERVE_SECONDS < MIN_KEY_REQUEST_SEND_TIMEOUT:
             raise TimeoutError(
                 f"{remaining} seconds are left to deliver the registration token to {self._instance_id}: "
                 f"too few to wait {MIN_KEY_REQUEST_SEND_TIMEOUT} for its SSM agent and keep "
                 f"{DELIVERY_RESERVE_SECONDS} for the rest. Set allowed_drain_time, the registration "
                 f"Lambda's timeout, to {MIN_LAMBDA_TIMEOUT} or more."
             )
-        return send_timeout
+        if receiver_left - RECEIVER_RESERVE_SECONDS < MIN_KEY_REQUEST_SEND_TIMEOUT:
+            raise TimeoutError(
+                f"{self._instance_id} stops waiting for its registration token in {receiver_left} seconds, "
+                f"{RECEIVER_WAIT_SECONDS} after the lifecycle event's time ({self._event_time}): too few to wait "
+                f"{MIN_KEY_REQUEST_SEND_TIMEOUT} for its SSM agent and keep {RECEIVER_RESERVE_SECONDS} for the "
+                f"rest. The event came too late."
+            )
+        return min(
+            KEY_REQUEST_SEND_TIMEOUT,
+            remaining - DELIVERY_RESERVE_SECONDS,
+            receiver_left - RECEIVER_RESERVE_SECONDS,
+        )
 
     def _lifecycle_state(self) -> str:
         """
@@ -563,6 +596,23 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
                 instance_id=self._instance_id, session=self._session
             ).lifecycle_state,
         )
+
+    def _start_clock(self) -> None:
+        """
+        Place the hook's firing, the lifecycle event's time, on the invocation's clock: as the time left in the
+        invocation. The hook's heartbeat timeout runs from then until the first heartbeat.
+
+        :raises ValueError: When the event's time isn't an ISO 8601 time with its zone.
+        """
+        fired_at = datetime.fromisoformat(self._event_time)
+        if fired_at.tzinfo is None:
+            raise ValueError(
+                f"The lifecycle event's time has no zone: {self._event_time!r}"
+            )
+        # A time ahead of the function's clock counts as now: the deadlines err early.
+        age = max(0.0, (_utcnow() - fired_at).total_seconds())
+        self._fired_left = self._left + age
+        self._heartbeat_left = self._fired_left
 
     def _record_heartbeat(self) -> None:
         """
@@ -634,6 +684,13 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         return parts[4], parts[3]
 
 
+def _utcnow() -> datetime:
+    """
+    :return: The time now, in UTC. A function of its own, so that a test can set the clock.
+    """
+    return datetime.now(timezone.utc)
+
+
 def _build_token_source(secret_type: str) -> Optional[GitHubTokenSource]:
     """
     Build the GitHub App token source that lasts for the life of the execution environment.
@@ -697,8 +754,6 @@ def lambda_handler(event, context):
         instance_id=event["detail"]["EC2InstanceId"], session=_session
     )
     if hook_name == HOOK_REGISTRATION:
-        # Before anything else: the registration hook's deadlines count from here.
-        started_left = context.get_remaining_time_in_millis() / 1000
         # The group's name from the event, not from the instance's tags: abandoning the action must not
         # depend on an EC2 call that can fail first. The action's token from the event too: every heartbeat
         # and completion is for this action only.
@@ -726,12 +781,12 @@ def lambda_handler(event, context):
         RegistrationHook(
             asg_instance,
             action,
+            event["time"],
             gha,
             context,
             environ["REGISTRATION_TOKEN_SECRET_PREFIX"],
             session=_session,
             certificates=_certificates,
-            started_left=started_left,
         ).handle()
 
     elif hook_name == HOOK_BOOTSTRAP:

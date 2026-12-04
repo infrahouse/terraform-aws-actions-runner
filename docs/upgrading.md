@@ -55,8 +55,8 @@ On `registration_token_delivery = "ssm"`, InfraHouse's `puppet-code` runs
 
 1. Wait for `/run/gha-registration/token.enc` for at least 600 seconds, without the lock, which the Lambda's commands
    need. Puppet may start waiting before the Lambda has asked the instance for its key, and the Lambda delivers
-   within 600 seconds of the launch hook firing, or abandons the instance. Then take the lock
-   `/run/gha-registration.lock` and hold it for the rest.
+   within 600 seconds of the launch hook firing (the time on its lifecycle event), or abandons the instance. Then
+   take the lock `/run/gha-registration.lock` and hold it for the rest.
 2. Check that `/run/gha-registration` is a ramfs, and decrypt the token in memory with `key.pem`: RSA-OAEP,
    SHA-256, MGF1 SHA-256.
 3. Run `config.sh` as the runner's user with the token in the environment variable `ACTIONS_RUNNER_INPUT_TOKEN`, never
