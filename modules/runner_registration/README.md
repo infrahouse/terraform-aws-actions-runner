@@ -72,9 +72,12 @@ replaces the instance, and the invocation fails, so the error alarm fires.
 
 A failed delivery does the same: the SSM agent not online within 180 seconds, a reply whose identity document doesn't
 verify, an instance no longer waiting in its launch hook, a failed SSM command, a call to Auto Scaling or GitHub that
-takes more than 10 seconds, or too little time left to deliver and complete the hook before a deadline. One exception: if GitHub lists the
-runner by then, another invocation for the same lifecycle action delivered the token, and the function leaves the
-action to it, but still fails. The function's timeout (`lambda_timeout`) must be 420 seconds or more.
+takes more than 10 seconds, or too little time left to deliver and complete the hook before a deadline. One exception:
+if GitHub lists the runner by then, the runner registered, so the function completes the action with `CONTINUE`
+instead, and still fails. That happens when the delivery ran but its result was lost, or when another invocation for
+the same lifecycle action delivered the token (EventBridge delivers at least once). Of two invocations for one action,
+the one that completes it second fails too, and the error alarm fires, although the runner registered. The function's
+timeout (`lambda_timeout`) must be 430 seconds or more.
 
 If instances fail to register:
 - Verify the GitHub credentials are valid (with `kms`, that the Lambda role may `kms:Sign` with the key)
