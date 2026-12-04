@@ -21,6 +21,7 @@ from tests.conftest import (
     LOG,
     TERRAFORM_ROOT_DIR,
     GITHUB_ORG_NAME,
+    PoolRunners,
     assert_deregistration_token_deletes_runner,
     assert_error_rate_alarm,
     assert_immediate_error_alarm,
@@ -149,6 +150,8 @@ def test_module(
     ) as tf_output:
         LOG.info("%s", json.dumps(tf_output, indent=4))
         gha = GitHubActions(GitHubAuth(github_token, GITHUB_ORG_NAME))
+        # Only this pool's runners: other test runs use the org too (see EXTRA_LABEL).
+        label = f"installation_id:{tf_output['installation_id']['value']}"
         try:
             # Issue #109: a policy must be able to select the Lambda roles by name
             # pattern without also selecting the instance role. Issue #111: the
@@ -197,6 +200,7 @@ def test_module(
                 gha,
                 aws_region,
                 autoscaling_client,
+                label,
                 timeout_time=900
                 + asg_max_size
                 * 900,  # 300 seconds to provision, 300 - warmup, 300 - cooldown old.
@@ -210,6 +214,7 @@ def test_module(
             assert_no_inspector_exclusion_tag(
                 gha,
                 aws_region,
+                label,
                 test_role_arn=test_role_arn,
             )
 
@@ -261,28 +266,33 @@ def test_module(
                 # The deregistration Lambda deletes a runner only when its instance is gone,
                 # which a test run may not get to. A token minted as that Lambda mints it
                 # deletes one runner here, so the down-scoped permission covers that call too.
-                assert_deregistration_token_deletes_runner(boto3_session, kms_key_arn)
+                assert_deregistration_token_deletes_runner(
+                    boto3_session, kms_key_arn, label
+                )
         finally:
             if not keep_after:
-
-                # Delete secrets with the registration token prefix
-                registration_token_secret_prefix = tf_output[
-                    "registration_token_secret_prefix"
-                ]["value"]
-                secrets_client = boto3_session.client(
-                    "secretsmanager", region_name=aws_region
-                )
-                paginator = secrets_client.get_paginator("list_secrets")
-                for page in paginator.paginate():
-                    for secret in page["SecretList"]:
-                        if secret["Name"].startswith(registration_token_secret_prefix):
-                            LOG.info(f"Deleting secret: {secret['Name']}")
-                            secrets_client.delete_secret(
-                                SecretId=secret["Name"], ForceDeleteWithoutRecovery=True
-                            )
-
-                for runner in gha.find_runners_by_label("awesome"):
-                    gha.deregister_runner(runner)
+                try:
+                    # Delete secrets with the registration token prefix
+                    registration_token_secret_prefix = tf_output[
+                        "registration_token_secret_prefix"
+                    ]["value"]
+                    secrets_client = boto3_session.client(
+                        "secretsmanager", region_name=aws_region
+                    )
+                    paginator = secrets_client.get_paginator("list_secrets")
+                    for page in paginator.paginate():
+                        for secret in page["SecretList"]:
+                            if secret["Name"].startswith(
+                                registration_token_secret_prefix
+                            ):
+                                LOG.info(f"Deleting secret: {secret['Name']}")
+                                secrets_client.delete_secret(
+                                    SecretId=secret["Name"],
+                                    ForceDeleteWithoutRecovery=True,
+                                )
+                finally:
+                    # Whatever happened to the secrets.
+                    PoolRunners(gha, label).deregister_all()
 
 
 # The input validation tests below need no AWS account: Terraform rejects an invalid
