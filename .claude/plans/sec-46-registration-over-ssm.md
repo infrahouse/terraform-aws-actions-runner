@@ -34,11 +34,14 @@ token to the new instance over SSM, encrypted to a key the instance makes for th
   context (under 30 s fails at once); `RecordLifecycleActionHeartbeat`; `ensure_pending_wait()` with the lifecycle
   state read again; GitHub still doesn't list the runner; mint the token in memory; `deliver(send_timeout=60,
   execution_timeout=60)`; complete `CONTINUE`.
-- Any failure before the token is delivered: check GitHub again. If it lists the runner, another invocation delivered
-  and Puppet registered (EventBridge delivers at least once), so complete nothing and leave the action to that
-  invocation (design answer 6). Otherwise complete `ABANDON`. Either way, re-raise, so the error alarm fires.
-- Once GitHub listed the runner at the start, or this invocation delivered, the action is this invocation's: if
-  `CONTINUE` fails, complete `ABANDON` and re-raise. A listed runner then is no sign of another owner.
+- Any failure: check GitHub again. If it lists the runner, the runner registered, whoever delivered: another
+  invocation for the same action (EventBridge delivers at least once), this one when the delivery ran and its result
+  was lost, or the instance's earlier launch into the warm pool when the first look failed. Nothing tells them apart,
+  so complete `CONTINUE` (the review of `da47186`; this replaces design answer 6's "complete nothing"). Otherwise
+  complete `ABANDON`. Either way, re-raise, so the error alarm fires.
+- Once GitHub listed the runner at the start, or this invocation delivered, complete `CONTINUE` with no other look.
+- Whenever `CONTINUE` fails, complete `ABANDON` and re-raise. Of two invocations for one action, the one that
+  completes it second is refused (the token) and raises, so the error alarm fires though the runner registered.
 - The group's name comes from the lifecycle event, not from the instance's tags (an EC2 call). Account and region
   from the function's ARN in the context, parsed in the guarded path. A GitHub response without a token (`KeyError` in
   infrahouse-core) raises `ValueError`; an instance Auto Scaling no longer lists raises `IHASGInstanceNotFound`
@@ -75,13 +78,16 @@ instance's wait for the token. The hook stays at 300 s: every field of the provi
 - The heartbeat comes first, then the key request's wait for the SSM agent is computed from the time left: at most
   180 s (the agent answered within 46 s of the first try on all 11 instances of the integration runs), and its run,
   60 s, both between the two heartbeats.
-- After the key request's send, the invocation keeps 240 s: the request's run (60), the delivery's send and run (60
-  each), and 60 for six calls of 10 s: a heartbeat, the lifecycle state, a look at GitHub, the mint, `CONTINUE` and
-  an `ABANDON` if it fails (after a failure: a look at GitHub and `ABANDON` instead). So `allowed_drain_time`'s
-  documented minimum stays 420 (180 + 240); the variable stays unvalidated.
-- Before the mint, the Lambda checks that the mint, the delivery and completing the action, `ABANDON` included, end
-  before its deadline; that the mint, the delivery and `CONTINUE` end before the hook's heartbeat timeout; and that
-  the delivery lands within the instance's wait. If not, it mints nothing and abandons the action.
+- After the key request's send, the invocation keeps 250 s: the request's run (60), the delivery's send and run (60
+  each), and 70 for seven calls of 10 s: a heartbeat, the lifecycle state, a look at GitHub and the mint before the
+  delivery; after a failed delivery, a look at GitHub, `CONTINUE` if it lists the runner, and `ABANDON` if not or if
+  `CONTINUE` fails (after a delivery: `CONTINUE` and `ABANDON`, one call fewer). So `allowed_drain_time`'s
+  documented minimum is 430 (180 + 250; Aleks chose it on SEC-46 over 420 in the review of `da47186`); the variable
+  stays unvalidated.
+- Before the mint, the Lambda checks that the mint, the delivery and the longest completion (a look at GitHub,
+  `CONTINUE` and `ABANDON`) end before its deadline; that the mint, the delivery, a look at GitHub and `CONTINUE` end
+  before the hook's heartbeat timeout; and that the delivery lands within the instance's wait. If not, it mints
+  nothing and abandons the action.
 - The instance's receiver waits 600 s (puppet-code's `--registration-token-wait`), counted from when Puppet runs
   `ih-github runner register`, which may come before the key request. So the Lambda counts it from the hook firing:
   the lifecycle event's `time`. EventBridge may deliver the event late, or retry it, so the time isn't assumed.
@@ -110,7 +116,7 @@ instance's wait for the token. The hook stays at 300 s: every field of the provi
 - `custom_facts`: `registration_token_delivery = "ssm"`; `registration_token_secret_prefix` is no longer set (design
   note, section 6): without it no new instance can take the secret path.
 - No input or output removed. `registration_token_secret_prefix` (output and the sub-modules' inputs) is deprecated in
-  its description. `allowed_drain_time` says it is the registration Lambda's timeout and must be 420 or more.
+  its description. `allowed_drain_time` says it is the registration Lambda's timeout and must be 430 or more.
 
 ## Docs
 
@@ -120,7 +126,8 @@ linked from the README. Every doc that says the token is in Secrets Manager is c
 ## Tests
 
 - Unit (`tests/test_lambdas.py`): the order; `deliver` only after a fresh `*Pending:Wait` check and the second GitHub
-  check; each failure `ABANDON`s and raises; a duplicate that finds the runner listed completes nothing and raises; a
+  check; each failure `ABANDON`s and raises; a runner listed after a failure (a duplicate, a lost delivery result,
+  a failed first look) is completed with `CONTINUE`, and a duplicate that completes second is refused and raises; a
   rejected `CONTINUE` on the listed and the delivered paths `ABANDON`s and raises; a listed instance gets no SSM
   command; `send_timeout` from the remaining time; with every SSM command run to its timeouts and every other call
   taking 10 s, the action is still completed before all three deadlines; a call that never returns abandons after
@@ -185,3 +192,15 @@ first: infrahouse/infrahouse-core#185, released as 1.10.0.
 2. The instance's 600 s were counted from a guess, 60 s before the invocation; an event 240 s late could deliver at
    670 s. Now they count from the event's `time`, and the key request's wait leaves the delivery its time within
    them. Heartbeats and completions carry the event's `LifecycleActionToken`.
+
+## Review of `da47186`
+
+One `design:` finding, decided by Aleks on SEC-46.
+
+1. After a failure, a runner GitHub lists was taken as another invocation's delivery, and the action was left to
+   it. With no other invocation, it stayed pending until the hook's default `ABANDON` ended an instance whose runner
+   registered: when the delivery ran and its result was lost, or when a warm-pool runner's first look at GitHub
+   failed. Aleks chose `CONTINUE` with the event's token whenever GitHub lists the runner after a failure, and
+   `ABANDON` if that `CONTINUE` fails. In a duplicate, the second completion is refused and that invocation raises:
+   the alarm stays. The extra call after a failed delivery makes the reserve 250 s, and Aleks chose the minimum
+   `allowed_drain_time` of 430 over keeping 420 without that `ABANDON`.
