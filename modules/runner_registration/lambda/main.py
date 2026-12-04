@@ -100,9 +100,10 @@ CALL_SECONDS = 10
 LIFECYCLE_CLIENT_CONFIG = Config(
     connect_timeout=3, read_timeout=5, retries={"total_max_attempts": 1}
 )
-# The calls after the key request: a heartbeat, the lifecycle state, a look at GitHub and the mint, then CONTINUE
-# and, if it fails, ABANDON. After a failure instead: a look at GitHub and ABANDON.
-CHECKS_SECONDS = 6 * CALL_SECONDS
+# The calls after the key request: a heartbeat, the lifecycle state, a look at GitHub and the mint, then three
+# after the delivery at most. After a failed delivery: a look at GitHub, CONTINUE if it lists the runner, and
+# ABANDON if it doesn't or CONTINUE fails. After a delivery: CONTINUE, and ABANDON if it fails.
+CHECKS_SECONDS = 7 * CALL_SECONDS
 # What the invocation keeps after the key request's send: the request's run, the delivery and the checks.
 DELIVERY_RESERVE_SECONDS = (
     KEY_REQUEST_EXECUTION_TIMEOUT
@@ -129,8 +130,8 @@ MIN_LAMBDA_TIMEOUT = KEY_REQUEST_SEND_TIMEOUT + DELIVERY_RESERVE_SECONDS
 # (IHTokenDelivery*, an IHCoreException), an instance Auto Scaling no longer lists (IHASGInstanceNotFound, an
 # IHCoreException too), an SSM, Auto Scaling or Secrets Manager error, a GitHub error, a GitHub response
 # without a token or a function ARN that isn't a Lambda's (ValueError), an instance that is terminated
-# (RuntimeError, from the SSM command), or a timeout. Each completes the action with ABANDON (unless another
-# invocation delivered) and is re-raised.
+# (RuntimeError, from the SSM command), or a timeout. Each completes the action, with CONTINUE if GitHub lists the
+# runner by then and with ABANDON if not, and is re-raised.
 REGISTRATION_ERRORS = (
     IHCoreException,
     ClientError,
@@ -323,13 +324,19 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
     An instance GitHub lists is back from the warm pool and registered: it gets nothing, and its action
     is completed with ``CONTINUE``.
 
-    Any failure before the token is delivered completes the action with ``ABANDON``, unless GitHub lists the
-    runner by then: another invocation for the same action (EventBridge delivers at least once) delivered the
-    token, the runner registered, and that invocation completes the action. Once this invocation has delivered
-    the token, or found the runner listed at the start, the action is its own to complete: if ``CONTINUE``
-    fails, it completes the action with ``ABANDON``. If Auto Scaling refuses that ``ABANDON`` because the action
-    is over, a ``CONTINUE`` that got no answer took, unless the hook timed out first. Either way, the error is
-    re-raised, so the invocation fails and the function's error alarm fires.
+    A failure completes the action too, after another look at GitHub. If GitHub lists the runner by then, the
+    runner registered, whoever delivered its token: another invocation for the same action (EventBridge delivers at
+    least once), or this one, when the delivery ran and its result was lost. Nothing tells them apart, and the
+    action is completed with ``CONTINUE`` either way. If GitHub doesn't list the runner, it is completed with
+    ``ABANDON``. Once this invocation has delivered the token, or found the runner listed at the start, it completes
+    the action with ``CONTINUE`` without another look.
+
+    Whenever ``CONTINUE`` fails, the action is completed with ``ABANDON``. If Auto Scaling refuses that ``ABANDON``
+    because the action is over, a ``CONTINUE`` that got no answer took, or another invocation for the action
+    completed it, unless the hook timed out first. Every completion carries the event's token, and Auto Scaling
+    completes an action once: of two invocations for one action, the one that completes it second is refused.
+    Every error is re-raised, a refused completion's too, so the invocation fails and the function's error alarm
+    fires.
 
     Every call to Auto Scaling and GitHub ends within ``CALL_SECONDS``, and the SSM commands within their
     timeouts, so the action is completed, ``ABANDON`` included, before the invocation's deadline. The hook fired
@@ -386,8 +393,9 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         """
         Deliver the registration token if the instance needs it, and complete the lifecycle action.
 
-        :raises Exception: One of ``REGISTRATION_ERRORS``, after the action is completed with ``ABANDON``
-            or left to the invocation that delivered.
+        :raises Exception: One of ``REGISTRATION_ERRORS``, after the action is completed: with ``CONTINUE`` when
+            GitHub lists the runner, else with ``ABANDON``. When completing it fails, that error, chained to the
+            failure before it.
         """
         try:
             listed = self._runner_is_listed()
@@ -400,12 +408,11 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
                 self._deliver_token()
         except REGISTRATION_ERRORS as err:
             LOG.error("The registration of %s failed: %s", self._instance_id, err)
-            self._abandon_unless_listed()
+            self._complete_after_failure()
             raise
 
-        # GitHub listed the runner at the start, or this invocation delivered its token: the action is this
-        # invocation's to complete. A runner GitHub lists from here on is that runner, not proof that another
-        # invocation took the action over.
+        # GitHub listed the runner at the start, or this invocation delivered its token: CONTINUE, with no other
+        # look at GitHub.
         self._continue_or_abandon()
         if listed:
             # After the action is complete, so that a failed delete can't hold up a registered runner.
@@ -436,26 +443,33 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
 
     # --- Protected methods ---
 
-    def _abandon_unless_listed(self) -> None:
+    def _complete_after_failure(self) -> None:
         """
-        After a failure before this invocation delivered the token: complete the action with ``ABANDON``,
-        unless GitHub lists the runner now, which only another invocation's delivery can explain.
+        After a failure: complete the action with ``CONTINUE`` if GitHub lists the runner now, else with
+        ``ABANDON``.
 
-        If GitHub can't be checked, the action is abandoned too, and that error propagates.
+        A runner GitHub lists is registered, whoever delivered its token: this invocation, when the delivery ran and
+        its result was lost; another invocation for the same action; or one for the instance's earlier launch into
+        the warm pool, when the first look at GitHub failed. Nothing tells them apart. ``CONTINUE`` is right for
+        each, and carries the event's token: if another invocation completed the action first, Auto Scaling refuses
+        it, and so the ``ABANDON`` after it.
+
+        If GitHub can't be checked, the action is abandoned, and that error propagates. If ``CONTINUE`` fails, as
+        :meth:`_continue_or_abandon` says.
         """
         listed = False
         try:
             listed = self._runner_is_listed()
         finally:
-            if listed:
-                LOG.warning(
-                    "GitHub lists the runner of %s now: another invocation delivered its token. "
-                    "Leaving lifecycle hook %s to that invocation.",
-                    self._instance_id,
-                    self._action.hook_name,
-                )
-            else:
+            if not listed:
                 self._action.abandon()
+        if listed:
+            LOG.warning(
+                "GitHub lists the runner of %s now: it registered. Completing lifecycle hook %s with CONTINUE.",
+                self._instance_id,
+                self._action.hook_name,
+            )
+            self._continue_or_abandon()
 
     def _continue_or_abandon(self) -> None:
         """
@@ -463,8 +477,9 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
 
         A ``CONTINUE`` that got no answer may still reach Auto Scaling, and Auto Scaling completes the action once:
         if ``ABANDON`` comes first, the late ``CONTINUE`` is refused; if Auto Scaling refuses ``ABANDON`` because
-        the action is over, the ``CONTINUE`` took, unless the hook timed out first. Either way, ``CONTINUE``'s
-        error propagates. If ``ABANDON`` fails otherwise, its error propagates, chained to the first.
+        the action is over, the ``CONTINUE`` took, unless another invocation for the action completed it or the
+        hook timed out first. Either way, ``CONTINUE``'s error propagates. If ``ABANDON`` fails otherwise, its
+        error propagates, chained to the first.
 
         :raises Exception: One of ``REGISTRATION_ERRORS``.
         """
@@ -480,8 +495,8 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
             if not self._action.abandon() and not isinstance(err, ClientError):
                 # Auto Scaling didn't refuse CONTINUE, and refused ABANDON.
                 LOG.warning(
-                    "CONTINUE for %s got no answer, and the action is over: CONTINUE took, unless "
-                    "lifecycle hook %s timed out first.",
+                    "CONTINUE for %s got no answer, and the action is over: CONTINUE took, unless another "
+                    "invocation completed the action or lifecycle hook %s timed out first.",
                     self._instance_id,
                     self._action.hook_name,
                 )
@@ -532,10 +547,10 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         """
         Before the token is minted: make sure the mint, the delivery and completing the action end in time.
 
-        The mint, the delivery, ``CONTINUE`` and an ``ABANDON`` after it must end before the invocation's
-        deadline (a failed delivery's look at GitHub and ``ABANDON`` take no longer). The mint, the delivery
-        and ``CONTINUE`` must end before the hook's heartbeat timeout, and the delivery must land within the
-        instance's wait for the token, counted from the lifecycle event's time.
+        The mint, the delivery and the most completing the action takes must end before the invocation's
+        deadline: after a failed delivery, a look at GitHub, ``CONTINUE`` and an ``ABANDON`` after it. The mint,
+        the delivery, a look at GitHub and ``CONTINUE`` must end before the hook's heartbeat timeout, and the
+        delivery must land within the instance's wait for the token, counted from the lifecycle event's time.
 
         :raises TimeoutError: When one of them doesn't. Nothing is minted, and the action is abandoned in
             the time left.
@@ -545,8 +560,8 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         hook_left = HOOK_HEARTBEAT_TIMEOUT - (self._heartbeat_left - left)
         receiver_left = self._receiver_left
         if (
-            left < CALL_SECONDS + delivery + 2 * CALL_SECONDS
-            or hook_left < CALL_SECONDS + delivery + CALL_SECONDS
+            left < CALL_SECONDS + delivery + 3 * CALL_SECONDS
+            or hook_left < CALL_SECONDS + delivery + 2 * CALL_SECONDS
             or receiver_left < CALL_SECONDS + delivery
         ):
             raise TimeoutError(

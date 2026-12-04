@@ -61,7 +61,7 @@ The usual causes of a failed delivery:
 - **The SSM agent wasn't online within 180 seconds.** The instance needs a route to SSM (a NAT gateway or the `ssm`,
   `ssmmessages` and `ec2messages` VPC endpoints) and the `AmazonSSMManagedInstanceCore` policy, which the module
   attaches.
-- **`allowed_drain_time` is under 420.** It is the registration Lambda's timeout, and the delivery needs that long.
+- **`allowed_drain_time` is under 430.** It is the registration Lambda's timeout, and the delivery needs that long.
 - **A call to Auto Scaling or GitHub took more than 10 seconds**, or too little time was left to deliver: the Lambda's
   log says `took more than 10 seconds` or `Too little time is left`. The Lambda abandons the instance rather than
   outrun its own timeout, the lifecycle hook's 300 seconds, or the instance's 600-second wait for the token.

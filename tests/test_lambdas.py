@@ -1158,13 +1158,13 @@ def test_leftover_secret_failure_doesnt_hold_the_instance(registration):
 
 @pytest.mark.parametrize(
     "remaining_seconds, send_timeout",
-    [(880, 180), (420, 180), (300, 60), (270, 30)],
-    ids=["default-timeout", "documented-minimum", "less", "the-least"],
+    [(880, 180), (430, 180), (420, 170), (310, 60), (280, 30)],
+    ids=["default-timeout", "documented-minimum", "below-it", "less", "the-least"],
 )
 def test_key_request_send_timeout_comes_from_remaining_time(
     registration, remaining_seconds, send_timeout
 ):
-    """The key request waits for the SSM agent min(180, remaining - 240) seconds."""
+    """The key request waits for the SSM agent min(180, remaining - 250) seconds."""
     registration.run(FakeContext(remaining_seconds=remaining_seconds))
 
     assert ("key_request", send_timeout) in registration.events
@@ -1176,8 +1176,8 @@ def test_too_little_time_left_abandons_at_once(registration):
     With less than 30 seconds to wait for the SSM agent, the Lambda sends nothing, mints nothing, abandons the
     instance and raises.
     """
-    with pytest.raises(TimeoutError, match="allowed_drain_time.* to 420 or more"):
-        registration.run(FakeContext(remaining_seconds=269))
+    with pytest.raises(TimeoutError, match="allowed_drain_time.* to 430 or more"):
+        registration.run(FakeContext(remaining_seconds=279))
 
     names = _names(registration.events)
     assert "key_request" not in names
@@ -1195,7 +1195,7 @@ def test_key_request_wait_leaves_the_instance_its_time(
 ):
     """
     The key request's wait for the SSM agent leaves 220 seconds of the instance's wait for the token, counted from the
-    lifecycle event's time: min(180, remaining - 240, 600 - event age - 220).
+    lifecycle event's time: min(180, remaining - 250, 600 - event age - 220).
     """
     registration.run(event_age=event_age)
 
@@ -1295,13 +1295,14 @@ def _time_every_call(
     "remaining_seconds",
     # The least: the GitHub token, the first look and the heartbeat, a 30-second wait for the SSM agent, and the
     # reserve.
-    [900, 420, 300],
+    [900, 430, 310],
     ids=["default-timeout", "documented-minimum", "the-least"],
 )
 @pytest.mark.parametrize(
-    "delivery_outcome",
-    [None, TimeoutError("Executing timed out after 60 seconds")],
-    ids=["delivered", "delivery-times-out"],
+    "outcome",
+    # result-lost: the delivery times out, and GitHub lists the runner after it; CONTINUE fails at the limit, then
+    # ABANDON. The most calls after a delivery.
+    ["delivered", "delivery-times-out", "result-lost"],
 )
 @pytest.mark.parametrize(
     "event_age",
@@ -1311,28 +1312,40 @@ def _time_every_call(
     ids=["prompt-event", "event-240-s-late"],
 )
 def test_slow_calls_fit_the_deadlines(
-    registration, remaining_seconds, delivery_outcome, event_age
+    registration, remaining_seconds, outcome, event_age
 ):
     """
     With every SSM command as slow as its timeouts allow and every call to Auto Scaling and GitHub taking
     CALL_SECONDS, the Lambda delivers (or the delivery times out) and completes the action, CONTINUE or ABANDON,
-    before its deadline. No stretch between the hook firing, a heartbeat and the completion outlasts the registration
-    hook's heartbeat timeout in main.tf, and the delivery lands within the instance's wait for the token, counted from
-    the hook firing: the lifecycle event's time, however late the event came.
+    before its deadline, also when GitHub lists the runner after a failed delivery and CONTINUE fails. No stretch
+    between the hook firing, a heartbeat and the completion outlasts the registration hook's heartbeat timeout in
+    main.tf, and the delivery lands within the instance's wait for the token, counted from the hook firing: the
+    lifecycle event's time, however late the event came.
     """
     module = registration.module
     context = FakeContext(remaining_seconds=remaining_seconds)
     marks = _time_every_call(registration, context, event_age)
-    registration.instance.delivery_outcome = delivery_outcome
+    if outcome != "delivered":
+        registration.instance.delivery_outcome = TimeoutError(
+            "Executing timed out after 60 seconds"
+        )
+    if outcome == "result-lost":
+        registration.gha._listed = [False, False, True]
+        registration.lifecycle.rejections = {"CONTINUE": "ThrottlingException"}
 
-    if delivery_outcome:
+    if outcome == "delivered":
+        registration.run(context, event_age=event_age)
+        assert _completions(registration.events) == ["CONTINUE"]
+        assert registration.instance.decrypted_token == REGISTRATION_TOKEN
+    elif outcome == "delivery-times-out":
         with pytest.raises(TimeoutError):
             registration.run(context, event_age=event_age)
         assert _completions(registration.events) == ["ABANDON"]
     else:
-        registration.run(context, event_age=event_age)
-        assert _completions(registration.events) == ["CONTINUE"]
-        assert registration.instance.decrypted_token == REGISTRATION_TOKEN
+        with pytest.raises(ClientError):
+            registration.run(context, event_age=event_age)
+        assert _completions(registration.events) == ["CONTINUE", "ABANDON"]
+        assert registration.lifecycle.result == "ABANDON"
 
     assert context.remaining_seconds >= 0
     windows = marks.resets + marks.completed[:1]
@@ -1423,7 +1436,8 @@ def test_continue_without_an_answer(
     else:
         assert "refused ABANDON" in caplog.text
         assert (
-            "CONTINUE took, unless lifecycle hook registration timed out" in caplog.text
+            "CONTINUE took, unless another invocation completed the action or lifecycle hook registration "
+            "timed out" in caplog.text
         )
 
 
@@ -1435,14 +1449,17 @@ def test_too_little_time_to_deliver_abandons(registration, monkeypatch, deadline
     nothing, abandons the action in the time left and raises.
     """
     module = registration.module
-    context = FakeContext(remaining_seconds=420)
+    context = FakeContext(remaining_seconds=430)
     registration.instance.clock = context
     event_age = 0
     if deadline == "invocation":
-        # The key request overruns its timeouts: 140 seconds are left, not the reserve's 180.
+        # The key request overruns its timeouts: 150 seconds are left, not the reserve's 190. The mint, the delivery,
+        # and a look at GitHub, CONTINUE and ABANDON after a failed delivery take 160.
         registration.instance.overrun = 40
     elif deadline == "hook":
-        monkeypatch.setattr(module, "HOOK_HEARTBEAT_TIMEOUT", 100)
+        # 145 seconds of the hook's heartbeat timeout are left at the check: the mint, the delivery, and a look at
+        # GitHub and CONTINUE after a failed delivery take 150.
+        monkeypatch.setattr(module, "HOOK_HEARTBEAT_TIMEOUT", 145)
     else:
         # The event came 200 seconds late, and the key request overruns its timeouts: the instance's wait has 120
         # seconds left at the check, not the 130 the mint and the delivery take.
@@ -1464,21 +1481,22 @@ def test_too_little_time_to_deliver_abandons(registration, monkeypatch, deadline
 def test_budget_is_the_decided_one(registration):
     """
     The registration hook's heartbeat timeout is main.tf's, and the budget is the one decided on SEC-46: 180 seconds
-    for the SSM agent, and a 240-second reserve after it with 60 seconds for the six calls after the key request.
-    Of the instance's wait for the token, the key request leaves 220 seconds for its run, four calls and the delivery.
+    for the SSM agent, and a 250-second reserve after it with 70 seconds for the most calls after the key request:
+    four before the delivery, then, after a failed delivery, a look at GitHub, CONTINUE and ABANDON. Of the
+    instance's wait for the token, the key request leaves 220 seconds for its run, four calls and the delivery.
     """
     module = registration.module
     assert module.HOOK_HEARTBEAT_TIMEOUT == _registration_hook_heartbeat_timeout()
     assert module.KEY_REQUEST_SEND_TIMEOUT == 180
-    assert module.CHECKS_SECONDS == 6 * module.CALL_SECONDS == 60
-    assert module.DELIVERY_RESERVE_SECONDS == 240
+    assert module.CHECKS_SECONDS == 7 * module.CALL_SECONDS == 70
+    assert module.DELIVERY_RESERVE_SECONDS == 250
     assert module.RECEIVER_RESERVE_SECONDS == 220
 
 
 def test_documented_minimum_is_the_lambdas(registration):
     """``allowed_drain_time``'s description and the docs give the minimum the Lambda's budget needs."""
     minimum = registration.module.MIN_LAMBDA_TIMEOUT
-    assert minimum == 420
+    assert minimum == 430
     for doc in ("variables.tf", "docs/configuration.md", "docs/upgrading.md"):
         with open(osp.join(REPO_ROOT, doc), encoding="utf-8") as text:
             assert f"{minimum} or more" in " ".join(text.read().split()), doc
@@ -1753,24 +1771,38 @@ def test_lifecycle_calls_are_scoped_and_bounded(registration):
     assert registration.lifecycle.result == "CONTINUE"
 
 
-@pytest.mark.parametrize("listed", [False, True], ids=["unlisted", "listed"])
-def test_old_token_changes_nothing(registration, listed):
+@pytest.mark.parametrize(
+    "listed, refused",
+    [
+        ([False], [("heartbeat",), ("complete", "ABANDON")]),
+        ([True], [("complete", "CONTINUE"), ("complete", "ABANDON")]),
+        (
+            [False, True],
+            [("heartbeat",), ("complete", "CONTINUE"), ("complete", "ABANDON")],
+        ),
+    ],
+    ids=["unlisted", "listed", "listed-after-failure"],
+)
+def test_old_token_changes_nothing(registration, listed, refused):
     """
     An invocation for an action that is over, late or repeated, can't act on the instance's newer action on the same
     hook, e.g. when a warm-pool instance leaves the pool: Auto Scaling refuses its token. Unlisted, its first heartbeat
-    is refused, and it sends no SSM command; listed, its CONTINUE is. Its ABANDON is refused too, and it raises the
-    first refusal.
+    is refused, and it sends no SSM command; listed, its CONTINUE is. Listed after its refused heartbeat, its CONTINUE
+    is refused too. Its ABANDON is refused, and it raises its first refused completion, chained to the refused
+    heartbeat.
     """
     registration.lifecycle.token = NEWER_LIFECYCLE_ACTION_TOKEN
-    registration.gha._listed = [listed]
+    registration.gha._listed = list(listed)
 
     with pytest.raises(ClientError) as raised:
         registration.run()
 
-    assert raised.value is registration.lifecycle.refusals[0]
+    refusals = registration.lifecycle.refusals
+    assert raised.value is refusals[len(refused) - 2]
+    if len(refused) == 3:
+        assert raised.value.__context__ is refusals[0]
     assert registration.lifecycle.result is None
-    first = ("complete", "CONTINUE") if listed else ("heartbeat",)
-    assert registration.lifecycle.refused == [first, ("complete", "ABANDON")]
+    assert registration.lifecycle.refused == refused
     names = _names(registration.events)
     assert "key_request" not in names
     assert "ensure_secret" not in names
@@ -1928,26 +1960,167 @@ def test_wrong_account_from_context_gets_no_token(registration):
     ],
     ids=["marker-on-key-request", "listed-on-second-check", "marker-on-delivery"],
 )
-def test_duplicate_invocation_leaves_the_action(
-    registration, key_request_outcome, delivery_outcome, listed, raises, last_step
+@pytest.mark.parametrize(
+    "completes", ["first", "second"], ids=["completes-first", "completes-second"]
+)
+def test_duplicate_invocation_continues(
+    registration,
+    monkeypatch,
+    key_request_outcome,
+    delivery_outcome,
+    listed,
+    raises,
+    last_step,
+    completes,
 ):
     """
     EventBridge delivers at least once. A duplicate invocation that fails because another one delivered and the
-    runner registered finds the runner on GitHub when it checks again: it completes nothing, leaving the action to
-    the invocation that delivered, and raises.
+    runner registered finds the runner on GitHub when it checks again: it completes the action with CONTINUE, with
+    the event's token, and raises its error. If the invocation that delivered completed the action first, Auto Scaling
+    refuses this one's CONTINUE and its ABANDON: it raises the refused CONTINUE, chained to its error, and the action
+    stays continued.
     """
     registration.instance.key_request_outcome = key_request_outcome
     registration.instance.delivery_outcome = delivery_outcome
-    registration.gha._listed = listed
+    # A copy: the fake pops its answers, and each case's list serves two tests.
+    registration.gha._listed = list(listed)
+    if completes == "second":
+        find_runner_by_label = registration.gha.find_runner_by_label
 
-    with pytest.raises(raises):
+        def delivering_invocation_completes(label: str):
+            # The runner registered, and the invocation that delivered its token completed the action.
+            runner = find_runner_by_label(label)
+            if runner:
+                registration.lifecycle.result = "CONTINUE"
+            return runner
+
+        monkeypatch.setattr(
+            registration.gha, "find_runner_by_label", delivering_invocation_completes
+        )
+
+    with pytest.raises((raises, ClientError)) as raised:
         registration.run()
 
     names = _names(registration.events)
     assert last_step in names
-    assert names[-1] == "find_runner"
-    assert _completions(registration.events) == []
+    assert registration.lifecycle.result == "CONTINUE"
     assert registration.instance.decrypted_token is None
+    if completes == "first":
+        assert isinstance(raised.value, raises)
+        assert names[-2:] == ["find_runner", "complete"]
+        assert _completions(registration.events) == ["CONTINUE"]
+        assert registration.lifecycle.refused == []
+    else:
+        assert raised.value is registration.lifecycle.refusals[0]
+        assert isinstance(raised.value.__context__, raises)
+        assert names[-3:] == ["find_runner", "complete", "complete"]
+        assert _completions(registration.events) == ["CONTINUE", "ABANDON"]
+        assert registration.lifecycle.refused == [
+            ("complete", "CONTINUE"),
+            ("complete", "ABANDON"),
+        ]
+
+
+def test_delivering_invocation_completes_second(registration, monkeypatch):
+    """
+    The invocation that delivered the token completes the action after a duplicate did: Auto Scaling refuses its
+    CONTINUE and its ABANDON. It raises the refusal, so the error alarm fires, though the runner registered and the
+    action is continued (decided on SEC-46).
+    """
+    execute_command = registration.instance.execute_command
+
+    def duplicate_completes_after_the_delivery(command: str, *args, **kwargs):
+        result = execute_command(command, *args, **kwargs)
+        if DELIVERY_MARK in bash_script(command):
+            registration.lifecycle.result = "CONTINUE"
+        return result
+
+    monkeypatch.setattr(
+        registration.instance,
+        "execute_command",
+        duplicate_completes_after_the_delivery,
+    )
+
+    with pytest.raises(ClientError) as raised:
+        registration.run()
+
+    assert raised.value is registration.lifecycle.refusals[0]
+    assert registration.instance.decrypted_token == REGISTRATION_TOKEN
+    assert registration.lifecycle.result == "CONTINUE"
+    assert registration.lifecycle.refused == [
+        ("complete", "CONTINUE"),
+        ("complete", "ABANDON"),
+    ]
+
+
+def test_lost_delivery_result_continues(registration, monkeypatch):
+    """
+    The delivery ran and the runner registered, but polling the SSM command raised before it returned the command's
+    status. GitHub lists the runner when the Lambda checks again: it completes the action with CONTINUE and raises
+    the polling error.
+    """
+    error = TimeoutError("Executing timed out after 60 seconds")
+    execute_command = registration.instance.execute_command
+
+    def delivery_result_lost(command: str, *args, **kwargs):
+        result = execute_command(command, *args, **kwargs)
+        if DELIVERY_MARK in bash_script(command):
+            raise error
+        return result
+
+    monkeypatch.setattr(registration.instance, "execute_command", delivery_result_lost)
+    registration.gha._listed = [False, False, True]
+
+    with pytest.raises(TimeoutError) as raised:
+        registration.run()
+
+    assert raised.value is error
+    assert registration.instance.decrypted_token == REGISTRATION_TOKEN
+    names = _names(registration.events)
+    assert names[names.index("deliver") + 1 :] == ["find_runner", "complete"]
+    assert _completions(registration.events) == ["CONTINUE"]
+    assert registration.lifecycle.result == "CONTINUE"
+
+
+def test_registered_runner_after_a_failed_first_look_continues(
+    registration, monkeypatch
+):
+    """
+    A warm-pool runner registered before it hibernated. The first look at GitHub gets no answer within CALL_SECONDS,
+    and the next finds the runner: the Lambda completes the action with CONTINUE, sends no SSM command, and raises the
+    first look's TimeoutError.
+    """
+    monkeypatch.setattr(registration.module, "CALL_SECONDS", 0.2)
+    registration.hang.set("find_runner", 1)
+    registration.gha._listed = [True]
+
+    with pytest.raises(TimeoutError, match="took more than 0.2 seconds"):
+        registration.run()
+    _finish_late_calls(registration)
+
+    names = _names(registration.events)
+    assert "heartbeat" not in names
+    assert "key_request" not in names
+    assert _completions(registration.events) == ["CONTINUE"]
+    assert registration.lifecycle.result == "CONTINUE"
+
+
+def test_rejected_continue_after_a_failure_abandons(registration):
+    """
+    After a failure, GitHub lists the runner, and Auto Scaling rejects CONTINUE for a reason other than the action
+    being over: the Lambda completes the action with ABANDON, and raises the rejection, chained to the failure.
+    """
+    registration.instance.key_request_outcome = (EXIT_REGISTERED, "", "registered")
+    registration.gha._listed = [False, True]
+    rejected = _reject_completion(registration, {"CONTINUE": "ThrottlingException"})
+
+    with pytest.raises(ClientError) as raised:
+        registration.run()
+
+    assert raised.value is rejected[0]
+    assert isinstance(raised.value.__context__, IHAlreadyRegistered)
+    assert _completions(registration.events) == ["CONTINUE", "ABANDON"]
+    assert registration.lifecycle.result == "ABANDON"
 
 
 def test_github_recheck_failure_still_abandons(registration):

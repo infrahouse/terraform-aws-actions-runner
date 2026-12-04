@@ -2,7 +2,7 @@ variable "allowed_drain_time" {
   description = <<-EOT
     The timeout, in seconds, of the registration and deregistration Lambdas. At most 900.
     The registration Lambda delivers each new runner's registration token over SSM: it waits up to
-    180 seconds for the instance's SSM agent and keeps 240 more for the rest of the delivery, so set 420 or
+    180 seconds for the instance's SSM agent and keeps 250 more for the rest of the delivery, so set 430 or
     more, or new runners may fail to register.
   EOT
   type        = number
