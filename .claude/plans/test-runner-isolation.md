@@ -126,3 +126,18 @@ Round 1 asked for changes (six findings). Finding 1 was a design question for Al
 Checked with mocked GitHub, AWS and Terraform (not committed): each failure point in both phases cleans up once and
 re-raises the test's error, the destroy runs with the `main.tf` the last init initialized, and other pools' runners
 are never touched.
+
+## Review of `0b9d2d5`
+
+One finding: a phase-1 apply that fails before its output still leaves the registration token secrets, which is run
+1's leak. The reviewer asked for the pool's exact prefix from the state before the destroy, and a check that a phase-1
+failure deletes the pool's secrets and leaves another pool's alone.
+
+1. `074b151` (item 7 above) takes the prefix from the state, in the clean-up's state read before the destroy.
+2. The deletion matches `<prefix>-`, as the module's own IAM policies do (`<prefix>-*`), not the bare prefix. The
+   suffix is 6 characters in every release, so the bare prefix didn't match another pool's secret either. With the
+   `-`, that no longer depends on the length.
+
+The mocked checks now list another pool's secret whose suffix starts with this pool's (`GH-reg-token-SFX2-…` beside
+`GH-reg-token-SFX-…`). The pass and each failure point, phase 1's apply included, delete this pool's secret and leave
+the other pool's. Against `074b151`'s bare-prefix match, 7 of those checks fail.

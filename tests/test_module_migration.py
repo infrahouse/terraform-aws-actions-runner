@@ -278,7 +278,9 @@ class MigrationStack:
 
     def _delete_secrets(self) -> None:
         """
-        Delete the registration token secrets with one of the outputs' prefixes, without recovery.
+        Delete the pool's registration token secrets, ``<prefix>-<instance id>`` for each prefix from the state or the
+        outputs, without recovery. The ``-`` after the prefix is what the module's own IAM policies match, so no other
+        pool's secret is deleted.
 
         :raises botocore.exceptions.ClientError: If Secrets Manager refuses a call.
         """
@@ -288,7 +290,8 @@ class MigrationStack:
         for page in paginator.paginate():
             for secret in page["SecretList"]:
                 if any(
-                    secret["Name"].startswith(prefix) for prefix in self.secret_prefixes
+                    secret["Name"].startswith(f"{prefix}-")
+                    for prefix in self.secret_prefixes
                 ):
                     LOG.info("Deleting secret: %s", secret["Name"])
                     self._secrets_client.delete_secret(
