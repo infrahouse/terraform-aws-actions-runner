@@ -104,27 +104,35 @@ LIFECYCLE_CLIENT_CONFIG = Config(
 # after the delivery at most. After a failed delivery: a look at GitHub, CONTINUE if it lists the runner, and
 # ABANDON if it doesn't or CONTINUE fails. After a delivery: CONTINUE, and ABANDON if it fails.
 CHECKS_SECONDS = 7 * CALL_SECONDS
-# What the invocation keeps after the key request's send: the request's run, the delivery and the checks.
+# The Lambda's own work between the calls (logging, building the requests, starting the threads) takes
+# milliseconds, and no call's limit counts it. After the key request's send, each deadline keeps this much more for
+# it: half for the work up to the check before the mint, and half for the work after it, which that check requires.
+WORK_SECONDS = 5
+# What the invocation keeps after the key request's send: the request's run, the delivery, the checks and the
+# Lambda's own work.
 DELIVERY_RESERVE_SECONDS = (
     KEY_REQUEST_EXECUTION_TIMEOUT
     + DELIVERY_SEND_TIMEOUT
     + DELIVERY_EXECUTION_TIMEOUT
     + CHECKS_SECONDS
+    + WORK_SECONDS
 )
 # What the instance's wait keeps after the key request's send: the request's run, a heartbeat, the lifecycle
-# state, a look at GitHub, the mint and the delivery. Completing the action may come after the delivery lands.
+# state, a look at GitHub, the mint, the delivery and the Lambda's own work. Completing the action may come after
+# the delivery lands.
 RECEIVER_RESERVE_SECONDS = (
     KEY_REQUEST_EXECUTION_TIMEOUT
     + 4 * CALL_SECONDS
     + DELIVERY_SEND_TIMEOUT
     + DELIVERY_EXECUTION_TIMEOUT
+    + WORK_SECONDS
 )
 # Less time than this to wait for the SSM agent fails at once, with ABANDON, instead of waiting for
 # an agent that a shorter wait won't see online.
 MIN_KEY_REQUEST_SEND_TIMEOUT = 30
-# The invocation's timeout that leaves the key request its longest wait: allowed_drain_time's documented
-# minimum.
-MIN_LAMBDA_TIMEOUT = KEY_REQUEST_SEND_TIMEOUT + DELIVERY_RESERVE_SECONDS
+# allowed_drain_time's documented minimum, decided on SEC-46: the key request's longest wait and the calls after
+# it, without the Lambda's own work. There the key request waits up to WORK_SECONDS less for the SSM agent.
+MIN_LAMBDA_TIMEOUT = KEY_REQUEST_SEND_TIMEOUT + DELIVERY_RESERVE_SECONDS - WORK_SECONDS
 
 # What the registration of an instance can raise: a delivery step refused or failed
 # (IHTokenDelivery*, an IHCoreException), an instance Auto Scaling no longer lists (IHASGInstanceNotFound, an
@@ -338,8 +346,9 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
     Every error is re-raised, a refused completion's too, so the invocation fails and the function's error alarm
     fires.
 
-    Every call to Auto Scaling and GitHub ends within ``CALL_SECONDS``, and the SSM commands within their
-    timeouts, so the action is completed, ``ABANDON`` included, before the invocation's deadline. The hook fired
+    Every call to Auto Scaling and GitHub ends within ``CALL_SECONDS``, the SSM commands within their timeouts,
+    and the budget keeps ``WORK_SECONDS`` for the Lambda's own work between them, so the action is completed,
+    ``ABANDON`` included, before the invocation's deadline. The hook fired
     at the lifecycle event's time, and the instance waits for the token ``RECEIVER_WAIT_SECONDS`` from then: the
     key request's wait for the SSM agent leaves the rest of the delivery its time within both. Before the token is
     minted, the hook checks that the mint, the delivery and completing the action still fit before the
@@ -550,19 +559,21 @@ class RegistrationHook:  # pylint: disable=too-few-public-methods,too-many-insta
         The mint, the delivery and the most completing the action takes must end before the invocation's
         deadline: after a failed delivery, a look at GitHub, ``CONTINUE`` and an ``ABANDON`` after it. The mint,
         the delivery, a look at GitHub and ``CONTINUE`` must end before the hook's heartbeat timeout, and the
-        delivery must land within the instance's wait for the token, counted from the lifecycle event's time.
+        delivery must land within the instance's wait for the token, counted from the lifecycle event's time. Each
+        deadline also keeps half of ``WORK_SECONDS`` for the Lambda's own work after this check.
 
         :raises TimeoutError: When one of them doesn't. Nothing is minted, and the action is abandoned in
             the time left.
         """
         delivery = DELIVERY_SEND_TIMEOUT + DELIVERY_EXECUTION_TIMEOUT
+        work = WORK_SECONDS / 2
         left = self._left
         hook_left = HOOK_HEARTBEAT_TIMEOUT - (self._heartbeat_left - left)
         receiver_left = self._receiver_left
         if (
-            left < CALL_SECONDS + delivery + 3 * CALL_SECONDS
-            or hook_left < CALL_SECONDS + delivery + 2 * CALL_SECONDS
-            or receiver_left < CALL_SECONDS + delivery
+            left < CALL_SECONDS + delivery + 3 * CALL_SECONDS + work
+            or hook_left < CALL_SECONDS + delivery + 2 * CALL_SECONDS + work
+            or receiver_left < CALL_SECONDS + delivery + work
         ):
             raise TimeoutError(
                 f"Too little time is left to deliver the registration token to {self._instance_id}: "

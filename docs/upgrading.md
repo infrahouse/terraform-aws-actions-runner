@@ -42,9 +42,9 @@ no secret, and their role can't read one. There is no input that keeps the old w
 - An instance that comes back from the warm pool is registered already: it gets nothing, as before.
 - No input or output is removed. The `registration_token_secret_prefix` output is deprecated: the Lambdas still delete
   secrets with that prefix that an earlier version left, and it goes in a major release.
-- `allowed_drain_time` is the registration Lambda's timeout. The key request waits up to 180 seconds for a new
-  instance's SSM agent, and the rest of the delivery takes up to 250 more, so keep it at 430 or more (the default is
-  900). Each call the Lambda makes to Auto Scaling or GitHub gets at most 10 seconds. Past that, or when the
+- `allowed_drain_time` is the registration Lambda's timeout. The Lambda keeps 255 seconds for the delivery and waits
+  the rest, up to 180 seconds, for a new instance's SSM agent, so keep it at 430 or more, a wait of 175 seconds (the
+  default is 900). Each call the Lambda makes to Auto Scaling or GitHub gets at most 10 seconds. Past that, or when the
   delivery and completing the lifecycle hook can no longer finish in time, it abandons the instance.
 
 ### What the instance does
