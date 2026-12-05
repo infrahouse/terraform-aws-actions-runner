@@ -14,7 +14,7 @@ provider "aws" {
 
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "6.1.1"
+  version = "7.0.0"
 
   environment     = var.environment
   github_org_name = var.github_org_name

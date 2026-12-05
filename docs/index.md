@@ -91,7 +91,7 @@ private key of a GitHub App (see [Authentication](authentication.md)). With a to
 ```hcl
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "6.1.1"
+  version = "7.0.0"
 
   environment             = "production"
   github_org_name         = "your-org"
