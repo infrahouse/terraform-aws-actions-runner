@@ -14,7 +14,8 @@ from time import monotonic, sleep
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from infrahouse_core.aws.ec2_instance import EC2Instance
-from infrahouse_core.github import GitHubActions
+
+from tests.conftest import PoolRunners
 
 LOG = logging.getLogger(__name__)
 
@@ -52,7 +53,8 @@ class PoolRegistrationChecks:
     :param aws_region: The pool's region.
     :param asg_name: The pool's Auto Scaling group.
     :param secret_prefix: The pool's ``registration_token_secret_prefix`` output.
-    :param gha: The organization's runners on GitHub.
+    :param runners: The pool's runners on GitHub, by its label ``installation_id:<id>``. Other test runs register
+        runners in the organization at the same time, so a runner is looked up among the pool's runners only.
     """
 
     def __init__(
@@ -61,13 +63,13 @@ class PoolRegistrationChecks:
         aws_region: str,
         asg_name: str,
         secret_prefix: str,
-        gha: GitHubActions,
+        runners: PoolRunners,
     ):
         self._session = boto3_session
         self._region = aws_region
         self._asg_name = asg_name
         self._secret_prefix = secret_prefix
-        self._gha = gha
+        self._runners = runners
         self._autoscaling = boto3_session.client("autoscaling", region_name=aws_region)
         self._ssm = boto3_session.client("ssm", region_name=aws_region)
 
@@ -340,7 +342,7 @@ class PoolRegistrationChecks:
         """
         deadline = monotonic() + timeout
         while monotonic() < deadline:
-            runner = self._gha.find_runner_by_label(f"instance_id:{instance_id}")
+            runner = self._runners.by_instance_id().get(instance_id)
             status = runner.status if runner else None
             if status == "online":
                 LOG.info("Runner %s of %s is online.", runner.runner_id, instance_id)
@@ -373,10 +375,9 @@ class PoolRegistrationChecks:
                 for instance in warm["Instances"]
             }
             registered = {}
+            runners = self._runners.by_instance_id()
             for instance_id, state in states.items():
-                runner: Optional[object] = self._gha.find_runner_by_label(
-                    f"instance_id:{instance_id}"
-                )
+                runner = runners.get(instance_id)
                 if state in WARM_RESTING_STATES and runner is not None:
                     registered[instance_id] = runner.runner_id
             LOG.info("Warm pool: %s; registered: %s", states, sorted(registered))

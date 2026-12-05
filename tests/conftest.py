@@ -24,6 +24,7 @@ from infrahouse_core.aws.asg import ASG
 from infrahouse_core.aws.asg_instance import ASGInstance
 from infrahouse_core.github import (
     GitHubActions,
+    GitHubActionsRunner,
     GitHubAppTokenSource,
     GitHubAuth,
     KMSSigner,
@@ -32,7 +33,7 @@ from infrahouse_core.logging import setup_logging
 from infrahouse_core.timeout import timeout
 from pytest_infrahouse.plugin import aws_region
 from pytest_infrahouse.utils import wait_for_instance_refresh
-from requests import get
+from requests import HTTPError, get
 
 LOG = logging.getLogger(__name__)
 GITHUB_ORG_NAME = "infrahouse"
@@ -40,6 +41,10 @@ TERRAFORM_ROOT_DIR = "test_data"
 # infrahouse-actions-runner-test, the tests' own GitHub App (SEC-46): the organization's Self-hosted
 # runners permission, read and write, and nothing else. Its key is in the secret the Makefile names.
 GH_APP_ID = 5969194
+# The test fixtures' extra_labels. Every test pool in the org has it, and other test runs register runners there at
+# the same time, so no test finds runners by it: a test that did could take, delete or deregister theirs. A test finds
+# its pool's runners by the pool's label, installation_id:<the installation_id output>.
+EXTRA_LABEL = "awesome"
 INSPECTOR_EXCLUSION_TAG = "InspectorEc2Exclusion"
 
 # SEC-46: the kms case imports the test App's key into a new KMS key with the commands the
@@ -317,28 +322,117 @@ def github_app_kms_key_arn(
             )
 
 
+class PoolRunners:
+    """
+    The GitHub runners of one pool: the organization's runners with the pool's label ``installation_id:<id>``.
+
+    Other test runs register runners in the organization at the same time, so a test looks a runner up among its
+    pool's runners only, never in the whole organization by another label such as ``instance_id:<id>``.
+
+    :param gha: GitHub Actions client of the organization.
+    :param label: The pool's label, ``installation_id:<id>``.
+    """
+
+    def __init__(self, gha: GitHubActions, label: str):
+        self._gha = gha
+        self._label = label
+
+    @property
+    def label(self) -> str:
+        """
+        :return: The pool's label, ``installation_id:<id>``.
+        """
+        return self._label
+
+    def snapshot(self) -> List[GitHubActionsRunner]:
+        """
+        List the pool's runners, offline ones included, in one pass over the organization's listing.
+
+        :return: The pool's runners.
+        """
+        return list(self._gha.find_runners_by_label(self._label))
+
+    def by_instance_id(self) -> Dict[str, GitHubActionsRunner]:
+        """
+        Map each of the pool's instances to its runner.
+
+        :return: The pool's runners by their ``instance_id:<id>`` label. If two runners carry the same instance id,
+            an online one.
+        """
+        runners: Dict[str, GitHubActionsRunner] = {}
+        for runner in self.snapshot():
+            if runner.instance_id in runners and runner.status != "online":
+                continue
+            runners[runner.instance_id] = runner
+        return runners
+
+    def deregister_all(self) -> None:
+        """
+        Deregister every runner of the pool, offline ones included.
+
+        The runners are listed first, then deleted: a deletion while the organization's listing is paged through
+        shifts later runners onto pages already read, and they would be missed. A runner already gone (404), which
+        the pool's deregistration Lambda or another sweep deleted in the meantime, counts as deregistered.
+
+        :raises requests.HTTPError: If GitHub refuses a deletion for another reason.
+        """
+        for runner in self.snapshot():
+            LOG.info(
+                "Deregistering runner %s (%s), labeled %s",
+                runner.name,
+                runner.status,
+                self._label,
+            )
+            try:
+                self._gha.deregister_runner(runner)
+            except HTTPError as error:
+                if error.response is None or error.response.status_code != 404:
+                    raise
+                LOG.info("Runner %s was already deregistered.", runner.name)
+
+
 def ensure_runners(
     gha: GitHubActions,
     aws_region,
     autoscaling_client,
+    label: str,
     timeout_time=900,
     test_role_arn=None,
 ):
+    """
+    Wait until every instance of the pool's ASG is an online runner of the pool, then check its labels.
+
+    The ASG must have at least one instance. Each instance is matched among the pool's runners only.
+
+    :param gha: GitHub Actions client.
+    :param aws_region: AWS region of the ASG.
+    :param autoscaling_client: Autoscaling client, in that region.
+    :param label: The pool's label, ``installation_id:<id>``.
+    :param timeout_time: Seconds to wait for the runners.
+    :param test_role_arn: Optional role ARN to assume for the AWS calls.
+    :raises AssertionError: If the runners aren't online in time, or one lacks ``EXTRA_LABEL``.
+    """
+    pool = PoolRunners(gha, label)
     try:
         with timeout(timeout_time):
             while True:
                 try:
-                    runners = list(gha.find_runners_by_label("awesome"))
-                    LOG.info("Found %d runners", len(runners))
-                    assert len(runners) > 0
+                    # An online runner's instance is in the ASG. An offline one's may be long gone.
+                    seeds = [
+                        runner
+                        for runner in pool.snapshot()
+                        if runner.status == "online"
+                    ]
+                    LOG.info("Found %d online runners labeled %s", len(seeds), label)
+                    assert seeds, f"No online runner labeled {label}"
 
                     LOG.info(
                         "Using runner %s (%s) to seed autoscaling instance.",
-                        runners[0].name,
-                        runners[0].instance_id,
+                        seeds[0].name,
+                        seeds[0].instance_id,
                     )
                     asg_instance = ASGInstance(
-                        instance_id=runners[0].instance_id,
+                        instance_id=seeds[0].instance_id,
                         role_arn=test_role_arn,
                         region=aws_region,
                     )
@@ -351,25 +445,41 @@ def ensure_runners(
                         timeout=timeout_time,
                     )
 
-                    for instance in asg.instances:
+                    # The refresh may have replaced instances: list the pool's runners again.
+                    runners = pool.by_instance_id()
+                    instances = asg.instances
+                    assert instances, f"ASG {asg_instance.asg_name} has no instances"
+                    online = []
+                    for instance in instances:
                         LOG.info("Checking instance %s", instance.instance_id)
-                        runner = gha.find_runner_by_label(
-                            f"instance_id:{instance.instance_id}"
-                        )
-                        assert runner.status == "online"
+                        runner = runners.get(instance.instance_id)
+                        assert (
+                            runner
+                        ), f"Instance {instance.instance_id} has no runner labeled {label}"
+                        assert (
+                            runner.status == "online"
+                        ), f"Runner {runner.name} of instance {instance.instance_id} is {runner.status}"
+                        online.append(runner)
 
                     break
-                except AssertionError:
-                    LOG.info("No registered runners yet")
+                except AssertionError as error:
+                    LOG.info("The pool's runners aren't online yet: %s", error)
                     sleep(3)
     except TimeoutError:
         LOG.error("No registered runners after %d seconds.", timeout_time)
         assert False
 
+    # No test finds runners by the extra label any more, so check here that it reaches them.
+    for runner in online:
+        assert (
+            EXTRA_LABEL in runner.labels
+        ), f"Runner {runner.name} lacks the extra label {EXTRA_LABEL}: {runner.labels}"
+
 
 def assert_no_inspector_exclusion_tag(
     gha: GitHubActions,
     aws_region: str,
+    label: str,
     test_role_arn: Optional[str] = None,
 ) -> None:
     """
@@ -385,11 +495,12 @@ def assert_no_inspector_exclusion_tag(
 
     :param gha: GitHub Actions client used to find the registered runners.
     :param aws_region: AWS region the autoscaling group lives in.
+    :param label: The pool's label, ``installation_id:<id>``.
     :param test_role_arn: Optional role ARN to assume for the AWS calls.
     :raises AssertionError: If no runners are registered, or if any instance in the
         autoscaling group still carries the exclusion tag.
     """
-    runners = list(gha.find_runners_by_label("awesome"))
+    runners = list(gha.find_runners_by_label(label))
     assert (
         runners
     ), "No registered runners found to check for the Inspector exclusion tag."
@@ -966,7 +1077,7 @@ def log_record_metric_token_times(
 
 
 def assert_deregistration_token_deletes_runner(
-    boto3_session, key_arn: str, label: str = "awesome"
+    boto3_session, key_arn: str, label: str
 ) -> None:
     """
     Delete one of the pool's runners with a token minted as the deregistration Lambda mints it.
@@ -977,17 +1088,15 @@ def assert_deregistration_token_deletes_runner(
 
     :param boto3_session: Boto3 session for the test account, in the key's region.
     :param key_arn: The KMS key with the GitHub App's key.
-    :param label: A label of the pool's runners.
+    :param label: The pool's label, ``installation_id:<id>``: only its own runners may be deleted.
     :raises AssertionError: If there is no runner to delete, or the runner is still registered.
     """
     token = GitHubAppTokenSource(
         GH_APP_ID, KMSSigner(key_arn, session=boto3_session)
     ).installation_token(GITHUB_ORG_NAME, permissions=WRITE_RUNNERS_PERMISSIONS)
     gha = GitHubActions(GitHubAuth(token, GITHUB_ORG_NAME))
-    runner = next(
-        (runner for runner in gha.find_runners_by_label(label) if not runner.busy),
-        None,
-    )
+    pool = PoolRunners(gha, label)
+    runner = next((runner for runner in pool.snapshot() if not runner.busy), None)
     assert runner, f"No idle runner labeled {label} to delete."
     LOG.info(
         "Deleting runner %s with a token scoped to %s",
@@ -995,9 +1104,9 @@ def assert_deregistration_token_deletes_runner(
         WRITE_RUNNERS_PERMISSIONS,
     )
     gha.deregister_runner(runner)
-    assert (
-        gha.find_runner_by_label(f"instance_id:{runner.instance_id}") is None
-    ), f"Runner {runner.name} is still registered after its deletion."
+    assert runner.runner_id not in {
+        pool_runner.runner_id for pool_runner in pool.snapshot()
+    }, f"Runner {runner.name} ({runner.runner_id}) is still registered after its deletion."
 
 
 def invoke_deregistration_sweep(

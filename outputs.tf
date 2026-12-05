@@ -37,6 +37,14 @@ output "autoscaling_group_name" {
   value       = aws_autoscaling_group.actions-runner.name
 }
 
+output "installation_id" {
+  description = <<-EOT
+    The pool's unique id. Each of its runners has the label installation_id:<id>, which tells them from the runners
+    of other pools in the organization.
+  EOT
+  value       = random_uuid.installation-id.result
+}
+
 output "registration_token_secret_prefix" {
   description = <<-EOT
     Deprecated, to be removed in a major version. The name prefix of the runner registration-token secrets
