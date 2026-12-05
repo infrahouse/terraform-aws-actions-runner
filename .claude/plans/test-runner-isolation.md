@@ -141,3 +141,23 @@ failure deletes the pool's secrets and leaves another pool's alone.
 The mocked checks now list another pool's secret whose suffix starts with this pool's (`GH-reg-token-SFX2-…` beside
 `GH-reg-token-SFX-…`). The pass and each failure point, phase 1's apply included, delete this pool's secret and leave
 the other pool's. Against `074b151`'s bare-prefix match, 7 of those checks fail.
+
+## Merge of `main` after #123 (`83e3e9e`), and round 4
+
+Round 3 (`ad4fc8d`) was never reviewed. #123 merged first, so this branch merges `main` (no rebase) and asks for one
+review of both.
+
+1. **The conflict, `tests/test_module_migration.py`.** #123's SSM delivery checks stay, at the end of phase 2. Its
+   `finally` clean-up goes: it deleted secrets by the bare output prefix and deregistered every runner labeled
+   `awesome`. `MigrationStack.clean_up` does both for this pool only, on success and on failure. #123's `from-6.1.1`
+   case, its `role_name` era and its instance role checks merge as they are.
+2. **#123's lookups, scoped.** `PoolRegistrationChecks` (`tests/registration_delivery.py`) found a runner by
+   `instance_id:<id>` across the organization, to wait for a resumed warm instance's runner and to list the warm
+   pool's. It now takes the pool's `PoolRunners` instead of the organization's client, and looks the instance up among
+   them. `test_module` and the migration test pass `PoolRunners(gha, label)`.
+3. **Round 2's finding against 6.1.1.** Phase 1 of `from-6.1.1` applies 6.1.1, which still makes a
+   `GH-reg-token-<suffix>-<instance id>` secret for each runner (its registration Lambda), with `reg_token_suffix` at
+   the same address. So the clean-up's state read finds the prefix, and `<prefix>-*` is deleted, as for 4.4.1.
+4. **Local runs, on the merge's head.** `from-6.1.1`, the case #123 added and the one whose phase 1 makes secrets
+   under the SSM era's tests: the success path, and a forced failure in phase 1 before the test reads its outputs. The
+   code between the phases is unchanged by the merge, so it gets no forced failure of its own.

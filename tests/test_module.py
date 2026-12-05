@@ -227,7 +227,7 @@ def test_module(
                 aws_region,
                 asg_name,
                 tf_output["registration_token_secret_prefix"]["value"],
-                gha,
+                PoolRunners(gha, label),
             )
             registration_checks.assert_no_token_secrets()
             in_service = registration_checks.in_service_instance_ids

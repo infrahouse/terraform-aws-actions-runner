@@ -1026,7 +1026,7 @@ def test_module_migration(
                 aws_region,
                 asg_name,
                 migrated_output["registration_token_secret_prefix"]["value"],
-                gha,
+                PoolRunners(gha, label),
             )
             for instance_id in new_instance_ids:
                 registration_checks.assert_deliveries(instance_id, (1, 1))
