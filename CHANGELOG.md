@@ -2,6 +2,71 @@
 
 All notable changes to this project will be documented in this file.
 
+## [7.0.0] - 2026-12-05
+
+### Bug Fixes
+
+- A failed phase-1 apply's runners are deregistered too
+- Look up and sweep only the pool's runners, listed first
+- The migration test reads the pool's id from the state, and one clean-up owns its destroy
+- The migration clean-up takes the token secrets' prefix from the state too
+- The migration clean-up deletes only <prefix>-* secrets
+- Require infrahouse-core 1.5.1, whose SSM commands run under sh (SEC-46)
+- The Lambda may describe ASG instances (SEC-46)
+- Every failure abandons; a rejected CONTINUE too (SEC-46)
+- The SSM delivery fits the hook's and the Lambda's deadlines (SEC-46)
+- No SDK debug log carries the ciphertext (SEC-46)
+- The registration Lambda's role loses ec2:CreateTags and DescribeTags (SEC-46)
+- A token that isn't a non-empty string abandons (SEC-46)
+- The delivery honours its deadlines, the instance's wait included (SEC-46)
+- Lifecycle calls scoped to the event's token, on a bounded client (SEC-46)
+- The instance's wait counts from the lifecycle event's time (SEC-46)
+- CONTINUE when GitHub lists the runner after a failure (SEC-46)
+- Keep time for the Lambda's own work in the budget (SEC-46)
+- #123's registration checks look runners up among the pool's
+
+### Documentation
+
+- Isolate the integration tests' runners by pool
+- The review of d6fb3df and its decisions
+- SEC-46 slice 3, PR 4: the registration token over SSM
+- The registration token goes over SSM; Upgrading note (SEC-46)
+- Infrahouse-core 1.5.1 after the first integration run (SEC-46)
+- The registration Lambda's DescribeAutoScalingInstances (SEC-46)
+- The review of a082d95 and its decisions (SEC-46)
+- The review of e5190c8 and the enforced time budget (SEC-46)
+- Pools on InfraHouse's Puppet code need puppet-code 0.1.0-1build339 (SEC-46)
+- Puppet-code#309 is the 600 s wait, released as 0.1.0-1build339 (SEC-46)
+- The review of 03556d9 and round 4 (SEC-46)
+- The review of da47186 and round 5 (SEC-46)
+- The review of 22b8ddd and round 6 (SEC-46)
+
+### Features
+
+- Installation_id, the pool's runner label
+- Deliver the registration token over SSM (SEC-46)
+
+### Styling
+
+- RegistrationHook's pylint exemptions
+
+### Testing
+
+- Touch only the pool's own runners; destroy a migration stack that fails early
+- The migration test's failure path deregisters the old pool's runners
+- Unit tests for the token delivery over SSM (SEC-46)
+- Integration checks of the SSM delivery (SEC-46)
+
+### Build
+
+- Infrahouse-core >= 1.5.1 in all three Lambdas (SEC-46)
+- Require infrahouse-core 1.10 (SEC-46)
+
+### Security
+
+- The instance role loses the registration-token secrets (SEC-46)
+- No caller grant gives the instance role the token secrets (SEC-46)
+
 ## [6.1.1] - 2026-11-29
 
 ### Miscellaneous Tasks
