@@ -1,4 +1,5 @@
-infrahouse-core ~= 1.4
+# 1.5.1, as in all three Lambdas: the release with the SSM delivery's fix (infrahouse/infrahouse-core#164).
+infrahouse-core ~= 1.5, >= 1.5.1
 
 # Security floor for a transitive dependency (pulled in via infrahouse-core ->
 # PyGithub -> PyJWT). cryptography wheels < 48.0.1 statically link a vulnerable

@@ -22,10 +22,12 @@ data "aws_iam_policy_document" "runner_registration_permissions" {
     ]
   }
   statement {
-    # Describe actions require "*" resource
+    # Describe actions require "*" resource. DescribeAutoScalingInstances reads the instance's lifecycle state
+    # again after the key request, before the token is delivered (SEC-46). DescribeInstances reads an instance's
+    # state and tags; the Lambda tags nothing.
     actions = [
+      "autoscaling:DescribeAutoScalingInstances",
       "ec2:DescribeInstances",
-      "ec2:DescribeTags",
       "ssm:GetCommandInvocation",
     ]
     resources = ["*"]
@@ -49,14 +51,6 @@ data "aws_iam_policy_document" "runner_registration_permissions" {
     ]
     resources = [
       "arn:aws:ssm:${data.aws_region.current.name}::document/AWS-RunShellScript",
-    ]
-  }
-  statement {
-    actions = [
-      "ec2:CreateTags",
-    ]
-    resources = [
-      "arn:aws:ec2:*:${data.aws_caller_identity.current.account_id}:instance/*"
     ]
   }
   # The GitHub credential: read the token or PEM secret, or sign with the KMS key, never both (SEC-46).
@@ -84,12 +78,12 @@ data "aws_iam_policy_document" "runner_registration_permissions" {
       }
     }
   }
+  # The Lambda creates no registration-token secret (SEC-46): it delivers the token over SSM. It deletes
+  # the secret an earlier version of the module left for an instance that comes back from the warm pool.
   statement {
     actions = [
-      "secretsmanager:CreateSecret",
       "secretsmanager:DeleteSecret",
       "secretsmanager:DescribeSecret",
-      "secretsmanager:PutSecretValue",
     ]
     resources = [
       join(

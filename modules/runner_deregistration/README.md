@@ -4,7 +4,7 @@
 
 This module manages the **deregistration and cleanup** of GitHub Actions self-hosted runners 
 when EC2 instances are terminated. It ensures that runners are properly removed from GitHub 
-and that associated resources (like registration tokens in Secrets Manager) are cleaned up.
+and that associated resources (a registration-token secret an earlier module version left) are cleaned up.
 
 ## What It Does
 
@@ -13,7 +13,9 @@ The module deploys a Lambda function that handles runner deregistration in **two
 ### Phase 1: **Lifecycle Hook** (Immediate, during instance termination)
 When an EC2 instance is terminating or entering the warm pool:
 - Receives ASG lifecycle hook event (`EC2 Instance-terminate Lifecycle Action`)
-- **Deletes the registration token** from Secrets Manager (prevents the instance from re-registering)
+- **Deletes a leftover registration-token secret**, if a module version before the SSM delivery left one for the
+  instance. The registration Lambda now delivers the token over SSM and creates no secret; this safety net goes in a
+  major release
 - **Stops the actions-runner service** on the instance via SSM command
 - Completes the lifecycle action to allow ASG to continue termination
 - **Does NOT deregister from GitHub** (keeps the lifecycle hook fast and reliable)
@@ -36,7 +38,7 @@ This **two-phase architecture** separates time-sensitive operations from potenti
 Instance Termination Event
   ↓
 Lifecycle Hook (seconds)
-  ├─ Delete registration token  ✓ Fast, reliable
+  ├─ Delete leftover token secret ✓ Fast, idempotent
   ├─ Stop runner service        ✓ Fast, reliable
   └─ Complete lifecycle action  ✓ Instance continues termination
 
@@ -64,7 +66,7 @@ reasonable cleanup SLA.
 ### VPC Configuration
 The Lambda **must run in VPC subnets with NAT Gateway** or VPC Endpoints because it needs to:
 - Call SSM to stop the actions-runner service
-- Call Secrets Manager for the GitHub credential (or KMS, to sign as the GitHub App) and token cleanup
+- Call Secrets Manager for the GitHub credential (or KMS, to sign as the GitHub App) and leftover token-secret cleanup
 - Call EC2 APIs to check instance states
 - Call AutoScaling APIs to complete lifecycle actions
 - Call GitHub APIs to deregister runners
@@ -77,7 +79,7 @@ The Lambda requires extensive AWS permissions:
 - **EC2:** `DescribeInstances`, `DescribeTags`
 - **SSM:** `SendCommand`, `GetCommandInvocation`
 - **Secrets Manager:** `GetSecretValue` (the GitHub token or App key, not with `kms`), `DeleteSecret`,
-  `DescribeSecret` (registration tokens)
+  `DescribeSecret` (leftover registration-token secrets)
 - **KMS:** with `github_credentials.type = "kms"`, `kms:Sign` on the key only, with
   `kms:SigningAlgorithm = RSASSA_PKCS1_V1_5_SHA_256`
 
@@ -171,7 +173,7 @@ module "deregistration" {
 | `github_credentials` | GitHub token or App key secret, or App key in KMS | `object({type, arn})` | - | yes |
 | `github_app_id` | GitHub App ID | `string` | - | yes |
 | `installation_id` | Unique identifier for runners | `string` | - | yes |
-| `registration_token_secret_prefix` | Prefix for registration token secrets | `string` | - | yes |
+| `registration_token_secret_prefix` | Deprecated: prefix of leftover registration-token secrets | `string` | - | yes |
 | `security_group_ids` | Security groups for Lambda (VPC) | `list(string)` | - | yes |
 | `subnet_ids` | Subnets for Lambda (must have NAT) | `list(string)` | - | yes |
 | `cloudwatch_log_group_retention` | CloudWatch log retention days | `number` | 365 | no |
@@ -192,7 +194,7 @@ module "deregistration" {
 ### Lambda Lifecycle Hook Handler
 When processing lifecycle hook events:
 1. Detects `LifecycleHookName == "deregistration"`
-2. **Deletes the registration token** from Secrets Manager (prevents re-registration)
+2. **Deletes a leftover registration-token secret**, if an earlier module version left one
 3. Checks instance lifecycle state for warm pool (`Warmed:Terminating:Wait`)
    - If terminating FROM warm pool → Skip service stop, complete lifecycle hook immediately
 4. Sends SSM command to stop actions-runner service

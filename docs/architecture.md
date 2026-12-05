@@ -27,9 +27,20 @@ Triggered by ASG lifecycle hook when an instance launches:
 
 1. Gets a GitHub token: a classic token from Secrets Manager, or a GitHub App installation token, signed with the
    App's key through `kms:Sign` or with the key from Secrets Manager
-2. Generates a runner registration token
-3. Stores token in Secrets Manager for the instance to retrieve
-4. Completes the lifecycle hook
+2. If GitHub lists the instance's runner already (it came back from the warm pool), completes the lifecycle hook and
+   stops there
+3. Extends the hook's heartbeat, and asks the instance over SSM for a key: the instance makes one in a ramfs at
+   `/run/gha-registration` and replies with its public key and its identity document signed by AWS. The request waits
+   up to 180 seconds for the instance's SSM agent
+4. Verifies the signature against AWS's certificate for the region, and that the document names the instance, the
+   account and the region; extends the hook's heartbeat
+5. Checks that the instance is still `Pending:Wait` or `Warmed:Pending:Wait` and that GitHub still doesn't list its
+   runner
+6. Generates a runner registration token, encrypts it to the instance's key (RSA-OAEP, SHA-256) and writes the
+   ciphertext to the instance over SSM. The token is never in a secret, an SSM parameter or a log
+7. Completes the lifecycle hook, with `ABANDON` if any step failed. Each call to Auto Scaling or GitHub gets at most
+   10 seconds, and before step 6 the function checks that the delivery and completing the hook still fit before its
+   own timeout and the hook's, and that the token lands within the instance's 600-second wait for it
 
 #### 2. Deregistration Lambda (`runner_deregistration`)
 
@@ -37,7 +48,7 @@ Triggered by ASG lifecycle hook when an instance terminates:
 
 1. Sends SSM command to gracefully stop the runner service
 2. Deregisters the runner from GitHub
-3. Cleans up the registration token from Secrets Manager
+3. Deletes the instance's registration-token secret, if a module version before the SSM delivery left one
 4. Completes the lifecycle hook
 
 Also runs on a schedule to clean up orphaned runners.
@@ -80,18 +91,19 @@ The warm pool keeps instances in a hibernated state:
 3. registration lifecycle hook fires
          │
          ▼
-4. Registration Lambda:
-   - Gets GitHub token/App credentials
-   - Creates runner registration token
-   - Stores token in Secrets Manager
+4. Registration Lambda, over SSM:
+   - Has the instance make a key in a ramfs, and verifies
+     its identity document signed by AWS
+   - Creates a runner registration token, encrypted to that key
    - Completes hook
          │
          ▼
 5. Instance cloud-init runs:
    - Installs packages
    - Runs Puppet (if configured)
-   - Retrieves registration token
-   - Registers runner with GitHub
+   - Decrypts the registration token in memory
+   - Registers runner with GitHub, then deletes the key
+     and the ciphertext and leaves a marker
    - Starts runner service
          │
          ▼
@@ -124,7 +136,7 @@ The warm pool keeps instances in a hibernated state:
    - Sends SSM command: stop runner service
    - Waits for running job to complete
    - Deregisters runner from GitHub
-   - Deletes registration token
+   - Deletes a leftover registration-token secret, if any
    - Completes hook
          │
          ▼
@@ -180,15 +192,18 @@ job starts, and `gha_postrun.sh` turns it off when the job ends. The refresh set
 Runners have minimal IAM permissions:
 
 - SSM for command execution
-- Secrets Manager read for registration token only
-- CloudWatch for metrics
+- Scale-in protection, health and lifecycle actions on the pool's own ASG
+- No Secrets Manager access: any job on a runner can use the instance role, so the registration token reaches the
+  instance over SSM, encrypted to a key only that instance holds, and never through the role. An explicit Deny on the
+  pool's registration-token secrets holds even if `extra_instance_profile_permissions` or `extra_policies` grant them
 
 ### Lambda Permissions
 
 Each Lambda has scoped permissions:
 
-- Registration: Secrets Manager write, GitHub API
-- Deregistration: SSM commands, Secrets Manager delete, GitHub API
+- Registration: SSM commands on the pool's instances, lifecycle actions, GitHub API, and Secrets Manager delete of
+  leftover registration-token secrets
+- Deregistration: SSM commands, Secrets Manager delete of leftover registration-token secrets, GitHub API
 - Record Metric: GitHub API read, CloudWatch put metric
 
 Each reads the GitHub credential from its secret, or, with `github_app_kms_key_arn`, may only call `kms:Sign` on the

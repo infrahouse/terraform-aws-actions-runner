@@ -89,10 +89,12 @@ def lambda_handler(event, context):
         regular scale-in / ASG termination, or a warm-pool trim).
         """
         instance_id = event["detail"]["EC2InstanceId"]
-        # Safety-net cleanup of the registration token secret. Puppet deletes
-        # it right after register (fast path); this call is idempotent and
-        # covers the case where Puppet never converged (crash during bootstrap,
-        # instance killed before agent run, etc).
+        # Safety-net cleanup of the registration token secret. Since SEC-46 the
+        # registration Lambda delivers the token over SSM and creates no secret;
+        # module versions before that did, and the instance deleted it after it
+        # registered. This call is idempotent and covers an instance launched
+        # before the upgrade that never registered (crash during bootstrap,
+        # instance killed before the Puppet run, etc). It goes in 7.0.0.
         gha.ensure_registration_token(
             f"{environ['REGISTRATION_TOKEN_SECRET_PREFIX']}-{instance_id}",
             present=False,

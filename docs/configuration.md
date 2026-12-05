@@ -45,7 +45,7 @@ compatibility; the token is then used. See [Authentication](authentication.md).
 | `autoscaling_step` | number | `1` | Instances to add/remove per scaling action. |
 | `autoscaling_scaleout_evaluation_period` | number | `60` | Seconds to evaluate before scaling out. |
 | `max_instance_lifetime_days` | number | `30` | Max days before instance recycling. 0 to disable. |
-| `allowed_drain_time` | number | `900` | Seconds to wait for jobs before termination. Max 900. |
+| `allowed_drain_time` | number | `900` | Timeout of the registration and deregistration Lambdas, in seconds. Max 900. The registration token's SSM delivery needs 430 or more. |
 
 ### Warm Pool
 
@@ -164,7 +164,7 @@ See [Architecture → IAM role naming](architecture.md#iam-role-naming).
 |--------|-------------|
 | `autoscaling_group_name` | ASG name for monitoring queries |
 | `deregistration_log_group` | CloudWatch log group for deregistration Lambda |
-| `registration_token_secret_prefix` | Prefix for runner registration secrets |
+| `registration_token_secret_prefix` | Deprecated: prefix of the registration-token secrets that earlier versions created; this version delivers the token over SSM |
 | `runner_role_arn` | IAM role ARN for runner instances |
 | `runner_role_name` | Instance role name, `actions-runner-instance-<pool>` |
 | `lambda_role_name_prefix` | Name prefix of the pool's Lambda roles, `actions-runner-lambda-<pool>-` |

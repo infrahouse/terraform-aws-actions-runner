@@ -40,6 +40,7 @@ from tests.conftest import (
     GH_APP_ID,
     RECORD_METRIC_ERROR_RATE_PERIOD,
 )
+from tests.registration_delivery import PoolRegistrationChecks
 
 
 @pytest.mark.parametrize("aws_provider_version", ["~> 6.0"], ids=["aws-6"])
@@ -218,6 +219,25 @@ def test_module(
                 test_role_arn=test_role_arn,
             )
 
+            # SEC-46, slice 3: each runner got its registration token over SSM, in one key request and one
+            # delivery, and kept only the marker. No registration-token secret was created, and the instance
+            # role, which any job can use, can't read or delete one.
+            registration_checks = PoolRegistrationChecks(
+                boto3_session,
+                aws_region,
+                asg_name,
+                tf_output["registration_token_secret_prefix"]["value"],
+                gha,
+            )
+            registration_checks.assert_no_token_secrets()
+            in_service = registration_checks.in_service_instance_ids
+            for instance_id in in_service:
+                registration_checks.assert_deliveries(instance_id, (1, 1))
+            registration_checks.assert_delivery_cleaned_up(in_service)
+            registration_checks.assert_instance_role_denies_token_secrets(
+                tf_output["runner_role_arn"]["value"]
+            )
+
             # runner_registration and record_metric fire naturally while the ASG
             # comes up (launch lifecycle hook and 1-minute schedule, respectively).
             # runner_deregistration's OOM-prone path is the _clean_runners sweep
@@ -261,6 +281,11 @@ def test_module(
                 record_metric_lambda_name,
             ):
                 assert_lambda_memory_within_limit(cloudwatch_client, lambda_name)
+
+            # SEC-46, slice 3: a warm-pool instance registers before it hibernates, and comes back into service
+            # with the same runner and no second delivery. Before the kms step below, which deletes a runner.
+            registration_checks.assert_warm_pool_runner_resumes()
+            registration_checks.assert_no_token_secrets()
 
             if secret_type == "kms":
                 # The deregistration Lambda deletes a runner only when its instance is gone,

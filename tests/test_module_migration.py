@@ -10,9 +10,12 @@ Test upgrades from earlier releases to the current version.
 - From 5.0.0, the last release with ``role_name`` (issue #111): the instance role
   ``actions-runner-instance-<role_name>`` is replaced with ``actions-runner-instance-<pool>``, and
   the runners must roll for the same reason.
+- From 6.1.1, the last release that puts the registration token in a secret (SEC-46, slice 3): the
+  instance role keeps its name and loses its Secrets Manager grants, and the runners roll onto the
+  SSM delivery. The replaced runners must register, and no registration-token secret may be left.
 
-Both releases take ``role_name``, so phase 1 sets it, as callers who run more than one pool do.
-Phase 2 doesn't: the current version has no such input.
+4.4.1 and 5.0.0 take ``role_name``, so phase 1 sets it for them, as callers who run more than one
+pool do. Phase 2 doesn't: the current version has no such input.
 
 Each upgrade is applied to a settled pool while every runner in service is protected from
 scale-in, as the runner that runs a CD job is (``gha_prerun.sh``). The protection is lifted after
@@ -49,6 +52,7 @@ from tests.conftest import (
     get_tmp_token,
     GH_APP_ID,
 )
+from tests.registration_delivery import PoolRegistrationChecks
 
 # How long after the upgrade's apply the runners stay protected from scale-in at most: the rest
 # of the CD job that ran the apply, which can outlast the refresh. Long enough for a refresh that
@@ -596,6 +600,7 @@ def write_main_tf(
         ),
         pytest.param("4.4.1", id="from-4.4.1"),
         pytest.param("5.0.0", id="from-5.0.0"),
+        pytest.param("6.1.1", id="from-6.1.1"),
     ],
 )
 @pytest.mark.parametrize("aws_provider_version", ["~> 6.0"], ids=["aws-6"])
@@ -621,8 +626,8 @@ def test_module_migration(
     """
     Test the upgrade from ``from_version`` to the current version.
 
-    1. Deploy ``from_version`` with a ``role_name`` that starts with ``actions-runner-``, read
-       the pool's id from the state, and verify each runner in service carries its label
+    1. Deploy ``from_version``, before 6.0.0 with a ``role_name`` that starts with ``actions-runner-``,
+       read the pool's id from the state, and verify each runner in service carries its label
        ``installation_id:<id>``
     2. Verify the deregistration log group exists and write a test message to it
     3. Wait for the pool to settle, then protect every runner in service from scale-in, as
@@ -640,8 +645,13 @@ def test_module_migration(
        the old role hold credentials of a deleted role
     9. Verify the instance role AWS reports is ``actions-runner-instance-<pool>`` and the
        Lambda roles carry the same ``<pool>``, the one the pool had before the upgrade
-    10. Verify the instance profile from step 1 is the same profile and now holds the new role
+    10. Verify the instance profile from step 1 is the same profile, and holds the new role (before
+        6.0.0) or the same one (from 6.0.0 on)
+    11. Verify the replaced runners got their token over SSM and kept only the marker, no
+        registration-token secret is left, and the instance role can't read or delete one (SEC-46)
     """
+    # Releases before 6.0.0 take role_name, and the upgrade replaces their instance role.
+    role_name_era = int(from_version.split(".")[0]) < 6
     subnet_public_ids = service_network["subnet_public_ids"]["value"]
     subnet_private_ids = service_network["subnet_private_ids"]["value"]
 
@@ -724,7 +734,11 @@ def test_module_migration(
         terraform_module_dir,
         source="registry.infrahouse.com/infrahouse/actions-runner/aws",
         version=from_version,
-        role_name=f"actions-runner-{ubuntu_codename}-{token_hex(3)}",
+        role_name=(
+            f"actions-runner-{ubuntu_codename}-{token_hex(3)}"
+            if role_name_era
+            else None
+        ),
     )
     LOG.info("Generated main.tf for %s from registry", from_version)
 
@@ -985,9 +999,15 @@ def test_module_migration(
                 new_instance_profile["InstanceProfileName"],
                 new_instance_profile["InstanceProfileId"],
             )
-            assert (
-                new_role_name != old_role_name
-            ), f"The upgrade from {from_version} kept the instance role {old_role_name}"
+            if role_name_era:
+                assert (
+                    new_role_name != old_role_name
+                ), f"The upgrade from {from_version} kept the instance role {old_role_name}"
+            else:
+                assert new_role_name == old_role_name, (
+                    f"The upgrade from {from_version} replaced the instance role "
+                    f"{old_role_name} with {new_role_name}"
+                )
             assert (
                 new_instance_profile["InstanceProfileId"]
                 == old_instance_profile["InstanceProfileId"]
@@ -998,6 +1018,21 @@ def test_module_migration(
             assert [role["RoleName"] for role in new_instance_profile["Roles"]] == [
                 new_role_name
             ], f"Instance profile {new_instance_profile['Arn']} holds {new_instance_profile['Roles']}"
+
+            # SEC-46, slice 3: the runners that replaced the old ones got their token over SSM. The
+            # deregistration Lambda deleted the secrets of the runners the refresh terminated.
+            registration_checks = PoolRegistrationChecks(
+                boto3_session,
+                aws_region,
+                asg_name,
+                migrated_output["registration_token_secret_prefix"]["value"],
+                gha,
+            )
+            for instance_id in new_instance_ids:
+                registration_checks.assert_deliveries(instance_id, (1, 1))
+            registration_checks.assert_delivery_cleaned_up(new_instance_ids)
+            registration_checks.assert_no_token_secrets()
+            registration_checks.assert_instance_role_denies_token_secrets(new_role_arn)
     except BaseException as error:
         if not keep_after:
             LOG.error("The test failed: cleaning up %s's stack.", from_version)

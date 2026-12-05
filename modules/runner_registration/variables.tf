@@ -68,7 +68,11 @@ variable "python_version" {
 }
 
 variable "registration_token_secret_prefix" {
-  description = "Secret name prefix that will store a registration token"
+  description = <<-EOT
+    Deprecated, to be removed in a major version. The name prefix of the registration-token secrets that
+    earlier versions of the module created. The Lambda deletes the leftover secret of an instance that comes
+    back from the warm pool.
+  EOT
   type        = string
 }
 

@@ -46,7 +46,11 @@ output "installation_id" {
 }
 
 output "registration_token_secret_prefix" {
-  description = "The prefix used for storing GitHub Actions runner registration token secrets in AWS Secrets Manager"
+  description = <<-EOT
+    Deprecated, to be removed in a major version. The name prefix of the runner registration-token secrets
+    in AWS Secrets Manager that earlier versions of the module created. This version delivers the token over
+    SSM and creates no secret; its Lambdas only delete secrets left over from before the upgrade.
+  EOT
   value       = local.registration_token_secret_prefix
 }
 
