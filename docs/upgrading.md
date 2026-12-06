@@ -4,6 +4,25 @@ What each release that needs your attention changes, and what to do about it, ne
 [Changelog](changelog.md) lists every change from 3.1.0 on; [Earlier releases](#earlier-releases) covers the notes from
 before it.
 
+## Upgrading past 7.0.0 (the host that applies needs the Lambdas' Python)
+
+7.0.0 packaged the three Lambdas with terraform-aws-lambda-monitored 2.2.1, which installed their dependencies
+with whatever `python3` ran `terraform apply`. When that was a newer Python than the Lambdas' runtime
+(`python_version`, default `python3.12`), dependencies that only older Pythons need were left out. With Python 3.13,
+`typing-extensions`, which PyGithub requires below 3.13, was missing, and all three Lambdas failed at import:
+`No module named 'typing_extensions'` (terraform-aws-lambda-monitored#43). New runners then can't register.
+
+The next release uses lambda-monitored 2.2.2, which installs the dependencies with a Python of the Lambdas' version,
+or fails the apply before it changes a Lambda.
+
+- **The host that runs `terraform apply` needs a standard CPython of `python_version`, with pip,** as `python3` or
+  `python3.12` (for the default) on `PATH`: `python3.12 -m pip --version` must work. A CI job that sets up a newer
+  Python, for example `actions/setup-python` with 3.13, still works if `python3.12` is also on `PATH`; on Ubuntu 24.04
+  that's the system Python with `python3-pip`. Other ways: `uv python install 3.12`, or `brew install python@3.12`.
+- Without it, the apply fails at the packaging step, with a message naming the Pythons it found. Nothing is changed.
+- Every Lambda is repackaged on the next apply. If 7.0.0 was applied from a newer Python, this apply fixes the
+  broken Lambdas.
+
 ## Upgrading past 6.1.1 (registration token over SSM)
 
 Up to 6.1.1, the registration Lambda put each new runner's registration token in a Secrets Manager secret,
