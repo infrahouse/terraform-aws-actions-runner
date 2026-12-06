@@ -175,7 +175,7 @@ See [Architecture → IAM role naming](architecture.md#iam-role-naming).
 ```hcl
 module "actions-runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "7.0.0"
+  version = "7.0.1"
 
   # Required
   environment             = "production"
