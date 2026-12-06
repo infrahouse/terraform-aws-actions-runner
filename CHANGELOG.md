@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [7.0.1] - 2026-12-06
+
+### Bug Fixes
+
+- Package the Lambdas with lambda-monitored 2.2.2
+
+### Documentation
+
+- Name 7.0.1 in the upgrading note and drop stale lambda-monitored versions
+
+### Testing
+
+- Package the integration test's Lambdas for the default python3.12
+
 ## [7.0.0] - 2026-12-05
 
 ### Bug Fixes
