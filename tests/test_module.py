@@ -4,7 +4,6 @@ import os
 import platform
 import re
 import subprocess
-import sys
 from dataclasses import dataclass
 from os import path as osp, remove
 from pathlib import Path
@@ -112,6 +111,9 @@ def test_module(
                 }}
                 """))
 
+    # The Lambdas run on the module's default runtime, not on the Python running the tests. CI sets
+    # up Python 3.13, as the aws-control CDs do, so the apply packages python3.12 Lambdas from a
+    # 3.13 host: lambda-monitored must install their dependencies with a CPython 3.12 (lambda-monitored#43).
     with open(osp.join(terraform_module_dir, "terraform.tfvars"), "w") as fp:
         asg_max_size = 2
         fp.write(dedent(f"""
@@ -122,7 +124,7 @@ def test_module(
                     subnet_ids         = {json.dumps(subnet_public_ids)}
                     lambda_subnet_ids  = {json.dumps(subnet_private_ids)}
                     architecture       = "{platform.machine()}"
-                    python_version     = "python{sys.version_info.major}.{sys.version_info.minor}"
+                    python_version     = "{DEFAULT_PYTHON_VERSION}"
                     asg_max_size = {asg_max_size}
                     """))
         if test_role_arn:
