@@ -218,7 +218,7 @@ When processing scheduled events:
 
 ## Migration Notes
 
-This module uses `terraform-aws-lambda-monitored` (v1.0.4) which provides:
+This module uses `terraform-aws-lambda-monitored`, at the version pinned in `main.tf`, which provides:
 - Automated Lambda code packaging and deployment
 - Built-in CloudWatch alarms and SNS notifications
 - Configurable error rate thresholds
