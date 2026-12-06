@@ -126,7 +126,7 @@ If you receive an error alert:
 
 | Name | Source | Version |
 |------|--------|---------|
-| <a name="module_lambda_monitored"></a> [lambda\_monitored](#module\_lambda\_monitored) | registry.infrahouse.com/infrahouse/lambda-monitored/aws | 2.2.1 |
+| <a name="module_lambda_monitored"></a> [lambda\_monitored](#module\_lambda\_monitored) | registry.infrahouse.com/infrahouse/lambda-monitored/aws | 2.2.2 |
 
 ## Resources
 
