@@ -252,10 +252,17 @@ resource "aws_autoscaling_group" "actions-runner" {
   }
 
   # A runnerd host registers its own runners: it has neither launch hook.
+  # One attribute a line: tests/test_lambdas.py reads the registration hook's heartbeat_timeout after its name.
   dynamic "initial_lifecycle_hook" {
     for_each = var.enable_runnerd ? [] : [
-      { name = local.registration_hookname, heartbeat_timeout = 300 },
-      { name = local.bootstrap_hookname, heartbeat_timeout = 1200 },
+      {
+        name              = local.registration_hookname
+        heartbeat_timeout = 300
+      },
+      {
+        name              = local.bootstrap_hookname
+        heartbeat_timeout = 1200
+      },
     ]
     content {
       lifecycle_transition = "autoscaling:EC2_INSTANCE_LAUNCHING"
