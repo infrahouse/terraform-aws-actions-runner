@@ -1,5 +1,8 @@
 pytest-infrahouse ~= 0.24, >= 0.24.1
 infrahouse-core ~= 1.10
+# 1.42.48 is the first whose EC2 model has CpuOptions.NestedVirtualization: older ones drop it from DescribeInstances,
+# and test_runnerd_mode reads it there (SEC-95).
+boto3 ~= 1.42, >= 1.42.48
 
 # Documentation dependencies
 diagrams ~= 0.25

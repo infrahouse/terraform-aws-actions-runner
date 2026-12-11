@@ -1070,16 +1070,23 @@ def test_runnerd_instance_type_checked_at_plan(
     assert not types.has_feature(
         without
     ), f"{without} has nested virtualization in {aws_region}: pick another type for this test"
+    # One slot of 1 vCPU and 1 GiB fits every type here, t3a.large included: a case about the feature fails on it alone.
+    small_slot = {"slots": 1, "slot_vcpus": 1, "slot_memory_gb": 1}
+    # The most vCPUs a slot can have on every supported type.
+    fewest_vcpus = min(
+        types.describe(instance_type)["VCpuInfo"]["DefaultVCpus"]
+        for instance_type in supported
+    )
 
     arguments, expected_errors = {
         "type-without-nested-virtualization": (
-            {"instance_type": without},
+            {"instance_type": without, "runnerd": small_slot},
             [RUNNERD_NESTED_VIRTUALIZATION_ERROR, without],
         ),
         "extra-type-without-nested-virtualization": (
             {
                 "instance_type": host_type,
-                "runnerd": {"slots": 1, "extra_instance_types": [without]},
+                "runnerd": {**small_slot, "extra_instance_types": [without]},
             },
             [RUNNERD_NESTED_VIRTUALIZATION_ERROR, without],
         ),
@@ -1103,12 +1110,13 @@ def test_runnerd_instance_type_checked_at_plan(
             },
             [RUNNERD_SLOTS_FIT_ERROR, host_type],
         ),
+        # As many vCPUs as the smallest type has fits: the limit is inclusive.
         "fits": (
             {
                 "instance_type": host_type,
                 "runnerd": {
                     "slots": 1,
-                    "slot_vcpus": host_vcpus,
+                    "slot_vcpus": fewest_vcpus,
                     "slot_memory_gb": 1,
                     "extra_instance_types": supported[1:],
                 },
