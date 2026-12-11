@@ -39,7 +39,9 @@ variable "github_app_kms_key_arn" {
 }
 
 variable "github_app_id" {
-  description = "ID of the GitHub App, from its settings page. The App needs the organization's Self-hosted runners permission."
+  description = <<-EOT
+    ID of the GitHub App, from its settings page. The App needs the organization's Self-hosted runners permission.
+  EOT
   type        = number
 }
 

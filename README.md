@@ -515,8 +515,9 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 
 Each is a complete root module, and the test suite runs `terraform init` and `terraform validate` on each against
 this checkout. They are based on [test_data/actions-runner](test_data/actions-runner) and
-[test_data/runnerd](test_data/runnerd), the root modules the integration tests deploy. The [Examples](https://infrahouse.github.io/terraform-aws-actions-runner/examples/) page has more
-patterns: spot instances, warm pool sizing, several pools in one account and alarm fan-out.
+[test_data/runnerd](test_data/runnerd), the root modules the integration tests deploy. The
+[Examples](https://infrahouse.github.io/terraform-aws-actions-runner/examples/) page has more patterns: spot instances,
+warm pool sizing, several pools in one account and alarm fan-out.
 
 ## Contributing
 

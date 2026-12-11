@@ -83,10 +83,11 @@ anything but its default: `asg_min_size`, `asg_max_size`, `on_demand_base_capaci
 `extra_instance_profile_permissions` (see [The host's role](#the-hosts-role)), and an `extra_repos` entry with
 `authFrom`, whose credentials cloud-init would read from a secret.
 
-The inputs both modes read keep their meaning: `environment`, `subnet_ids`, `extra_labels`, `max_instance_lifetime_days`,
-`root_volume_size`, the `puppet_*` inputs, `packages`, `extra_files`, `extra_repos`, `post_runcmd`, `gzip_userdata`,
-`alarm_emails`, `alarm_topic_arns`, `tags`, and `python_version`, `architecture`, `cloudwatch_log_group_retention` and
-`error_rate_threshold` for record_metric. `ubuntu_codename` goes to cloud-init only: no image is looked up.
+The inputs both modes read keep their meaning: `environment`, `subnet_ids`, `extra_labels`,
+`max_instance_lifetime_days`, `root_volume_size`, the `puppet_*` inputs, `packages`, `extra_files`, `extra_repos`,
+`post_runcmd`, `gzip_userdata`, `alarm_emails`, `alarm_topic_arns`, `tags`, and `python_version`, `architecture`,
+`cloudwatch_log_group_retention` and `error_rate_threshold` for record_metric. `ubuntu_codename` goes to cloud-init
+only: no image is looked up.
 
 ## Instance types
 
