@@ -40,7 +40,7 @@ pytest -xvvs --aws-region=us-west-2 \
 
 Tests require AWS credentials (via `--test-role-arn`) and a GitHub token (`--github-token`). They create real AWS infrastructure (EC2 instances, ASGs, Lambdas).
 
-`test-keep` and `test-clean` run `tests/test_module.py` and `tests/test_upgrade_mode_off.py` filtered by `TEST_SELECTOR`, e.g. `TEST_SELECTOR=test_runnerd_mode` or `TEST_SELECTOR=mode-off-spot`.
+`test-keep` and `test-clean` run `tests/test_module.py` and `tests/test_upgrade_mode_off.py` filtered by `TEST_SELECTOR`, e.g. `TEST_SELECTOR=test_runnerd_mode` or `TEST_SELECTOR=test_upgrade_from_7_0_1`.
 
 ## Architecture
 

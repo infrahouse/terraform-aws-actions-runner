@@ -39,9 +39,3 @@ variable "python_version" {
   description = "The Lambdas' Python runtime."
   type        = string
 }
-
-variable "on_demand_base_capacity" {
-  description = "null for a pool with a warm pool; a number for a Spot pool, as the module's input."
-  type        = number
-  default     = null
-}
