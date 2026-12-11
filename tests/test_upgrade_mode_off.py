@@ -145,6 +145,17 @@ class ModeOffUpgrade:
             ).stdout
         )
 
+    def reset(self) -> None:
+        """
+        Remove what an earlier run left in the directory, so ``terraform init`` starts afresh.
+        """
+        for leftover in (".terraform", ".terraform.lock.hcl", "tfplan"):
+            leftover_path = osp.join(self._dir, leftover)
+            if osp.isdir(leftover_path):
+                rmtree(leftover_path)
+            elif osp.isfile(leftover_path):
+                remove(leftover_path)
+
     @staticmethod
     def changes(plan: Dict) -> List[str]:
         """
@@ -235,20 +246,6 @@ class ModeOffUpgrade:
         replace(f"{main_tf}.new", main_tf)
 
 
-def _reset_terraform_dir(terraform_module_dir: str) -> None:
-    """
-    Remove what an earlier run left in the directory, so ``terraform init`` starts afresh.
-
-    :param terraform_module_dir: The directory of the test's configuration.
-    """
-    for leftover in (".terraform", ".terraform.lock.hcl", "tfplan"):
-        leftover_path = osp.join(terraform_module_dir, leftover)
-        if osp.isdir(leftover_path):
-            rmtree(leftover_path)
-        elif osp.isfile(leftover_path):
-            remove(leftover_path)
-
-
 @pytest.mark.parametrize("aws_provider_version", ["~> 6.0"], ids=["aws-6"])
 def test_upgrade_from_7_0_1_with_mode_off_changes_nothing(
     service_network,
@@ -267,7 +264,8 @@ def test_upgrade_from_7_0_1_with_mode_off_changes_nothing(
     4. Fail unless, in each pool, every address that gained count reached the plan as a move to index 0
     """
     assert github_token, "Set GitHub token value with --github-token CLI argument."
-    _reset_terraform_dir(TERRAFORM_MODULE_DIR)
+    stack = ModeOffUpgrade(TERRAFORM_MODULE_DIR)
+    stack.reset()
 
     with open(
         osp.join(TERRAFORM_MODULE_DIR, "terraform.tf"), "w", encoding="utf-8"
@@ -298,7 +296,6 @@ def test_upgrade_from_7_0_1_with_mode_off_changes_nothing(
         if test_role_arn:
             fp.write(f'role_arn = "{test_role_arn}"\n')
 
-    stack = ModeOffUpgrade(TERRAFORM_MODULE_DIR)
     try:
         stack.apply_from_version()
         plan = stack.plan_checkout()

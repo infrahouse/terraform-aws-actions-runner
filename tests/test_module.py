@@ -41,7 +41,7 @@ from tests.conftest import (
     RECORD_METRIC_ERROR_RATE_PERIOD,
 )
 from tests.registration_delivery import PoolRegistrationChecks
-from tests.runnerd_checks import RunnerdPoolChecks
+from tests.runnerd_checks import RunnerdInputs, RunnerdPoolChecks
 
 
 @pytest.mark.parametrize("aws_provider_version", ["~> 6.0"], ids=["aws-6"])
@@ -324,30 +324,6 @@ def test_module(
                     PoolRunners(gha, label).deregister_all()
 
 
-# Canonical's Ubuntu 24.04 (noble) images. The runnerd test's host boots one by its ID, as a pool boots SEC-93's image.
-UBUNTU_OWNER = "099720109477"
-UBUNTU_NOBLE_IMAGE_NAME = "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"
-
-
-def _ubuntu_noble_image_id(ec2_client) -> str:
-    """
-    :param ec2_client: Boto3 EC2 client, in the test's region.
-    :return: The ID of Canonical's latest Ubuntu 24.04 amd64 image in the region.
-    """
-    images = ec2_client.describe_images(
-        Owners=[UBUNTU_OWNER],
-        Filters=[
-            {"Name": "name", "Values": [UBUNTU_NOBLE_IMAGE_NAME]},
-            {"Name": "architecture", "Values": ["x86_64"]},
-            {"Name": "state", "Values": ["available"]},
-        ],
-    )["Images"]
-    assert images, f"No image named {UBUNTU_NOBLE_IMAGE_NAME} in the region"
-    image = max(images, key=lambda image: image["CreationDate"])
-    LOG.info("Ubuntu noble image: %s (%s)", image["ImageId"], image["Name"])
-    return image["ImageId"]
-
-
 @pytest.mark.parametrize("aws_provider_version", ["~> 6.0"], ids=["aws-6"])
 def test_runnerd_mode(
     service_network,
@@ -381,7 +357,7 @@ def test_runnerd_mode(
     ), f"No candidate instance type has nested virtualization in {aws_region}"
     # Up to four types: more Spot capacity for the group, each with nested virtualization and room for the slot.
     instance_types = instance_types[:4]
-    ami_id = _ubuntu_noble_image_id(ec2_client)
+    ami_id = RunnerdInputs(boto3_session, aws_region).ubuntu_noble_image_id
 
     terraform_module_dir = osp.join(TERRAFORM_ROOT_DIR, "runnerd")
     for leftover in (".terraform", ".terraform.lock.hcl"):
@@ -1022,21 +998,6 @@ def aws_validation_root(tmp_path_factory, aws_region) -> str:
     return root_dir
 
 
-def _aws_credentials(boto3_session) -> Dict[str, str]:
-    """
-    :param boto3_session: Session with the test role's credentials.
-    :return: The credentials, as the environment variables the AWS provider reads.
-    """
-    credentials = boto3_session.get_credentials().get_frozen_credentials()
-    environment = {
-        "AWS_ACCESS_KEY_ID": credentials.access_key,
-        "AWS_SECRET_ACCESS_KEY": credentials.secret_key,
-    }
-    if credentials.token:
-        environment["AWS_SESSION_TOKEN"] = credentials.token
-    return environment
-
-
 @pytest.mark.parametrize(
     "case",
     [
@@ -1131,7 +1092,7 @@ def test_runnerd_instance_type_checked_at_plan(
         aws_region=aws_region,
     )
     flat_output = _plan_validation_root(
-        aws_validation_root, _aws_credentials(boto3_session)
+        aws_validation_root, RunnerdInputs(boto3_session, aws_region).aws_credentials
     )
 
     for expected_error in expected_errors:

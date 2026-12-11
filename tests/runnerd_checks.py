@@ -37,6 +37,65 @@ SPOT_CAPACITY_MARKS = (
 )
 
 
+class RunnerdInputs:
+    """
+    What the runnerd tests take from the test account: credentials for a plan, and an image for a host.
+
+    :param boto3_session: Session with the test role's credentials.
+    :param aws_region: The test's region.
+    """
+
+    #: Canonical's Ubuntu 24.04 (noble) images. The runnerd test's host boots one by its ID, as a pool boots SEC-93's.
+    UBUNTU_OWNER = "099720109477"
+    UBUNTU_NOBLE_IMAGE_NAME = (
+        "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"
+    )
+
+    def __init__(self, boto3_session: boto3.Session, aws_region: str):
+        self._boto3_session = boto3_session
+        self._aws_region = aws_region
+
+    # --- Public properties ---
+
+    @property
+    def aws_credentials(self) -> Dict[str, str]:
+        """
+        :return: The test role's credentials, as the environment variables the AWS provider reads.
+        """
+        credentials = self._boto3_session.get_credentials().get_frozen_credentials()
+        environment = {
+            "AWS_ACCESS_KEY_ID": credentials.access_key,
+            "AWS_SECRET_ACCESS_KEY": credentials.secret_key,
+        }
+        if credentials.token:
+            environment["AWS_SESSION_TOKEN"] = credentials.token
+        return environment
+
+    @property
+    def ubuntu_noble_image_id(self) -> str:
+        """
+        :return: The ID of Canonical's latest Ubuntu 24.04 amd64 image in the region.
+        """
+        images = self._boto3_session.client(
+            "ec2", region_name=self._aws_region
+        ).describe_images(
+            Owners=[self.UBUNTU_OWNER],
+            Filters=[
+                {"Name": "name", "Values": [self.UBUNTU_NOBLE_IMAGE_NAME]},
+                {"Name": "architecture", "Values": ["x86_64"]},
+                {"Name": "state", "Values": ["available"]},
+            ],
+        )[
+            "Images"
+        ]
+        assert (
+            images
+        ), f"No image named {self.UBUNTU_NOBLE_IMAGE_NAME} in {self._aws_region}"
+        image = max(images, key=lambda image: image["CreationDate"])
+        LOG.info("Ubuntu noble image: %s (%s)", image["ImageId"], image["Name"])
+        return image["ImageId"]
+
+
 class RunnerdPoolChecks:
     """
     Checks of one runnerd pool, in the test account.
@@ -86,7 +145,7 @@ class RunnerdPoolChecks:
         "aws_vpc_security_group_ingress_rule",
     )
 
-    def __init__(self, boto3_session, aws_region: str, asg_name: str):
+    def __init__(self, boto3_session: boto3.Session, aws_region: str, asg_name: str):
         self._asg_name = asg_name
         self._autoscaling = boto3_session.client("autoscaling", region_name=aws_region)
         self._cloudwatch = boto3_session.client("cloudwatch", region_name=aws_region)
