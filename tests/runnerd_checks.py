@@ -1,0 +1,719 @@
+"""
+Integration checks of a runnerd pool (SEC-95, slice 1): a host without a job, read from AWS.
+
+A slice-1 host boots an image that has no slots yet, and its Puppet role doesn't exist in puppet-code yet, so it never
+converges and registers no runner. The checks look at what Terraform and Auto Scaling made: the host and how it was
+launched, its launch template, its security group, what the mode doesn't create, the termination hook, the alarms,
+the user data that SEC-94's Puppet role reads, and the host's role.
+"""
+
+import base64
+import email
+import gzip
+import json
+import logging
+import re
+import subprocess
+from time import monotonic, sleep
+from typing import Dict, Iterable, List
+
+import yaml
+
+from tests.conftest import KMS_SIGNING_ALGORITHM, _simulate
+
+LOG = logging.getLogger(__name__)
+
+POLL_SECONDS = 15
+
+#: Text of a scaling activity's status message when Spot had no capacity for the group's request.
+SPOT_CAPACITY_MARKS = (
+    "InsufficientInstanceCapacity",
+    "capacity-not-available",
+    "UnfulfillableCapacity",
+    "MaxSpotInstanceCountExceeded",
+    "Spot",
+)
+
+
+class RunnerdPoolChecks:
+    """
+    Checks of one runnerd pool, in the test account.
+
+    :param boto3_session: Boto3 session for the test account.
+    :param aws_region: The pool's region.
+    :param asg_name: The pool's Auto Scaling group.
+    """
+
+    #: The contract with SEC-94's Puppet role: the role's name, the termination hook's, and the facts it reads.
+    PUPPET_ROLE = "runnerd_host"
+    TERMINATION_HOOK_NAME = "drain"
+    FACT_NAMES = {
+        "github_org_name",
+        "github_app_id",
+        "github_app_kms_key_arn",
+        "labels",
+        "slots",
+        "slot_vcpus",
+        "slot_memory_gb",
+        "termination_hook_name",
+        "asg_name",
+        "aws_region",
+    }
+    #: A host holds its end by heartbeats. A dead host's action times out after this many seconds, and the host ends.
+    HEARTBEAT_TIMEOUT = 1800
+    #: AWS's limit for one lifecycle action: 100 heartbeat timeouts, but at most 48 hours.
+    GLOBAL_TIMEOUT = 48 * 3600
+    NO_LISTENING_RUNNER_ALARM = "RunnerdNoListeningRunner-{asg_name}"
+    HOSTS_BELOW_SIZE_ALARM = "RunnerdHostsBelowSize-{asg_name}"
+    #: The mode-off alarms on the group, none of which a runnerd pool has.
+    MODE_OFF_ALARMS = (
+        "IdleRunnersTooLow-{asg_name}",
+        "IdleRunnersTooHigh-{asg_name}",
+        "RunnerRegistrationGap-{asg_name}",
+        "WarmPoolEmpty-{asg_name}",
+        "ASGAtMax-{asg_name}",
+        "ASGSaturatedAtMax-{asg_name}",
+    )
+    #: The mode-off Lambdas, none of which a runnerd pool has. record_metric stays: it counts the listening runners.
+    MODE_OFF_FUNCTIONS = ("{asg_name}_registration", "{asg_name}_deregistration")
+    RECORD_METRIC_FUNCTION = "{asg_name}_record_metric"
+    #: Resource types the mode doesn't create, by their Terraform type.
+    MODE_OFF_RESOURCE_TYPES = (
+        "tls_private_key",
+        "aws_key_pair",
+        "aws_vpc_security_group_ingress_rule",
+    )
+
+    def __init__(self, boto3_session, aws_region: str, asg_name: str):
+        self._asg_name = asg_name
+        self._autoscaling = boto3_session.client("autoscaling", region_name=aws_region)
+        self._cloudwatch = boto3_session.client("cloudwatch", region_name=aws_region)
+        self._ec2 = boto3_session.client("ec2", region_name=aws_region)
+        self._events = boto3_session.client("events", region_name=aws_region)
+        self._iam = boto3_session.client("iam")
+        self._lambda = boto3_session.client("lambda", region_name=aws_region)
+        self._logs = boto3_session.client("logs", region_name=aws_region)
+
+    # --- Public properties ---
+
+    @property
+    def group(self) -> Dict:
+        """
+        :return: The pool's group, as ``DescribeAutoScalingGroups`` reports it.
+        """
+        groups = self._autoscaling.describe_auto_scaling_groups(
+            AutoScalingGroupNames=[self._asg_name]
+        )["AutoScalingGroups"]
+        assert groups, f"There is no Auto Scaling group {self._asg_name}"
+        return groups[0]
+
+    @property
+    def launch_template_data(self) -> Dict:
+        """
+        :return: The launch template version the group's mixed instances policy names, as EC2 reports it.
+        """
+        specification = self.group["MixedInstancesPolicy"]["LaunchTemplate"][
+            "LaunchTemplateSpecification"
+        ]
+        return self._ec2.describe_launch_template_versions(
+            LaunchTemplateId=specification["LaunchTemplateId"],
+            Versions=[specification["Version"]],
+        )["LaunchTemplateVersions"][0]["LaunchTemplateData"]
+
+    # --- Public methods ---
+
+    def assert_alarms(self, topic_arn: str, hosts: int) -> None:
+        """
+        Fail unless the pool alarms when no runner listens for ten minutes, and when fewer hosts are in service than
+        the group's size for ten minutes, both to the pool's SNS topic.
+
+        record_metric counts the pool's online runners on GitHub with the App's token and publishes the idle ones as
+        ``GitHubRunners/IdleRunners``: a listening runner is one online and waiting for a job. The host's role can't
+        publish a metric.
+
+        :param topic_arn: The pool's SNS topic, the ``alarm_topic_arn`` output.
+        :param hosts: The group's size.
+        :raises AssertionError: If an alarm is missing or has other settings.
+        """
+        listening = self._metric_alarm(
+            self.NO_LISTENING_RUNNER_ALARM.format(asg_name=self._asg_name)
+        )
+        assert (listening["Namespace"], listening["MetricName"]) == (
+            "GitHubRunners",
+            "IdleRunners",
+        ), listening
+        assert listening["Dimensions"] == [
+            {"Name": "asg_name", "Value": self._asg_name}
+        ], listening
+        assert (listening["Statistic"], listening["Period"]) == (
+            "Maximum",
+            60,
+        ), listening
+        assert (listening["ComparisonOperator"], listening["Threshold"]) == (
+            "LessThanThreshold",
+            1,
+        ), listening
+        assert (listening["EvaluationPeriods"], listening["DatapointsToAlarm"]) == (
+            10,
+            10,
+        ), listening
+        # No data means nothing counts the runners: as bad as none listening.
+        assert listening["TreatMissingData"] == "breaching", listening
+        assert topic_arn in listening["AlarmActions"], listening
+
+        below = self._metric_alarm(
+            self.HOSTS_BELOW_SIZE_ALARM.format(asg_name=self._asg_name)
+        )
+        queries = {query["Id"]: query for query in below["Metrics"]}
+        assert queries["e1"]["Expression"] == "IF(m_is < m_dc, 1, 0)", below
+        assert (
+            queries["m_is"]["MetricStat"]["Metric"]["MetricName"]
+            == "GroupInServiceInstances"
+        ), below
+        assert (
+            queries["m_dc"]["MetricStat"]["Metric"]["MetricName"]
+            == "GroupDesiredCapacity"
+        ), below
+        for query_id in ("m_is", "m_dc"):
+            assert queries[query_id]["MetricStat"]["Metric"]["Dimensions"] == [
+                {"Name": "AutoScalingGroupName", "Value": self._asg_name}
+            ], below
+        assert (below["ComparisonOperator"], below["Threshold"]) == (
+            "GreaterThanOrEqualToThreshold",
+            1,
+        ), below
+        assert (below["EvaluationPeriods"], below["DatapointsToAlarm"]) == (
+            10,
+            10,
+        ), below
+        assert below["TreatMissingData"] == "breaching", below
+        assert topic_arn in below["AlarmActions"], below
+        assert self.group["DesiredCapacity"] == hosts, self.group
+
+    def assert_host(self, instance_id: str) -> None:
+        """
+        Fail unless EC2 reports the host with nested virtualization, IMDSv2 required with hop limit 1, and an
+        encrypted gp3 root volume, as the instance runs, not as Terraform's state has it.
+
+        :param instance_id: The host.
+        :raises AssertionError: If the host differs.
+        """
+        instance = self._instance(instance_id)
+        LOG.info(
+            "Host %s: CpuOptions %s, MetadataOptions %s",
+            instance_id,
+            instance.get("CpuOptions"),
+            instance.get("MetadataOptions"),
+        )
+        assert (
+            instance.get("CpuOptions", {}).get("NestedVirtualization") == "enabled"
+        ), instance.get("CpuOptions")
+        metadata = instance["MetadataOptions"]
+        assert metadata["HttpTokens"] == "required", metadata
+        assert metadata["HttpEndpoint"] == "enabled", metadata
+        assert metadata["HttpPutResponseHopLimit"] == 1, metadata
+
+        root_volume_id = next(
+            mapping["Ebs"]["VolumeId"]
+            for mapping in instance["BlockDeviceMappings"]
+            if mapping["DeviceName"] == instance["RootDeviceName"]
+        )
+        volume = self._ec2.describe_volumes(VolumeIds=[root_volume_id])["Volumes"][0]
+        LOG.info(
+            "Host %s root volume %s: %s, encrypted %s",
+            instance_id,
+            root_volume_id,
+            volume["VolumeType"],
+            volume["Encrypted"],
+        )
+        assert volume["VolumeType"] == "gp3", volume
+        assert volume["Encrypted"] is True, volume
+
+    def assert_mode_off_resources_absent(self, state_addresses: Iterable[str]) -> None:
+        """
+        Fail if the pool has anything only a pool with the mode off has: the registration and deregistration
+        Lambdas with their EventBridge rules, log groups and alarms; the warm pool; the idle-runner alarms and
+        scaling policies; the launch hooks; the generated key pair; an inbound rule; the gha_runner user data.
+
+        :param state_addresses: Every resource address in the test's Terraform state.
+        :raises AssertionError: If any of them exists.
+        """
+        state_addresses = list(state_addresses)
+        leftovers = [
+            address
+            for address in state_addresses
+            if re.search(r"module\.(registration|deregistration)\b", address)
+            or any(
+                f".{resource_type}." in f".{address}"
+                for resource_type in self.MODE_OFF_RESOURCE_TYPES
+            )
+        ]
+        assert (
+            not leftovers
+        ), f"The runnerd pool's state has mode-off resources: {leftovers}"
+
+        for function_template in self.MODE_OFF_FUNCTIONS:
+            function_name = function_template.format(asg_name=self._asg_name)
+            assert not self._function_exists(
+                function_name
+            ), f"Lambda {function_name} exists"
+            log_groups = self._logs.describe_log_groups(
+                logGroupNamePrefix=f"/aws/lambda/{function_name}"
+            )["logGroups"]
+            assert not log_groups, f"Log groups of {function_name} exist: {log_groups}"
+            alarms = self._cloudwatch.describe_alarms(AlarmNamePrefix=function_name)[
+                "MetricAlarms"
+            ]
+            assert (
+                not alarms
+            ), f"Alarms of {function_name} exist: {[alarm['AlarmName'] for alarm in alarms]}"
+        for alarm_template in self.MODE_OFF_ALARMS:
+            alarm_name = alarm_template.format(asg_name=self._asg_name)
+            assert not self._cloudwatch.describe_alarms(AlarmNames=[alarm_name])[
+                "MetricAlarms"
+            ], f"Alarm {alarm_name} exists"
+
+        # Every EventBridge rule of the pool targets record_metric, the one Lambda the mode keeps.
+        record_metric = self.RECORD_METRIC_FUNCTION.format(asg_name=self._asg_name)
+        assert self._function_exists(
+            record_metric
+        ), f"Lambda {record_metric} doesn't exist"
+        targets = {
+            rule["Name"]: [
+                target["Arn"]
+                for target in self._events.list_targets_by_rule(Rule=rule["Name"])[
+                    "Targets"
+                ]
+            ]
+            for rule in self._events.list_rules(NamePrefix=self._asg_name[:38])["Rules"]
+        }
+        LOG.info("The pool's EventBridge rules and their targets: %s", targets)
+        assert (
+            targets
+        ), f"No EventBridge rule of {self._asg_name}: record_metric must run every minute"
+        other_targets = [
+            arn
+            for arns in targets.values()
+            for arn in arns
+            if not arn.endswith(f":function:{record_metric}")
+        ]
+        assert (
+            not other_targets
+        ), f"EventBridge rules of {self._asg_name} target {other_targets}"
+
+        assert "WarmPoolConfiguration" not in self._autoscaling.describe_warm_pool(
+            AutoScalingGroupName=self._asg_name
+        ), f"{self._asg_name} has a warm pool"
+        policies = self._autoscaling.describe_policies(
+            AutoScalingGroupName=self._asg_name
+        )["ScalingPolicies"]
+        assert (
+            not policies
+        ), f"{self._asg_name} has scaling policies: {[p['PolicyName'] for p in policies]}"
+        launching_hooks = [
+            hook["LifecycleHookName"]
+            for hook in self._lifecycle_hooks()
+            if hook["LifecycleTransition"] == "autoscaling:EC2_INSTANCE_LAUNCHING"
+        ]
+        assert (
+            not launching_hooks
+        ), f"{self._asg_name} has launch hooks {launching_hooks}"
+
+        launch_template = self.launch_template_data
+        assert (
+            "KeyName" not in launch_template
+        ), f"The launch template has a key pair: {launch_template['KeyName']}"
+        puppet = self._user_data_file(
+            launch_template, "/etc/puppetlabs/facter/facts.d/puppet.yaml"
+        )
+        assert yaml.safe_load(puppet)["puppet_role"] == self.PUPPET_ROLE, puppet
+        assert "gha_runner" not in self._user_data(
+            launch_template
+        ), "The user data is the gha_runner role's"
+
+    def assert_no_inbound_rule(self, instance_id: str) -> None:
+        """
+        Fail unless every security group of the host has no inbound rule.
+
+        :param instance_id: The host.
+        :raises AssertionError: If a group has one.
+        """
+        group_ids = [
+            group["GroupId"] for group in self._instance(instance_id)["SecurityGroups"]
+        ]
+        assert group_ids, f"Host {instance_id} has no security group"
+        rules = self._ec2.describe_security_group_rules(
+            Filters=[{"Name": "group-id", "Values": group_ids}]
+        )["SecurityGroupRules"]
+        inbound = [rule for rule in rules if not rule["IsEgress"]]
+        assert (
+            not inbound
+        ), f"Host {instance_id}'s security groups {group_ids} have inbound rules: {inbound}"
+
+    def assert_role(
+        self, role_arn: str, key_arn: str, pem_secret_arn: str, token_secret_prefix: str
+    ) -> None:
+        """
+        Fail unless the host's role may do what item 7 lists and nothing else, by ``iam:SimulatePrincipalPolicy``.
+
+        It may sign with the App's key with the Lambdas' algorithm only, and with no other key; complete and extend
+        the lifecycle actions of its own group, of no other; use SSM through AWS's managed policy. It reads no secret:
+        the Deny of the registration-token secrets stays. It has no grant of the mode-off role's.
+
+        :param role_arn: The host's role, the ``runner_role_arn`` output.
+        :param key_arn: The KMS key with the GitHub App's key.
+        :param pem_secret_arn: The secret with the App's PEM key.
+        :param token_secret_prefix: The pool's ``registration_token_secret_prefix`` output.
+        :raises AssertionError: If a decision differs, or the role has other policies.
+        """
+        role_name = role_arn.split("/")[-1]
+        attached = self._iam.list_attached_role_policies(RoleName=role_name)[
+            "AttachedPolicies"
+        ]
+        inline = self._iam.list_role_policies(RoleName=role_name)["PolicyNames"]
+        LOG.info("Role %s: attached %s, inline %s", role_name, attached, inline)
+        assert not inline, f"Role {role_name} has inline policies {inline}"
+        managed = sorted(
+            policy["PolicyArn"]
+            for policy in attached
+            if ":aws:policy/" in policy["PolicyArn"]
+        )
+        assert [arn.split("/")[-1] for arn in managed] == [
+            "AmazonSSMManagedInstanceCore"
+        ], attached
+        assert (
+            len(attached) == 2
+        ), f"Role {role_name} has policies besides SSM's and the module's: {attached}"
+
+        group_arn = self.group["AutoScalingGroupARN"]
+        other_group_arn = re.sub(
+            r"autoScalingGroupName/.*$", "autoScalingGroupName/another-group", group_arn
+        )
+        other_key_arn = re.sub(
+            r"key/.*$", "key/00000000-0000-0000-0000-000000000000", key_arn
+        )
+        token_secret_arn = re.sub(
+            r"secret:.*$",
+            f"secret:{token_secret_prefix}-i-0123456789abcdef0-AbCdEf",
+            pem_secret_arn,
+        )
+        partition_arn = group_arn.split(":autoscaling:")[0]
+        expected = [
+            ("kms:Sign", key_arn, KMS_SIGNING_ALGORITHM, ("allowed",)),
+            ("kms:Sign", key_arn, "RSASSA_PSS_SHA_256", ("implicitDeny",)),
+            ("kms:Sign", key_arn, None, ("implicitDeny",)),
+            ("kms:Sign", other_key_arn, KMS_SIGNING_ALGORITHM, ("implicitDeny",)),
+            ("kms:Decrypt", key_arn, None, ("implicitDeny",)),
+            ("kms:GetPublicKey", key_arn, None, ("implicitDeny",)),
+            ("autoscaling:CompleteLifecycleAction", group_arn, None, ("allowed",)),
+            (
+                "autoscaling:RecordLifecycleActionHeartbeat",
+                group_arn,
+                None,
+                ("allowed",),
+            ),
+            (
+                "autoscaling:CompleteLifecycleAction",
+                other_group_arn,
+                None,
+                ("implicitDeny",),
+            ),
+            (
+                "autoscaling:RecordLifecycleActionHeartbeat",
+                other_group_arn,
+                None,
+                ("implicitDeny",),
+            ),
+            # What the mode-off role has and a host doesn't.
+            ("autoscaling:SetInstanceProtection", group_arn, None, ("implicitDeny",)),
+            ("autoscaling:SetInstanceHealth", group_arn, None, ("implicitDeny",)),
+            ("autoscaling:DescribeAutoScalingInstances", "*", None, ("implicitDeny",)),
+            ("ec2:DescribeInstances", "*", None, ("implicitDeny",)),
+            (
+                "ec2:DeleteTags",
+                f"{partition_arn}:ec2:*:*:instance/*",
+                None,
+                ("implicitDeny",),
+            ),
+            ("cloudwatch:PutMetricData", "*", None, ("implicitDeny",)),
+            # No secret: not the App's PEM, and not a registration-token secret, which the Deny covers.
+            (
+                "secretsmanager:GetSecretValue",
+                pem_secret_arn,
+                None,
+                ("implicitDeny", "explicitDeny"),
+            ),
+            (
+                "secretsmanager:GetSecretValue",
+                token_secret_arn,
+                None,
+                ("explicitDeny",),
+            ),
+            (
+                "secretsmanager:GetSecretValue",
+                "*",
+                None,
+                ("implicitDeny", "explicitDeny"),
+            ),
+            # SSM, through AmazonSSMManagedInstanceCore.
+            ("ssm:UpdateInstanceInformation", "*", None, ("allowed",)),
+        ]
+        for action, resource_arn, algorithm, decisions in expected:
+            actual = _simulate(self._iam, role_arn, action, resource_arn, algorithm)
+            LOG.info(
+                "%s: %s on %s with %s: %s",
+                role_name,
+                action,
+                resource_arn,
+                algorithm,
+                actual,
+            )
+            assert actual in decisions, (
+                f"Host role {role_name}: {action} on {resource_arn} with signing algorithm {algorithm} is {actual}, "
+                f"expected {' or '.join(decisions)}."
+            )
+
+    def assert_spot_from_group(
+        self, instance_id: str, instance_types: List[str], hosts: int
+    ) -> None:
+        """
+        Fail unless the host is Spot and the group launched it, through its mixed instances policy with no
+        On-Demand capacity, from the instance types given.
+
+        :param instance_id: The host.
+        :param instance_types: The types the policy must list, instance_type first.
+        :param hosts: The group's size.
+        :raises AssertionError: If the host or the group differs.
+        """
+        group = self.group
+        LOG.info(
+            "Group %s: min %s, max %s, desired %s, MixedInstancesPolicy %s, InstanceMaintenancePolicy %s",
+            self._asg_name,
+            group["MinSize"],
+            group["MaxSize"],
+            group["DesiredCapacity"],
+            json.dumps(group.get("MixedInstancesPolicy"), default=str),
+            group.get("InstanceMaintenancePolicy"),
+        )
+        assert (
+            "LaunchTemplate" not in group
+        ), "The group names a launch template outside its mixed instances policy"
+        policy = group["MixedInstancesPolicy"]
+        distribution = policy["InstancesDistribution"]
+        assert distribution["OnDemandBaseCapacity"] == 0, distribution
+        assert distribution["OnDemandPercentageAboveBaseCapacity"] == 0, distribution
+        overrides = [
+            override["InstanceType"]
+            for override in policy["LaunchTemplate"].get("Overrides", [])
+        ]
+        assert (
+            overrides == instance_types
+        ), f"The policy's types are {overrides}, expected {instance_types}"
+        # A fixed size, with room for a replacement to launch before the host it replaces ends.
+        assert (group["MinSize"], group["DesiredCapacity"]) == (hosts, hosts), group
+        assert group["MaxSize"] == 2 * hosts, group
+        assert group.get("InstanceMaintenancePolicy") == {
+            "MinHealthyPercentage": 100,
+            "MaxHealthyPercentage": 200,
+        }, group.get("InstanceMaintenancePolicy")
+
+        instance = self._instance(instance_id)
+        LOG.info(
+            "Host %s: InstanceLifecycle %s, InstanceType %s",
+            instance_id,
+            instance.get("InstanceLifecycle"),
+            instance["InstanceType"],
+        )
+        assert (
+            instance.get("InstanceLifecycle") == "spot"
+        ), f"Host {instance_id} isn't Spot: {instance}"
+        assert instance["InstanceType"] in instance_types, instance["InstanceType"]
+        tags = {tag["Key"]: tag["Value"] for tag in instance.get("Tags", [])}
+        assert tags.get("aws:autoscaling:groupName") == self._asg_name, tags
+        # The group launched it: a scaling activity of the group, not a run-instances call, made it.
+        activities = self._autoscaling.describe_scaling_activities(
+            AutoScalingGroupName=self._asg_name
+        )["Activities"]
+        launched = [
+            activity
+            for activity in activities
+            if activity["StatusCode"] == "Successful"
+            and f"Launching a new EC2 instance: {instance_id}"
+            in activity["Description"]
+        ]
+        assert (
+            launched
+        ), f"No successful activity of {self._asg_name} launched {instance_id}: {activities}"
+
+    def assert_termination_hook(self) -> None:
+        """
+        Fail unless the group's one termination hook lets a host hold its end by heartbeats for up to 48 hours, and
+        a host that never completes the action still ends when a heartbeat is missed.
+
+        For a termination, either default result ends the instance; ``CONTINUE`` lets any later hook run.
+
+        :raises AssertionError: If the hook is missing or has other settings.
+        """
+        hooks = [
+            hook
+            for hook in self._lifecycle_hooks()
+            if hook["LifecycleTransition"] == "autoscaling:EC2_INSTANCE_TERMINATING"
+        ]
+        LOG.info("Termination hooks of %s: %s", self._asg_name, hooks)
+        assert (
+            len(hooks) == 1
+        ), f"{self._asg_name} has termination hooks {hooks}, expected one"
+        hook = hooks[0]
+        assert hook["LifecycleHookName"] == self.TERMINATION_HOOK_NAME, hook
+        assert hook["HeartbeatTimeout"] == self.HEARTBEAT_TIMEOUT, hook
+        assert hook["GlobalTimeout"] == self.GLOBAL_TIMEOUT, hook
+        assert hook["DefaultResult"] == "CONTINUE", hook
+
+    def facts(self) -> Dict:
+        """
+        :return: The custom facts the launch template's user data gives Puppet, SEC-94's contract.
+        """
+        return json.loads(
+            self._user_data_file(
+                self.launch_template_data, "/etc/puppetlabs/facter/facts.d/custom.json"
+            )
+        )
+
+    @staticmethod
+    def state_addresses(terraform_module_dir: str) -> List[str]:
+        """
+        List every resource address in a Terraform configuration's state.
+
+        :param terraform_module_dir: The configuration's directory.
+        :return: The addresses, data sources included.
+        """
+        state = json.loads(
+            subprocess.run(
+                ["terraform", "show", "-json", "-no-color"],
+                cwd=terraform_module_dir,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
+        addresses: List[str] = []
+        modules: List[Dict] = [state.get("values", {}).get("root_module", {})]
+        while modules:
+            module = modules.pop()
+            addresses += [
+                resource["address"] for resource in module.get("resources", [])
+            ]
+            modules.extend(module.get("child_modules", []))
+        return addresses
+
+    def wait_for_host(self, timeout: int = 900) -> str:
+        """
+        Wait until the group has a host in service.
+
+        :param timeout: How long to wait, in seconds.
+        :return: The host's instance ID.
+        :raises AssertionError: If no host is in service after ``timeout`` seconds. When the group's scaling
+            activities show that Spot had no capacity, the message says so: the test never falls back to On-Demand.
+        """
+        deadline = monotonic() + timeout
+        while monotonic() < deadline:
+            in_service = [
+                instance["InstanceId"]
+                for instance in self.group["Instances"]
+                if instance["LifecycleState"] == "InService"
+            ]
+            if in_service:
+                LOG.info("Host %s of %s is in service", in_service[0], self._asg_name)
+                return in_service[0]
+            LOG.info("Waiting for a host of %s to be in service", self._asg_name)
+            sleep(POLL_SECONDS)
+
+        failures = [
+            f"{activity['StatusCode']}: {activity.get('StatusMessage', activity['Description'])}"
+            for activity in self._autoscaling.describe_scaling_activities(
+                AutoScalingGroupName=self._asg_name
+            )["Activities"]
+            if activity["StatusCode"] in ("Failed", "Cancelled")
+        ]
+        if any(mark in failure for failure in failures for mark in SPOT_CAPACITY_MARKS):
+            raise AssertionError(
+                f"No Spot capacity: {self._asg_name} launched no host on Spot in {timeout} seconds. The test proves "
+                f"Spot through the group's mixed instances policy, so it doesn't fall back to On-Demand. "
+                f"The group's failed activities: {failures}"
+            )
+        raise AssertionError(
+            f"No host of {self._asg_name} is in service after {timeout} seconds. Failed activities: {failures}"
+        )
+
+    # --- Private methods ---
+
+    def _function_exists(self, function_name: str) -> bool:
+        """
+        :param function_name: A Lambda function's name.
+        :return: Whether the function exists.
+        """
+        try:
+            self._lambda.get_function(FunctionName=function_name)
+        except self._lambda.exceptions.ResourceNotFoundException:
+            return False
+        return True
+
+    def _instance(self, instance_id: str) -> Dict:
+        """
+        :param instance_id: An instance's ID.
+        :return: The instance, as ``DescribeInstances`` reports it.
+        """
+        return self._ec2.describe_instances(InstanceIds=[instance_id])["Reservations"][
+            0
+        ]["Instances"][0]
+
+    def _lifecycle_hooks(self) -> List[Dict]:
+        """
+        :return: The group's lifecycle hooks, as ``DescribeLifecycleHooks`` reports them.
+        """
+        return self._autoscaling.describe_lifecycle_hooks(
+            AutoScalingGroupName=self._asg_name
+        )["LifecycleHooks"]
+
+    def _metric_alarm(self, alarm_name: str) -> Dict:
+        """
+        :param alarm_name: A metric alarm's name.
+        :return: The alarm, as ``DescribeAlarms`` reports it.
+        :raises AssertionError: If there is no such alarm.
+        """
+        alarms = self._cloudwatch.describe_alarms(
+            AlarmNames=[alarm_name], AlarmTypes=["MetricAlarm"]
+        )["MetricAlarms"]
+        assert alarms, f"Alarm {alarm_name} doesn't exist"
+        LOG.info("Alarm %s: %s", alarm_name, json.dumps(alarms[0], default=str))
+        return alarms[0]
+
+    @staticmethod
+    def _user_data(launch_template_data: Dict) -> str:
+        """
+        :param launch_template_data: A launch template version's data.
+        :return: Its user data: the cloud-init MIME document, unzipped if it is gzipped.
+        """
+        raw = base64.b64decode(launch_template_data["UserData"])
+        if raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        return raw.decode()
+
+    @classmethod
+    def _user_data_file(cls, launch_template_data: Dict, path: str) -> str:
+        """
+        :param launch_template_data: A launch template version's data.
+        :param path: The path of a file the user data's cloud-config writes.
+        :return: The file's content.
+        :raises AssertionError: If the cloud-config writes no such file.
+        """
+        message = email.message_from_string(cls._user_data(launch_template_data))
+        parts = message.walk() if message.is_multipart() else [message]
+        for part in parts:
+            if part.get_content_type() != "text/cloud-config":
+                continue
+            config = yaml.safe_load(part.get_payload(decode=True).decode())
+            for write_file in config.get("write_files", []):
+                if write_file["path"] == path:
+                    return write_file["content"]
+        raise AssertionError(f"The user data writes no {path}")

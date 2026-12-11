@@ -866,6 +866,96 @@ def assert_lambdas_use_kms_key(
         ), f"{function_name} is given secret ARNs {secret_arns} in kms mode."
 
 
+class NestedVirtualizationTypes:
+    """
+    Which instance types EC2 reports nested virtualization for, in one region (SEC-95).
+
+    A runnerd host needs it. EC2 lists it in ``ProcessorInfo.SupportedFeatures``, which the AWS provider's
+    ``aws_ec2_instance_type`` data source gives as ``supported_cpu_features``; the module refuses at plan a type
+    without it. The tests take their types from here, so they run in any region that has one.
+
+    :param ec2_client: Boto3 EC2 client, in the test's region.
+    """
+
+    FEATURE = "nested-virtualization"
+    # The types a runnerd test may launch, smallest first, from the families SEC-95 found with nested virtualization
+    # in us-west-1 on 2026-12-11. Each has at least 2 vCPUs and 8 GiB, enough for one slot of 2 vCPUs and 4 GB.
+    CANDIDATES = [
+        "m7i-flex.large",
+        "m7i.large",
+        "c7i.xlarge",
+        "r7i.large",
+        "m8i.large",
+        "c8i.xlarge",
+        "m7i-flex.xlarge",
+        "m7i.xlarge",
+    ]
+    # A type without it: SEC-95 names the pools' t3a.large.
+    WITHOUT_FEATURE = "t3a.large"
+
+    def __init__(self, ec2_client: BaseClient):
+        self._ec2_client = ec2_client
+        self._described: Dict[str, Dict] = {}
+
+    @property
+    def supported(self) -> List[str]:
+        """
+        :return: The candidates that have nested virtualization in the region, smallest first.
+        """
+        self._describe(self.CANDIDATES)
+        supported = [
+            instance_type
+            for instance_type in self.CANDIDATES
+            if self.has_feature(instance_type)
+        ]
+        LOG.info(
+            "Instance types with %s in %s: %s, of %s",
+            self.FEATURE,
+            self._ec2_client.meta.region_name,
+            supported,
+            self.CANDIDATES,
+        )
+        return supported
+
+    def has_feature(self, instance_type: str) -> bool:
+        """
+        :param instance_type: An instance type, e.g. ``m7i-flex.large``.
+        :return: Whether EC2 reports nested virtualization for it in the region.
+        :raises AssertionError: If the region has no such type.
+        """
+        return self.FEATURE in self.describe(instance_type)["ProcessorInfo"].get(
+            "SupportedFeatures", []
+        )
+
+    def describe(self, instance_type: str) -> Dict:
+        """
+        :param instance_type: An instance type, e.g. ``m7i-flex.large``.
+        :return: The type as ``DescribeInstanceTypes`` reports it in the region.
+        :raises AssertionError: If the region has no such type.
+        """
+        self._describe([instance_type])
+        assert (
+            instance_type in self._described
+        ), f"{self._ec2_client.meta.region_name} has no instance type {instance_type}"
+        return self._described[instance_type]
+
+    def _describe(self, instance_types: List[str]) -> None:
+        """
+        Describe the types not described yet. A filter, not ``InstanceTypes``: a type the region lacks is left out
+        instead of failing the call.
+
+        :param instance_types: The types to describe.
+        """
+        missing = [t for t in instance_types if t not in self._described]
+        if not missing:
+            return
+        for page in self._ec2_client.get_paginator("describe_instance_types").paginate(
+            Filters=[{"Name": "instance-type", "Values": missing}]
+        ):
+            for instance_type in page["InstanceTypes"]:
+                self._described[instance_type["InstanceType"]] = instance_type
+
+
 def _simulate(
     iam_client: BaseClient,
     role_arn: str,

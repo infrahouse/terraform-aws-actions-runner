@@ -37,9 +37,11 @@ from tests.conftest import (
     log_record_metric_token_times,
     DEREGISTRATION_ERROR_RATE_PERIOD,
     GH_APP_ID,
+    NestedVirtualizationTypes,
     RECORD_METRIC_ERROR_RATE_PERIOD,
 )
 from tests.registration_delivery import PoolRegistrationChecks
+from tests.runnerd_checks import RunnerdPoolChecks
 
 
 @pytest.mark.parametrize("aws_provider_version", ["~> 6.0"], ids=["aws-6"])
@@ -322,6 +324,181 @@ def test_module(
                     PoolRunners(gha, label).deregister_all()
 
 
+# Canonical's Ubuntu 24.04 (noble) images. The runnerd test's host boots one by its ID, as a pool boots SEC-93's image.
+UBUNTU_OWNER = "099720109477"
+UBUNTU_NOBLE_IMAGE_NAME = "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"
+
+
+def _ubuntu_noble_image_id(ec2_client) -> str:
+    """
+    :param ec2_client: Boto3 EC2 client, in the test's region.
+    :return: The ID of Canonical's latest Ubuntu 24.04 amd64 image in the region.
+    """
+    images = ec2_client.describe_images(
+        Owners=[UBUNTU_OWNER],
+        Filters=[
+            {"Name": "name", "Values": [UBUNTU_NOBLE_IMAGE_NAME]},
+            {"Name": "architecture", "Values": ["x86_64"]},
+            {"Name": "state", "Values": ["available"]},
+        ],
+    )["Images"]
+    assert images, f"No image named {UBUNTU_NOBLE_IMAGE_NAME} in the region"
+    image = max(images, key=lambda image: image["CreationDate"])
+    LOG.info("Ubuntu noble image: %s (%s)", image["ImageId"], image["Name"])
+    return image["ImageId"]
+
+
+@pytest.mark.parametrize("aws_provider_version", ["~> 6.0"], ids=["aws-6"])
+def test_runnerd_mode(
+    service_network,
+    test_role_arn,
+    keep_after,
+    github_app_kms_key_arn,
+    github_app_pem_secret_arn,
+    aws_region,
+    boto3_session,
+    aws_provider_version,
+):
+    """
+    SEC-95, slice 1: a runnerd pool, applied in the test account, gives a host without a job.
+
+    The host boots an Ubuntu noble image by its ID. It has no slots and its Puppet role doesn't exist yet, so it
+    never converges and the test doesn't wait for it. The test checks, from AWS:
+
+    - the host is Spot, launched by the group through its mixed instances policy; with no Spot capacity the test
+      fails and says so;
+    - EC2 reports nested virtualization enabled, IMDSv2 required with hop limit 1, and an encrypted gp3 root volume;
+    - the security group has no inbound rule, and nothing only a mode-off pool has exists;
+    - the termination hook and the alarms, and record_metric publishing the count the no-listening-runner alarm reads;
+    - the user data's Puppet role and facts, SEC-94's contract;
+    - the host's role, by IAM's policy simulation: it signs with the App's key, completes its own group's lifecycle
+      actions, uses SSM, and nothing else.
+    """
+    ec2_client = boto3_session.client("ec2", region_name=aws_region)
+    instance_types = NestedVirtualizationTypes(ec2_client).supported
+    assert (
+        instance_types
+    ), f"No candidate instance type has nested virtualization in {aws_region}"
+    # Up to four types: more Spot capacity for the group, each with nested virtualization and room for the slot.
+    instance_types = instance_types[:4]
+    ami_id = _ubuntu_noble_image_id(ec2_client)
+
+    terraform_module_dir = osp.join(TERRAFORM_ROOT_DIR, "runnerd")
+    for leftover in (".terraform", ".terraform.lock.hcl"):
+        leftover_path = osp.join(terraform_module_dir, leftover)
+        if osp.isdir(leftover_path):
+            rmtree(leftover_path)
+        elif osp.isfile(leftover_path):
+            remove(leftover_path)
+    with open(osp.join(terraform_module_dir, "terraform.tf"), "w") as fp:
+        fp.write(dedent(f"""
+                terraform {{
+                  required_version = "~> 1.5"
+                  required_providers {{
+                    aws = {{
+                      source  = "hashicorp/aws"
+                      version = "{aws_provider_version}"
+                    }}
+                  }}
+                }}
+                """))
+    with open(osp.join(terraform_module_dir, "terraform.tfvars"), "w") as fp:
+        fp.write(dedent(f"""
+                region                 = "{aws_region}"
+                github_org_name        = "{GITHUB_ORG_NAME}"
+                github_app_id          = {GH_APP_ID}
+                github_app_kms_key_arn = "{github_app_kms_key_arn}"
+                subnet_ids             = {json.dumps(service_network["subnet_private_ids"]["value"])}
+                ami_id                 = "{ami_id}"
+                instance_type          = "{instance_types[0]}"
+                extra_instance_types   = {json.dumps(instance_types[1:])}
+                architecture           = "{platform.machine()}"
+                python_version         = "{DEFAULT_PYTHON_VERSION}"
+                """))
+        if test_role_arn:
+            fp.write(f'role_arn = "{test_role_arn}"\n')
+
+    with terraform_apply(
+        terraform_module_dir,
+        destroy_after=not keep_after,
+        json_output=True,
+    ) as tf_output:
+        LOG.info("%s", json.dumps(tf_output, indent=4))
+        asg_name = tf_output["autoscaling_group_name"]["value"]
+        checks = RunnerdPoolChecks(boto3_session, aws_region, asg_name)
+
+        host = checks.wait_for_host()
+        checks.assert_spot_from_group(host, instance_types, hosts=1)
+        checks.assert_host(host)
+        checks.assert_no_inbound_rule(host)
+
+        assert tf_output["registration_lambda_name"]["value"] is None, tf_output
+        assert tf_output["deregistration_lambda_name"]["value"] is None, tf_output
+        checks.assert_mode_off_resources_absent(
+            RunnerdPoolChecks.state_addresses(terraform_module_dir)
+        )
+        checks.assert_termination_hook()
+        checks.assert_alarms(tf_output["alarm_topic_arn"]["value"], hosts=1)
+
+        # The no-listening-runner alarm reads what record_metric counts on GitHub with the App's KMS-signed token.
+        # Its role signs and reads no secret, as in every kms pool.
+        record_metric_lambda_name = tf_output["record_metric_lambda_name"]["value"]
+        lambda_role_arns = assert_role_name_prefixes(
+            boto3_session,
+            aws_region,
+            tf_output["runner_role_arn"]["value"],
+            asg_name,
+            {"metric": record_metric_lambda_name},
+        )
+        assert_lambdas_use_kms_key(
+            boto3_session.client("lambda", region_name=aws_region),
+            [record_metric_lambda_name],
+            github_app_kms_key_arn,
+        )
+        assert_lambda_roles_sign_only(
+            boto3_session,
+            lambda_role_arns,
+            github_app_kms_key_arn,
+            github_app_pem_secret_arn,
+        )
+        assert_record_metric_publishes(
+            boto3_session.client("cloudwatch", region_name=aws_region),
+            asg_name,
+            record_metric_lambda_name,
+        )
+
+        # SEC-94's contract: the Puppet role and its facts.
+        facts = checks.facts()
+        LOG.info("The host's facts: %s", json.dumps(facts, indent=4))
+        runnerd_facts = facts["runnerd"]
+        assert set(runnerd_facts) == RunnerdPoolChecks.FACT_NAMES, runnerd_facts
+        assert runnerd_facts == {
+            "github_org_name": GITHUB_ORG_NAME,
+            "github_app_id": GH_APP_ID,
+            "github_app_kms_key_arn": github_app_kms_key_arn,
+            "labels": [
+                "self-hosted",
+                "Linux",
+                "X64",
+                f"installation_id:{tf_output['installation_id']['value']}",
+                "awesome",
+            ],
+            "slots": 1,
+            "slot_vcpus": 2,
+            "slot_memory_gb": 4,
+            "termination_hook_name": RunnerdPoolChecks.TERMINATION_HOOK_NAME,
+            "asg_name": asg_name,
+            "aws_region": aws_region,
+        }, runnerd_facts
+
+        checks.assert_role(
+            tf_output["runner_role_arn"]["value"],
+            github_app_kms_key_arn,
+            github_app_pem_secret_arn,
+            tf_output["registration_token_secret_prefix"]["value"],
+        )
+
+
 # The input validation tests below need no AWS account: Terraform rejects an invalid
 # literal module argument while validating the configuration, which `terraform plan`
 # does before it configures any provider. The environment is stripped of AWS settings
@@ -339,12 +516,38 @@ CREDENTIALS_NONE_ERROR = "No GitHub credential is set."
 CREDENTIALS_KMS_COMBINED_ERROR = "github_app_kms_key_arn can't be combined with"
 CREDENTIALS_APP_ID_ERROR = "github_app_id is required"
 KMS_KEY_ARN_ERROR = "github_app_kms_key_arn must be a KMS key ARN"
+# SEC-95: text only the runnerd mode's checks produce. RUNNERD_INPUT_ERROR is a variable validation, the others are
+# preconditions. The instance type checks are postconditions of a data source, so they need an AWS account.
+RUNNERD_INPUT_ERROR = (
+    "runnerd's hosts, slots, slot_vcpus and slot_memory_gb must be whole numbers"
+)
+RUNNERD_AMI_ERROR = "enable_runnerd needs ami_id"
+RUNNERD_CREDENTIALS_ERROR = (
+    "enable_runnerd needs github_app_kms_key_arn and github_app_id"
+)
+RUNNERD_MODE_OFF_INPUTS_ERROR = "only a pool with runnerd mode off reads"
+RUNNERD_ROLE_GRANTS_ERROR = (
+    "enable_runnerd takes no extra_policies or extra_instance_profile_permissions"
+)
+RUNNERD_APT_AUTH_ERROR = (
+    "authFrom reads a secret, and the runnerd host's role can't read one"
+)
+RUNNERD_NESTED_VIRTUALIZATION_ERROR = "has no nested virtualization"
+RUNNERD_SLOTS_FIT_ERROR = "doesn't fit runnerd's slots"
 MODULE_INPUT_ERRORS = [
     PYTHON_VERSION_ERROR,
     CREDENTIALS_NONE_ERROR,
     CREDENTIALS_KMS_COMBINED_ERROR,
     CREDENTIALS_APP_ID_ERROR,
     KMS_KEY_ARN_ERROR,
+    RUNNERD_INPUT_ERROR,
+    RUNNERD_AMI_ERROR,
+    RUNNERD_CREDENTIALS_ERROR,
+    RUNNERD_MODE_OFF_INPUTS_ERROR,
+    RUNNERD_ROLE_GRANTS_ERROR,
+    RUNNERD_APT_AUTH_ERROR,
+    RUNNERD_NESTED_VIRTUALIZATION_ERROR,
+    RUNNERD_SLOTS_FIT_ERROR,
 ]
 
 # Credential inputs for the validation root. The ARNs are well formed but name nothing: the
@@ -360,6 +563,33 @@ KMS_KEY_ARN = (
 )
 # The validation root's credential unless a test passes its own.
 DEFAULT_CREDENTIALS = {"github_token_secret_arn": "placeholder"}
+
+# SEC-95: a runnerd pool's inputs, which a refusal test changes one at a time. The image ID is well formed but names
+# nothing. The host signs the GitHub App's JWT in KMS, so the KMS key and the App ID are its only credential.
+RUNNERD_ARGUMENTS = {
+    "enable_runnerd": True,
+    "ami_id": "ami-0123456789abcdef0",
+    "instance_type": "m7i-flex.xlarge",
+}
+RUNNERD_CREDENTIALS = {
+    "github_app_kms_key_arn": KMS_KEY_ARN,
+    "github_app_id": GH_APP_ID,
+}
+# What a runnerd pool must not set, because only a pool with the mode off reads it: a value that isn't the input's
+# default, by input name.
+RUNNERD_MODE_OFF_INPUTS = {
+    "asg_min_size": 1,
+    "asg_max_size": 2,
+    "on_demand_base_capacity": 0,
+    "warm_pool_min_size": 1,
+    "warm_pool_max_size": 1,
+    "idle_runners_target_count": 2,
+    "autoscaling_step": 2,
+    "autoscaling_scaleout_evaluation_period": 120,
+    "keypair_name": "my-key",
+    "lambda_subnet_ids": ["subnet-lambda"],
+    "allowed_drain_time": 600,
+}
 
 
 # An AWS provider that configures with no AWS account. Without credentials the provider fails
@@ -393,12 +623,16 @@ class KnownAfterApply:
     value: str
 
 
-def _terraform(args: List[str], cwd: str) -> subprocess.CompletedProcess:
+def _terraform(
+    args: List[str], cwd: str, aws_credentials: Optional[Dict[str, str]] = None
+) -> subprocess.CompletedProcess:
     """
-    Run terraform in ``cwd`` with no AWS credentials or configuration available.
+    Run terraform in ``cwd`` with no AWS credentials or configuration available, or with only the given ones.
 
     :param args: Terraform arguments, e.g. ``["plan", "-no-color"]``.
     :param cwd: Directory with the root module.
+    :param aws_credentials: ``AWS_ACCESS_KEY_ID``, ``AWS_SECRET_ACCESS_KEY`` and ``AWS_SESSION_TOKEN``, by name, for
+        a plan that reads data sources in the test account. ``None`` for none.
     :return: The completed process, with stdout and stderr captured as text.
     """
     env = {
@@ -409,6 +643,7 @@ def _terraform(args: List[str], cwd: str) -> subprocess.CompletedProcess:
             "AWS_CONFIG_FILE": os.devnull,
             "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
             "AWS_EC2_METADATA_DISABLED": "true",
+            **(aws_credentials or {}),
         }
     )
     return subprocess.run(
@@ -426,6 +661,7 @@ def _write_validation_root(
     arguments: Dict[str, Any],
     credentials: Optional[Dict[str, Any]] = None,
     dummy_aws_provider: bool = False,
+    aws_region: Optional[str] = None,
 ) -> None:
     """
     Write a root module that calls this module with the given arguments as literals.
@@ -441,10 +677,14 @@ def _write_validation_root(
         ``KnownAfterApply`` value is passed as the output of a ``terraform_data`` resource.
     :param dummy_aws_provider: Configure the AWS provider with ``DUMMY_AWS_PROVIDER``, so that
         the plan gets as far as expanding count and for_each.
+    :param aws_region: Configure the AWS provider for this region, for a plan with the test account's credentials
+        that reads the module's data sources.
     """
     if credentials is None:
         credentials = DEFAULT_CREDENTIALS
     lines = list(DUMMY_AWS_PROVIDER) if dummy_aws_provider else []
+    if aws_region:
+        lines += ['provider "aws" {', f'  region = "{aws_region}"', "}"]
     module_lines = [
         'module "actions-runner" {',
         f'  source                  = "{osp.relpath(REPO_ROOT, root_dir)}"',
@@ -469,19 +709,25 @@ def _write_validation_root(
         fp.write("\n".join(lines) + "\n")
 
 
-def _plan_validation_root(root_dir: str) -> str:
+def _plan_validation_root(
+    root_dir: str, aws_credentials: Optional[Dict[str, str]] = None
+) -> str:
     """
-    Run ``terraform plan`` on the validation root, which has no AWS account to reach.
+    Run ``terraform plan`` on the validation root, which has no AWS account to reach, or only to read from.
 
     The plan always fails: without credentials, the AWS provider can't be configured. Terraform
     still evaluates the module's variable validations and the preconditions that don't depend on
-    the AWS provider, so their errors are in the output.
+    the AWS provider, so their errors are in the output. With the test account's credentials, the
+    data sources are read, and the placeholder subnet fails the plan: nothing is ever created.
 
     :param root_dir: Directory with the initialized validation root.
+    :param aws_credentials: The test account's credentials, for a root written with ``aws_region``. ``None`` for none.
     :return: The plan's stdout and stderr, with whitespace collapsed, because Terraform wraps
         diagnostic messages.
     """
-    result = _terraform(["plan", "-input=false", "-no-color"], root_dir)
+    result = _terraform(
+        ["plan", "-input=false", "-no-color"], root_dir, aws_credentials
+    )
     output = result.stdout + result.stderr
     LOG.info("terraform plan output:\n%s", output)
     assert result.returncode != 0, output
@@ -612,6 +858,280 @@ def test_invalid_input_fails_at_plan(
             assert other_error not in flat_output, flat_output
 
 
+# SEC-95, item 3: what a runnerd pool's plan refuses without reading AWS. Each case is RUNNERD_ARGUMENTS with
+# RUNNERD_CREDENTIALS, but for one change.
+RUNNERD_REFUSALS = [
+    # The host boots an image by its ID, never one the module looks up.
+    pytest.param(
+        {**RUNNERD_ARGUMENTS, "ami_id": None},
+        RUNNERD_CREDENTIALS,
+        ["Resource precondition failed", RUNNERD_AMI_ERROR],
+        id="runnerd-without-ami-id",
+    ),
+    # The host signs the GitHub App's JWT in KMS: no other credential, and not without the App's ID.
+    pytest.param(
+        RUNNERD_ARGUMENTS,
+        {"github_token_secret_arn": TOKEN_SECRET_ARN},
+        ["Resource precondition failed", RUNNERD_CREDENTIALS_ERROR],
+        id="runnerd-with-token",
+    ),
+    pytest.param(
+        RUNNERD_ARGUMENTS,
+        {"github_app_pem_secret_arn": PEM_SECRET_ARN, "github_app_id": GH_APP_ID},
+        ["Resource precondition failed", RUNNERD_CREDENTIALS_ERROR],
+        id="runnerd-with-pem",
+    ),
+    pytest.param(
+        RUNNERD_ARGUMENTS,
+        {**RUNNERD_CREDENTIALS, "github_token_secret_arn": TOKEN_SECRET_ARN},
+        [
+            "Resource precondition failed",
+            CREDENTIALS_KMS_COMBINED_ERROR,
+            RUNNERD_CREDENTIALS_ERROR,
+        ],
+        id="runnerd-with-kms-and-token",
+    ),
+    pytest.param(
+        RUNNERD_ARGUMENTS,
+        {"github_app_kms_key_arn": KMS_KEY_ARN},
+        [
+            "Resource precondition failed",
+            CREDENTIALS_APP_ID_ERROR,
+            RUNNERD_CREDENTIALS_ERROR,
+        ],
+        id="runnerd-kms-without-app-id",
+    ),
+    pytest.param(
+        RUNNERD_ARGUMENTS,
+        {},
+        [
+            "Resource precondition failed",
+            CREDENTIALS_NONE_ERROR,
+            RUNNERD_CREDENTIALS_ERROR,
+        ],
+        id="runnerd-without-credentials",
+    ),
+    # An input only a pool with the mode off reads, set to anything but its default, so a caller isn't misled.
+    *[
+        pytest.param(
+            {**RUNNERD_ARGUMENTS, name: value},
+            RUNNERD_CREDENTIALS,
+            [
+                "Resource precondition failed",
+                RUNNERD_MODE_OFF_INPUTS_ERROR,
+                f"reads them: {name}.",
+            ],
+            id=f"runnerd-with-{name}",
+        )
+        for name, value in RUNNERD_MODE_OFF_INPUTS.items()
+    ],
+    # The host's role is item 7's grants and nothing else.
+    pytest.param(
+        {
+            **RUNNERD_ARGUMENTS,
+            "extra_policies": {"read_only": "arn:aws:iam::aws:policy/ReadOnlyAccess"},
+        },
+        RUNNERD_CREDENTIALS,
+        ["Resource precondition failed", RUNNERD_ROLE_GRANTS_ERROR],
+        id="runnerd-with-extra-policies",
+    ),
+    pytest.param(
+        {
+            **RUNNERD_ARGUMENTS,
+            "extra_instance_profile_permissions": json.dumps(
+                {
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}
+                    ],
+                }
+            ),
+        },
+        RUNNERD_CREDENTIALS,
+        ["Resource precondition failed", RUNNERD_ROLE_GRANTS_ERROR],
+        id="runnerd-with-extra-instance-profile-permissions",
+    ),
+    # An APT repository's credentials come from a secret, which the host's role can't read.
+    pytest.param(
+        {
+            **RUNNERD_ARGUMENTS,
+            "extra_repos": {
+                "private": {
+                    "source": "deb [signed-by=$KEY_FILE] https://apt.example.com noble main",
+                    "key": "placeholder",
+                    "machine": "apt.example.com",
+                    "authFrom": TOKEN_SECRET_ARN,
+                }
+            },
+        },
+        RUNNERD_CREDENTIALS,
+        ["Resource precondition failed", RUNNERD_APT_AUTH_ERROR],
+        id="runnerd-with-apt-auth",
+    ),
+    # The host's settings are counts and sizes.
+    *[
+        pytest.param(
+            {**RUNNERD_ARGUMENTS, "runnerd": {setting: value}},
+            RUNNERD_CREDENTIALS,
+            ["Invalid value for variable", RUNNERD_INPUT_ERROR],
+            id=f"runnerd-{setting}-{value}",
+        )
+        for setting, value in [
+            ("hosts", 0),
+            ("slots", 0),
+            ("slot_vcpus", 0),
+            ("slot_memory_gb", 0),
+            ("slots", 1.5),
+        ]
+    ],
+]
+
+
+@pytest.mark.parametrize("arguments, credentials, expected_errors", RUNNERD_REFUSALS)
+def test_runnerd_invalid_input_fails_at_plan(
+    validation_root, arguments, credentials, expected_errors
+):
+    """A runnerd pool's input that the mode rejects fails at plan, with the mode's own error, and reads no AWS."""
+    _write_validation_root(validation_root, arguments, credentials)
+    flat_output = _plan_validation_root(validation_root)
+
+    for expected_error in expected_errors:
+        assert expected_error in flat_output, flat_output
+    for other_error in MODULE_INPUT_ERRORS:
+        if other_error not in expected_errors:
+            assert other_error not in flat_output, flat_output
+
+
+@pytest.fixture(scope="module")
+def aws_validation_root(tmp_path_factory, aws_region) -> str:
+    """
+    Initialize a root module that calls this module with an AWS provider for the test's region.
+
+    A plan of it reads the module's data sources with the test account's credentials, and fails on the
+    placeholder subnet: it creates nothing.
+
+    :return: Path to the initialized root module directory.
+    """
+    root_dir = str(tmp_path_factory.mktemp("runnerd-instance-types"))
+    _write_validation_root(
+        root_dir, RUNNERD_ARGUMENTS, RUNNERD_CREDENTIALS, aws_region=aws_region
+    )
+    result = _terraform(["init", "-input=false", "-no-color"], root_dir)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return root_dir
+
+
+def _aws_credentials(boto3_session) -> Dict[str, str]:
+    """
+    :param boto3_session: Session with the test role's credentials.
+    :return: The credentials, as the environment variables the AWS provider reads.
+    """
+    credentials = boto3_session.get_credentials().get_frozen_credentials()
+    environment = {
+        "AWS_ACCESS_KEY_ID": credentials.access_key,
+        "AWS_SECRET_ACCESS_KEY": credentials.secret_key,
+    }
+    if credentials.token:
+        environment["AWS_SESSION_TOKEN"] = credentials.token
+    return environment
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "type-without-nested-virtualization",
+        "extra-type-without-nested-virtualization",
+        "slots-exceed-memory",
+        "slot-exceeds-vcpus",
+        "fits",
+    ],
+)
+def test_runnerd_instance_type_checked_at_plan(
+    aws_validation_root, boto3_session, aws_region, case
+):
+    """
+    SEC-95, items 5 and 6: a runnerd pool's plan refuses an instance type without nested virtualization, and one
+    that doesn't fit the slots, whether it is instance_type or one of runnerd.extra_instance_types.
+
+    EC2 tells which types have the feature, so Terraform can, and the plan reads it in the test account.
+    The plan creates nothing.
+    """
+    types = NestedVirtualizationTypes(
+        boto3_session.client("ec2", region_name=aws_region)
+    )
+    supported = types.supported
+    assert supported, f"No candidate type has nested virtualization in {aws_region}"
+    host_type = supported[0]
+    host = types.describe(host_type)
+    host_vcpus = host["VCpuInfo"]["DefaultVCpus"]
+    host_memory_gib = host["MemoryInfo"]["SizeInMiB"] // 1024
+    without = NestedVirtualizationTypes.WITHOUT_FEATURE
+    assert not types.has_feature(
+        without
+    ), f"{without} has nested virtualization in {aws_region}: pick another type for this test"
+
+    arguments, expected_errors = {
+        "type-without-nested-virtualization": (
+            {"instance_type": without},
+            [RUNNERD_NESTED_VIRTUALIZATION_ERROR, without],
+        ),
+        "extra-type-without-nested-virtualization": (
+            {
+                "instance_type": host_type,
+                "runnerd": {"slots": 1, "extra_instance_types": [without]},
+            },
+            [RUNNERD_NESTED_VIRTUALIZATION_ERROR, without],
+        ),
+        # The slots' memory can't be shared: the slots and the host's own share must fit in the type's.
+        "slots-exceed-memory": (
+            {
+                "instance_type": host_type,
+                "runnerd": {"slots": host_memory_gib // 4 + 1, "slot_memory_gb": 4},
+            },
+            [RUNNERD_SLOTS_FIT_ERROR, host_type],
+        ),
+        # The slots may share vCPUs, but no slot can have more than the host.
+        "slot-exceeds-vcpus": (
+            {
+                "instance_type": host_type,
+                "runnerd": {
+                    "slots": 1,
+                    "slot_vcpus": host_vcpus + 1,
+                    "slot_memory_gb": 1,
+                },
+            },
+            [RUNNERD_SLOTS_FIT_ERROR, host_type],
+        ),
+        "fits": (
+            {
+                "instance_type": host_type,
+                "runnerd": {
+                    "slots": 1,
+                    "slot_vcpus": host_vcpus,
+                    "slot_memory_gb": 1,
+                    "extra_instance_types": supported[1:],
+                },
+            },
+            [],
+        ),
+    }[case]
+    _write_validation_root(
+        aws_validation_root,
+        {**RUNNERD_ARGUMENTS, **arguments},
+        RUNNERD_CREDENTIALS,
+        aws_region=aws_region,
+    )
+    flat_output = _plan_validation_root(
+        aws_validation_root, _aws_credentials(boto3_session)
+    )
+
+    for expected_error in expected_errors:
+        assert expected_error in flat_output, flat_output
+    for other_error in MODULE_INPUT_ERRORS:
+        if other_error not in expected_errors:
+            assert other_error not in flat_output, flat_output
+
+
 @pytest.mark.parametrize(
     "arguments, credentials",
     [
@@ -641,6 +1161,33 @@ def test_invalid_input_fails_at_plan(
                 "github_app_pem_secret_arn": PEM_SECRET_ARN,
             },
         ),
+        # SEC-95: a runnerd pool with the host's default settings, and with its own.
+        (RUNNERD_ARGUMENTS, RUNNERD_CREDENTIALS),
+        (
+            {
+                **RUNNERD_ARGUMENTS,
+                "instance_type": "m7i-flex.2xlarge",
+                "runnerd": {
+                    "hosts": 2,
+                    "slots": 6,
+                    "slot_vcpus": 2,
+                    "slot_memory_gb": 4,
+                    "extra_instance_types": ["m7i.2xlarge", "c7i.4xlarge"],
+                },
+            },
+            RUNNERD_CREDENTIALS,
+        ),
+        # A mode-off input at its default isn't refused: only a value that would mislead is.
+        (
+            {
+                **RUNNERD_ARGUMENTS,
+                "idle_runners_target_count": 1,
+                "autoscaling_step": 1,
+                "allowed_drain_time": 900,
+                "extra_policies": {},
+            },
+            RUNNERD_CREDENTIALS,
+        ),
     ],
     ids=[
         "defaults",
@@ -650,6 +1197,9 @@ def test_invalid_input_fails_at_plan(
         "kms",
         "kms-multi-region-key",
         "token-with-pem",
+        "runnerd",
+        "runnerd-settings",
+        "runnerd-mode-off-defaults",
     ],
 )
 def test_valid_input_passes_validation(validation_root, arguments, credentials):
@@ -692,6 +1242,28 @@ def test_credential_known_after_apply_plans(validation_root, credentials):
     _write_validation_root(validation_root, {}, credentials, dummy_aws_provider=True)
     flat_output = _plan_validation_root(validation_root)
     # The provider configured, so the plan got past expanding count and for_each.
+    assert "Invalid provider configuration" not in flat_output, flat_output
+    assert "Invalid count argument" not in flat_output, flat_output
+    assert "Invalid for_each argument" not in flat_output, flat_output
+    assert "Resource precondition failed" not in flat_output, flat_output
+
+
+def test_runnerd_known_after_apply_plans(validation_root):
+    """
+    A runnerd pool whose KMS key and image are created in the same apply, so known only then, doesn't stop the plan.
+
+    No count or for_each of the mode may depend on them: only on enable_runnerd and the host's settings.
+    """
+    _write_validation_root(
+        validation_root,
+        {**RUNNERD_ARGUMENTS, "ami_id": KnownAfterApply("ami-0123456789abcdef0")},
+        {
+            "github_app_kms_key_arn": KnownAfterApply(KMS_KEY_ARN),
+            "github_app_id": GH_APP_ID,
+        },
+        dummy_aws_provider=True,
+    )
+    flat_output = _plan_validation_root(validation_root)
     assert "Invalid provider configuration" not in flat_output, flat_output
     assert "Invalid count argument" not in flat_output, flat_output
     assert "Invalid for_each argument" not in flat_output, flat_output
