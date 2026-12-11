@@ -107,6 +107,8 @@ resource "aws_key_pair" "actions-runner" {
 }
 
 resource "aws_launch_template" "actions-runner" {
+  # checkov:skip=CKV_AWS_341: a runnerd host's hop limit is 1. A mode-off pool keeps the image's default, as it always
+  # has (SEC-95 leaves it out of scope); Checkov can't tell the modes apart and reads the conditional as above 1.
   name_prefix   = "actions-runner-"
   instance_type = var.instance_type
   key_name = var.enable_runnerd ? null : (
