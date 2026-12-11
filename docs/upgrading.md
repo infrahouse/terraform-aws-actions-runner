@@ -4,6 +4,24 @@ What each release that needs your attention changes, and what to do about it, ne
 [Changelog](changelog.md) lists every change from 3.1.0 on; [Earlier releases](#earlier-releases) covers the notes from
 before it.
 
+## Upgrading to 8.0.0 (hashicorp/aws 6.33 or later)
+
+8.0.0 adds runnerd mode ([SEC-95](https://linear.app/infrahouse/issue/SEC-95)): `enable_runnerd = true` launches
+runnerd hosts instead of one runner per instance. Its launch template sets `cpu_options.nested_virtualization`, which
+the AWS provider has from 6.33.0, so the module now requires **`hashicorp/aws >= 6.33, < 7.0`** (7.0.1 allowed
+`>= 5.31, < 7.0`). That is the breaking change, whether or not you use the mode.
+
+### What you need to change
+
+- **The AWS provider.** If your configuration pins `hashicorp/aws` below 6.33, raise the constraint, for example to
+  `~> 6.33`, and run `terraform init -upgrade`. An AWS provider 5.x configuration can't use 8.0.0: upgrade the
+  provider to 6.x first, following HashiCorp's
+  [version 6 upgrade guide](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/guides/version-6-upgrade).
+- **Nothing else, with the mode off.** `enable_runnerd` is `false` by default, and then the module creates what 7.0.1
+  creates. Resources that runnerd mode leaves out got `count`, and `moved` blocks keep their addresses, so the plan
+  of a 7.0.1 pool moves them to index `[0]` and replaces, creates, updates and destroys nothing.
+  `tests/test_upgrade_mode_off.py` proves it on every pull request, for a pool with a warm pool and for a Spot pool.
+
 ## Upgrading past 7.0.0 (the host that applies needs the Lambdas' Python)
 
 7.0.0 packaged the three Lambdas with terraform-aws-lambda-monitored 2.2.1, which installed their dependencies
