@@ -15,8 +15,10 @@ import logging
 import re
 import subprocess
 from time import monotonic, sleep
-from typing import Dict, Iterable, List
+from typing import Dict, Iterable, List, Optional, Tuple, Union
+from urllib.parse import unquote
 
+import boto3
 import yaml
 
 from tests.conftest import KMS_SIGNING_ALGORITHM, _simulate
@@ -354,11 +356,13 @@ class RunnerdPoolChecks:
         self, role_arn: str, key_arn: str, pem_secret_arn: str, token_secret_prefix: str
     ) -> None:
         """
-        Fail unless the host's role may do what item 7 lists and nothing else, by ``iam:SimulatePrincipalPolicy``.
+        Fail unless the host's role may do what item 7 lists and nothing else.
 
-        It may sign with the App's key with the Lambdas' algorithm only, and with no other key; complete and extend
-        the lifecycle actions of its own group, of no other; use SSM through AWS's managed policy. It reads no secret:
-        the Deny of the registration-token secrets stays. It has no grant of the mode-off role's.
+        The role has two policies: AWS's ``AmazonSSMManagedInstanceCore`` and the module's, whose document must be
+        exactly item 7's statements and the Deny of the registration-token secrets, read from IAM, so that any other
+        grant fails. Then ``iam:SimulatePrincipalPolicy`` checks the decisions: it may sign with the App's key with the
+        Lambdas' algorithm only, and with no other key; complete and extend the lifecycle actions of its own group, of
+        no other; use SSM. It reads no secret, and has no grant of the mode-off role's.
 
         :param role_arn: The host's role, the ``runner_role_arn`` output.
         :param key_arn: The KMS key with the GitHub App's key.
@@ -384,6 +388,14 @@ class RunnerdPoolChecks:
         assert (
             len(attached) == 2
         ), f"Role {role_name} has policies besides SSM's and the module's: {attached}"
+        module_policy_arn = next(
+            policy["PolicyArn"]
+            for policy in attached
+            if ":aws:policy/" not in policy["PolicyArn"]
+        )
+        self._assert_role_policy_document(
+            module_policy_arn, key_arn, token_secret_prefix
+        )
 
         group_arn = self.group["AutoScalingGroupARN"]
         other_group_arn = re.sub(
@@ -436,6 +448,9 @@ class RunnerdPoolChecks:
                 ("implicitDeny",),
             ),
             ("cloudwatch:PutMetricData", "*", None, ("implicitDeny",)),
+            # What instance-profile adds to every role it makes, which the host's role isn't.
+            ("ec2:DescribeTags", "*", None, ("implicitDeny",)),
+            ("inspector2:StartCisSession", "*", None, ("implicitDeny",)),
             # No secret: not the App's PEM, and not a registration-token secret, which the Deny covers.
             (
                 "secretsmanager:GetSecretValue",
@@ -647,6 +662,80 @@ class RunnerdPoolChecks:
 
     # --- Private methods ---
 
+    def _assert_role_policy_document(
+        self, policy_arn: str, key_arn: str, token_secret_prefix: str
+    ) -> None:
+        """
+        Fail unless the default version of the host role's own policy holds exactly item 7's statements and the Deny.
+
+        :param policy_arn: The module's policy attached to the host's role.
+        :param key_arn: The KMS key with the GitHub App's key.
+        :param token_secret_prefix: The pool's ``registration_token_secret_prefix`` output.
+        :raises AssertionError: If the document has another statement, or one of these differs.
+        """
+        version = self._iam.get_policy(PolicyArn=policy_arn)["Policy"][
+            "DefaultVersionId"
+        ]
+        document = self._iam.get_policy_version(
+            PolicyArn=policy_arn, VersionId=version
+        )["PolicyVersion"]["Document"]
+        # botocore decodes the URL-encoded JSON; older ones return the string.
+        if isinstance(document, str):
+            document = json.loads(unquote(document))
+        LOG.info("Policy %s version %s: %s", policy_arn, version, json.dumps(document))
+
+        group_arn = self.group["AutoScalingGroupARN"]
+        partition, region, account = (
+            group_arn.split(":")[1],
+            group_arn.split(":")[3],
+            group_arn.split(":")[4],
+        )
+        expected = {
+            self._statement(
+                "SignGitHubAppJWT",
+                "Allow",
+                ["kms:Sign"],
+                [key_arn],
+                {"StringEquals": {"kms:SigningAlgorithm": KMS_SIGNING_ALGORITHM}},
+            ),
+            self._statement(
+                "OwnGroupLifecycleActions",
+                "Allow",
+                [
+                    "autoscaling:CompleteLifecycleAction",
+                    "autoscaling:RecordLifecycleActionHeartbeat",
+                ],
+                [
+                    f"arn:{partition}:autoscaling:{region}:{account}:autoScalingGroup:*:"
+                    f"autoScalingGroupName/{self._asg_name}"
+                ],
+                None,
+            ),
+            self._statement(
+                "DenyRegistrationTokenSecrets",
+                "Deny",
+                ["secretsmanager:*"],
+                [f"arn:{partition}:secretsmanager:*:*:secret:{token_secret_prefix}-*"],
+                None,
+            ),
+        }
+        statements = document["Statement"]
+        statements = statements if isinstance(statements, list) else [statements]
+        actual = {
+            self._statement(
+                statement.get("Sid"),
+                statement["Effect"],
+                statement.get("Action"),
+                statement.get("Resource"),
+                statement.get("Condition"),
+            )
+            for statement in statements
+        }
+        assert actual == expected, (
+            f"Policy {policy_arn} of the host's role isn't item 7's grants and the Deny: "
+            f"extra {sorted(map(str, actual - expected))}, missing {sorted(map(str, expected - actual))}"
+        )
+
     def _function_exists(self, function_name: str) -> bool:
         """
         :param function_name: A Lambda function's name.
@@ -687,6 +776,51 @@ class RunnerdPoolChecks:
         assert alarms, f"Alarm {alarm_name} doesn't exist"
         LOG.info("Alarm %s: %s", alarm_name, json.dumps(alarms[0], default=str))
         return alarms[0]
+
+    @staticmethod
+    def _statement(
+        sid: Optional[str],
+        effect: str,
+        actions: Union[str, List[str], None],
+        resources: Union[str, List[str], None],
+        condition: Optional[Dict],
+    ) -> Tuple:
+        """
+        A policy statement in a form that compares equal however IAM orders or nests its lists.
+
+        :param sid: The statement's ``Sid``.
+        :param effect: ``Allow`` or ``Deny``.
+        :param actions: ``Action``: one, or a list.
+        :param resources: ``Resource``: one, or a list.
+        :param condition: ``Condition``, or ``None``.
+        :return: A hashable tuple of the statement's parts.
+        """
+
+        def as_set(value: Union[str, List[str], None]) -> frozenset:
+            if value is None:
+                return frozenset()
+            return frozenset([value] if isinstance(value, str) else value)
+
+        return (
+            sid,
+            effect,
+            as_set(actions),
+            as_set(resources),
+            (
+                json.dumps(
+                    {
+                        operator: {
+                            key: sorted([value] if isinstance(value, str) else value)
+                            for key, value in keys.items()
+                        }
+                        for operator, keys in condition.items()
+                    },
+                    sort_keys=True,
+                )
+                if condition
+                else None
+            ),
+        )
 
     @staticmethod
     def _user_data(launch_template_data: Dict) -> str:

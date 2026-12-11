@@ -141,7 +141,9 @@ allocation strategy.
 
 ## The host's role
 
-The role, `actions-runner-instance-<pool>` as in a mode-off pool, may:
+The role, `actions-runner-instance-<pool>` as in a mode-off pool, is the module's own, not the instance-profile
+module's, which adds `ec2:DescribeTags` and Amazon Inspector's CIS session actions to every role it makes: a host gets
+no Inspector CIS scans. It may:
 
 - **sign the GitHub App's JWT:** `kms:Sign` on `github_app_kms_key_arn`, only with `kms:SigningAlgorithm`
   `RSASSA_PKCS1_V1_5_SHA_256` (RS256), the condition the Lambdas' roles have;

@@ -43,6 +43,8 @@ POOLS = {"warm_pool": None, "spot": 0}
 MOVED_TO_INDEX_ZERO = [
     "module.registration",
     "module.deregistration",
+    "module.instance-profile",
+    "aws_iam_policy.required",
     "tls_private_key.actions-runner",
     "aws_key_pair.actions-runner",
     "aws_vpc_security_group_ingress_rule.ssh",

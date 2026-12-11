@@ -30,10 +30,20 @@ locals {
   # APT repositories whose credentials cloud-init reads from a secret: the host's role can't read one.
   runnerd_apt_auth_repos = [for name, repo in var.extra_repos : name if repo.authFrom != null]
 
-  instance_role_permissions = (
+  # The instances' role and profile: instance-profile's with the mode off, runnerd.tf's in runnerd mode. The mode-off
+  # side names instance [0], not module.instance-profile[*]: a splat depends on the whole module, its policy too, which
+  # depends on the group's name, and so on the launch template that reads this: a cycle. Terraform reports only the
+  # chosen side's errors, so [0] of no instance in runnerd mode is no error.
+  instance_profile_arn = (
     var.enable_runnerd
-    ? one(data.aws_iam_policy_document.runnerd[*].json)
-    : data.aws_iam_policy_document.required_permissions.json
+    ? one(aws_iam_instance_profile.runnerd[*].arn)
+    : module.instance-profile[0].instance_profile_arn
+  )
+  instance_role_arn = (
+    var.enable_runnerd ? one(aws_iam_role.runnerd[*].arn) : module.instance-profile[0].instance_role_arn
+  )
+  instance_role_name_created = (
+    var.enable_runnerd ? one(aws_iam_role.runnerd[*].name) : module.instance-profile[0].instance_role_name
   )
 }
 
@@ -126,8 +136,9 @@ data "aws_ec2_instance_type" "runnerd" {
   }
 }
 
-# The host's role: sign the GitHub App's JWT, end its own lifecycle actions, and SSM (AmazonSSMManagedInstanceCore,
-# attached in main.tf). Nothing else.
+# The host's role: sign the GitHub App's JWT, end its own lifecycle actions, and SSM (AmazonSSMManagedInstanceCore).
+# Nothing else. Its own resources, not instance-profile's: that module adds ec2:DescribeTags and Amazon Inspector's
+# CIS session actions to every role it makes. Named as the mode-off pool's instance role is.
 data "aws_iam_policy_document" "runnerd" {
   count = var.enable_runnerd ? 1 : 0
 
@@ -144,7 +155,7 @@ data "aws_iam_policy_document" "runnerd" {
     }
   }
   # Heartbeats while the slots finish their jobs, then the end of the termination hook's action. Its own group
-  # only: the name comes from the user data, and the role may describe nothing.
+  # only: the name comes from the user data, and the role can't look up its group.
   statement {
     sid = "OwnGroupLifecycleActions"
     actions = [
@@ -168,6 +179,57 @@ data "aws_iam_policy_document" "runnerd" {
     actions   = ["secretsmanager:*"]
     resources = [local.registration_token_secrets_arn]
   }
+}
+
+data "aws_iam_policy_document" "runnerd_assume" {
+  count = var.enable_runnerd ? 1 : 0
+
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["ec2.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "runnerd" {
+  count              = var.enable_runnerd ? 1 : 0
+  name               = local.instance_role_name
+  description        = "A runnerd host's role: signs the GitHub App's JWT, ends its own lifecycle actions, uses SSM"
+  assume_role_policy = data.aws_iam_policy_document.runnerd_assume[0].json
+  tags = merge(
+    { module_version = local.module_version },
+    local.default_module_tags,
+  )
+}
+
+resource "aws_iam_policy" "runnerd" {
+  count       = var.enable_runnerd ? 1 : 0
+  name_prefix = "${local.instance_role_name}-"
+  description = "A runnerd host's grants (SEC-95): kms:Sign on the GitHub App's key, its own group's lifecycle actions"
+  policy      = data.aws_iam_policy_document.runnerd[0].json
+  tags        = local.default_module_tags
+}
+
+resource "aws_iam_role_policy_attachment" "runnerd" {
+  count      = var.enable_runnerd ? 1 : 0
+  role       = aws_iam_role.runnerd[0].name
+  policy_arn = aws_iam_policy.runnerd[0].arn
+}
+
+# SSM, through the AWS managed policy a mode-off pool's role has too.
+resource "aws_iam_role_policy_attachment" "runnerd_ssm" {
+  count      = var.enable_runnerd ? 1 : 0
+  role       = aws_iam_role.runnerd[0].name
+  policy_arn = data.aws_iam_policy.ssm.arn
+}
+
+resource "aws_iam_instance_profile" "runnerd" {
+  count = var.enable_runnerd ? 1 : 0
+  name  = "actions-runner-${random_string.profile-suffix.result}"
+  role  = aws_iam_role.runnerd[0].name
+  tags  = local.default_module_tags
 }
 
 # The host's user data: Puppet's runnerd_host role, with the facts it reads. The role is SEC-94's, in puppet-code;

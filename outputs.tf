@@ -1,6 +1,6 @@
 output "runner_role_arn" {
   description = "ARN of the runner instance role, the role the runner EC2 instances use, or the runnerd hosts."
-  value       = module.instance-profile.instance_role_arn
+  value       = local.instance_role_arn
 }
 
 output "runner_role_name" {
@@ -8,7 +8,7 @@ output "runner_role_name" {
     Name of the runner instance role: actions-runner-instance-<pool>, with the same <pool> as
     lambda_role_name_prefix. It never matches actions-runner-lambda-*, the prefix of the module's Lambda roles.
   EOT
-  value       = module.instance-profile.instance_role_name
+  value       = local.instance_role_name_created
 }
 
 output "lambda_role_name_prefix" {

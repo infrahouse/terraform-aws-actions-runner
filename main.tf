@@ -1,5 +1,7 @@
+# Not attached to any role; kept as it was for a pool with the mode off.
 resource "aws_iam_policy" "required" {
-  policy = local.instance_role_permissions
+  count  = var.enable_runnerd ? 0 : 1
+  policy = data.aws_iam_policy_document.required_permissions.json
 }
 
 resource "random_string" "profile-suffix" {
@@ -10,10 +12,13 @@ resource "random_string" "profile-suffix" {
 resource "random_uuid" "installation-id" {
 }
 
+# The mode-off pool's instance role. instance-profile adds ec2:DescribeTags and Amazon Inspector's CIS session actions
+# to every role it makes, and has no input to leave them out, so a runnerd host's role is made in runnerd.tf instead.
 module "instance-profile" {
+  count        = var.enable_runnerd ? 0 : 1
   source       = "registry.infrahouse.com/infrahouse/instance-profile/aws"
   version      = "2.0.0"
-  permissions  = local.instance_role_permissions
+  permissions  = data.aws_iam_policy_document.required_permissions.json
   profile_name = "actions-runner-${random_string.profile-suffix.result}"
   role_name    = local.instance_role_name
   extra_policies = merge(
@@ -109,7 +114,7 @@ resource "aws_launch_template" "actions-runner" {
   )
   image_id = local.ami_id
   iam_instance_profile {
-    arn = module.instance-profile.instance_profile_arn
+    arn = local.instance_profile_arn
   }
   block_device_mappings {
     device_name = data.aws_ami.selected.root_device_name
@@ -355,8 +360,11 @@ resource "aws_autoscaling_group" "actions-runner" {
       EOT
     }
   }
+  # The instances get their role's grants from their first boot.
   depends_on = [
-    module.instance-profile
+    module.instance-profile,
+    aws_iam_role_policy_attachment.runnerd,
+    aws_iam_role_policy_attachment.runnerd_ssm,
   ]
   timeouts {
     delete = "30m"

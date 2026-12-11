@@ -17,6 +17,16 @@ moved {
 }
 
 moved {
+  from = module.instance-profile
+  to   = module.instance-profile[0]
+}
+
+moved {
+  from = aws_iam_policy.required
+  to   = aws_iam_policy.required[0]
+}
+
+moved {
   from = tls_private_key.actions-runner
   to   = tls_private_key.actions-runner[0]
 }
