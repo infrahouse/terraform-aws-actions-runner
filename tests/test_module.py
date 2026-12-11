@@ -687,7 +687,8 @@ def _write_validation_root(
         lines += ['provider "aws" {', f'  region = "{aws_region}"', "}"]
     module_lines = [
         'module "actions-runner" {',
-        f'  source                  = "{osp.relpath(REPO_ROOT, root_dir)}"',
+        # A module source is a path with "/", on Windows too.
+        f'  source                  = "{Path(osp.relpath(REPO_ROOT, root_dir)).as_posix()}"',
         '  environment             = "development"',
         f'  github_org_name         = "{GITHUB_ORG_NAME}"',
         '  subnet_ids              = ["subnet-placeholder"]',
@@ -1319,7 +1320,7 @@ def _point_example_at_checkout(root_dir: str) -> str:
             f"with its version on the next line. Found {len(matches)} such calls."
         )
     match = matches[0]
-    local_source = f'{match["indent"]}source = "{osp.relpath(REPO_ROOT, root_dir)}"\n'
+    local_source = f'{match["indent"]}source = "{Path(osp.relpath(REPO_ROOT, root_dir)).as_posix()}"\n'
     with open(main_tf, "w") as fp:
         fp.write(content[: match.start()] + local_source + content[match.end() :])
     return match["version"]
