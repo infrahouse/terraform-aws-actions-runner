@@ -81,7 +81,11 @@ There are several community modules for GitHub Actions runners on AWS. Here's wh
   and a CloudWatch dashboard for the pool.
 - **Predictable IAM role names**: `actions-runner-instance-<pool>` and `actions-runner-lambda-<pool>-…`, with
   outputs for writing policies against them.
-- **AWS provider 5 and 6** (`>= 5.31, < 7.0`).
+- **runnerd mode** (`enable_runnerd`): a fixed group of Spot hosts with nested virtualization, each running
+  [runnerd](https://github.com/infrahouse/runnerd), which gives every job its own VM. The host signs the GitHub App's
+  JWT in KMS; it has no inbound rule, no SSH key and no registration Lambdas. See
+  [runnerd mode](runnerd.md).
+- **AWS provider 6.33 or later** (`>= 6.33, < 7.0`).
 
 ## Quick Start
 
@@ -118,6 +122,7 @@ are complete root modules for both kinds of authentication.
 - [Configuration](configuration.md) — All available options
 - [Authentication](authentication.md) — GitHub App vs Token setup
 - [Scaling](scaling.md) — Warm pool, autoscaling, and spot instances
+- [runnerd Mode](runnerd.md) — Spot hosts with a VM per job, and the facts their Puppet role reads
 - [Monitoring](monitoring.md) — Lambda alerting and compliance
 - [Examples](examples.md) — Common deployment patterns
 - [Troubleshooting](troubleshooting.md) — Common issues and solutions

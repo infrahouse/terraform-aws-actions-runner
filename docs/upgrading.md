@@ -21,6 +21,7 @@ the AWS provider has from 6.33.0, so the module now requires **`hashicorp/aws >=
   creates. Resources that runnerd mode leaves out got `count`, and `moved` blocks keep their addresses, so the plan
   of a 7.0.1 pool moves them to index `[0]` and replaces, creates, updates and destroys nothing.
   `tests/test_upgrade_mode_off.py` proves it on every pull request, for a pool with a warm pool and for a Spot pool.
+- **To use runnerd mode,** see [runnerd mode](runnerd.md). It is new: no pool switches to it on upgrade.
 
 ## Upgrading past 7.0.0 (the host that applies needs the Lambdas' Python)
 

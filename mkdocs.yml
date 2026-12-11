@@ -41,6 +41,7 @@ nav:
   - Configuration: configuration.md
   - Authentication: authentication.md
   - Scaling: scaling.md
+  - runnerd Mode: runnerd.md
   - Monitoring: monitoring.md
   - Examples: examples.md
   - Troubleshooting: troubleshooting.md

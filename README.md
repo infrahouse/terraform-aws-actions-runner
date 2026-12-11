@@ -81,7 +81,11 @@ trade-offs.
   and a CloudWatch dashboard for the pool.
 - **Predictable IAM role names**: `actions-runner-instance-<pool>` and `actions-runner-lambda-<pool>-…`, with
   outputs for writing policies against them.
-- **AWS provider 5 and 6** (`>= 5.31, < 7.0`).
+- **runnerd mode** (`enable_runnerd`): a fixed group of Spot hosts with nested virtualization, each running
+  [runnerd](https://github.com/infrahouse/runnerd), which gives every job its own VM. The host signs the GitHub App's
+  JWT in KMS; it has no inbound rule, no SSH key and no registration Lambdas. See
+  [runnerd mode](https://infrahouse.github.io/terraform-aws-actions-runner/runnerd/).
+- **AWS provider 6.33 or later** (`>= 6.33, < 7.0`).
 
 ## Quick Start
 
@@ -299,6 +303,10 @@ data "aws_iam_policy_document" "github_app_key" {
 Several pools can share one key: list each pool's `lambda_role_arn_pattern`, or use
 `arn:aws:iam::123456789012:role/actions-runner-lambda-*` for every pool in the account.
 
+In [runnerd mode](https://infrahouse.github.io/terraform-aws-actions-runner/runnerd/), the hosts sign too, to register
+their runners: add the pool's `runner_role_arn` to the `aws:PrincipalArn` values. Name that one role, not
+`actions-runner-instance-*`: a mode-off pool's instance role is one any job on its runners can use.
+
 **Network.** The registration and deregistration Lambdas run in `lambda_subnet_ids` (by default `subnet_ids`), and
 call KMS from there: those subnets need a NAT gateway or a KMS VPC endpoint (`com.amazonaws.<region>.kms`).
 record_metric runs outside the VPC.
@@ -326,6 +334,8 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
   setup
 - [Scaling](https://infrahouse.github.io/terraform-aws-actions-runner/scaling/): warm pool, autoscaling and spot
   instances
+- [runnerd Mode](https://infrahouse.github.io/terraform-aws-actions-runner/runnerd/): Spot hosts with a VM per job,
+  and the facts their Puppet role reads
 - [Monitoring](https://infrahouse.github.io/terraform-aws-actions-runner/monitoring/): alarms, the dashboard and
   Lambda alerting
 - [Examples](https://infrahouse.github.io/terraform-aws-actions-runner/examples/): common deployment patterns
@@ -463,7 +473,7 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 | <a name="input_puppet_root_directory"></a> [puppet\_root\_directory](#input\_puppet\_root\_directory) | Path where the puppet code is hosted. | `string` | `"/opt/puppet-code"` | no |
 | <a name="input_python_version"></a> [python\_version](#input\_python\_version) | Python runtime for the module's Lambda functions: python3.12 or python3.13.<br/>terraform-aws-lambda-monitored packages manylinux\_2\_28 wheels, which only the Amazon Linux 2023<br/>runtimes can load, so earlier runtimes (python3.11 and older, Amazon Linux 2) are not supported.<br/>See https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtimes.html | `string` | `"python3.12"` | no |
 | <a name="input_root_volume_size"></a> [root\_volume\_size](#input\_root\_volume\_size) | Root volume size in EC2 instance in Gigabytes | `number` | `30` | no |
-| <a name="input_runnerd"></a> [runnerd](#input\_runnerd) | The runnerd hosts, when enable\_runnerd is true; ignored otherwise.<br/>- hosts: how many hosts the group keeps in service, a fixed size.<br/>- slots, slot\_vcpus, slot\_memory\_gb: how many slots a host runs, and each slot's vCPUs and memory in GB. The<br/>  host's image must have that many slots built in (SEC-93). Every instance type must have slot\_vcpus vCPUs or<br/>  more, and memory for all the slots plus 2 GB for the host itself: slots may share vCPUs, not memory.<br/>- extra\_instance\_types: instance types besides instance\_type that the group may launch on Spot, for more Spot<br/>  capacity. Each must have nested virtualization and fit the slots, as instance\_type must. | <pre>object({<br/>    hosts                = optional(number, 1)<br/>    slots                = optional(number, 3)<br/>    slot_vcpus           = optional(number, 2)<br/>    slot_memory_gb       = optional(number, 4)<br/>    extra_instance_types = optional(list(string), [])<br/>  })</pre> | `{}` | no |
+| <a name="input_runnerd"></a> [runnerd](#input\_runnerd) | The runnerd hosts, when enable\_runnerd is true; ignored otherwise.<br/>- hosts: how many hosts the group keeps in service, a fixed size.<br/>- slots, slot\_vcpus, slot\_memory\_gb: how many slots a host runs, and each slot's vCPUs and memory in GiB. The<br/>  host's image must have that many slots built in (SEC-93). Every instance type must have slot\_vcpus vCPUs or<br/>  more, and memory for all the slots plus 2 GiB for the host itself: slots may share vCPUs, not memory.<br/>- extra\_instance\_types: instance types besides instance\_type that the group may launch on Spot, for more Spot<br/>  capacity. Each must have nested virtualization and fit the slots, as instance\_type must. | <pre>object({<br/>    hosts                = optional(number, 1)<br/>    slots                = optional(number, 3)<br/>    slot_vcpus           = optional(number, 2)<br/>    slot_memory_gb       = optional(number, 4)<br/>    extra_instance_types = optional(list(string), [])<br/>  })</pre> | `{}` | no |
 | <a name="input_subnet_ids"></a> [subnet\_ids](#input\_subnet\_ids) | List of subnet ids where the actions runner instances will be created. | `list(string)` | n/a | yes |
 | <a name="input_tags"></a> [tags](#input\_tags) | A map of tags to add to resources. | `map(string)` | `{}` | no |
 | <a name="input_ubuntu_codename"></a> [ubuntu\_codename](#input\_ubuntu\_codename) | Ubuntu version to use for the actions runner. | `string` | `"noble"` | no |
@@ -495,10 +505,11 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 - [examples/github-token](examples/github-token): runners that authenticate with a classic GitHub token
 - [examples/github-app-kms](examples/github-app-kms): runners that authenticate as a GitHub App whose key is in KMS
 - [examples/github-app](examples/github-app): runners that authenticate as a GitHub App whose key is in Secrets Manager
+- [examples/runnerd](examples/runnerd): runnerd hosts on Spot, a VM per job, signing as a GitHub App in KMS
 
 Each is a complete root module, and the test suite runs `terraform init` and `terraform validate` on each against
-this checkout. They are based on [test_data/actions-runner](test_data/actions-runner), the root module the integration
-test deploys. The [Examples](https://infrahouse.github.io/terraform-aws-actions-runner/examples/) page has more
+this checkout. They are based on [test_data/actions-runner](test_data/actions-runner) and
+[test_data/runnerd](test_data/runnerd), the root modules the integration tests deploy. The [Examples](https://infrahouse.github.io/terraform-aws-actions-runner/examples/) page has more
 patterns: spot instances, warm pool sizing, several pools in one account and alarm fan-out.
 
 ## Contributing

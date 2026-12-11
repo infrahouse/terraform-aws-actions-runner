@@ -100,9 +100,9 @@ variable "runnerd" {
   description = <<-EOT
     The runnerd hosts, when enable_runnerd is true; ignored otherwise.
     - hosts: how many hosts the group keeps in service, a fixed size.
-    - slots, slot_vcpus, slot_memory_gb: how many slots a host runs, and each slot's vCPUs and memory in GB. The
+    - slots, slot_vcpus, slot_memory_gb: how many slots a host runs, and each slot's vCPUs and memory in GiB. The
       host's image must have that many slots built in (SEC-93). Every instance type must have slot_vcpus vCPUs or
-      more, and memory for all the slots plus 2 GB for the host itself: slots may share vCPUs, not memory.
+      more, and memory for all the slots plus 2 GiB for the host itself: slots may share vCPUs, not memory.
     - extra_instance_types: instance types besides instance_type that the group may launch on Spot, for more Spot
       capacity. Each must have nested virtualization and fit the slots, as instance_type must.
   EOT
