@@ -1,5 +1,5 @@
 resource "aws_iam_policy" "required" {
-  policy = data.aws_iam_policy_document.required_permissions.json
+  policy = local.instance_role_permissions
 }
 
 resource "random_string" "profile-suffix" {
@@ -13,7 +13,7 @@ resource "random_uuid" "installation-id" {
 module "instance-profile" {
   source       = "registry.infrahouse.com/infrahouse/instance-profile/aws"
   version      = "2.0.0"
-  permissions  = data.aws_iam_policy_document.required_permissions.json
+  permissions  = local.instance_role_permissions
   profile_name = "actions-runner-${random_string.profile-suffix.result}"
   role_name    = local.instance_role_name
   extra_policies = merge(
@@ -24,7 +24,9 @@ module "instance-profile" {
   )
 }
 
+# The gha_runner role's user data: one runner per instance. runnerd mode's is module.runnerd_userdata (runnerd.tf).
 module "userdata" {
+  count   = var.enable_runnerd ? 0 : 1
   source  = "registry.infrahouse.com/infrahouse/cloud-init/aws"
   version = "2.4.1"
 
@@ -86,21 +88,26 @@ module "userdata" {
 }
 
 
+# A runnerd host takes no SSH key: its security group has no inbound rule, and SSM reaches it.
 resource "tls_private_key" "actions-runner" {
+  count     = var.enable_runnerd ? 0 : 1
   algorithm = "RSA"
 }
 
 resource "aws_key_pair" "actions-runner" {
+  count           = var.enable_runnerd ? 0 : 1
   key_name_prefix = "actions-runner-generated-"
-  public_key      = tls_private_key.actions-runner.public_key_openssh
+  public_key      = tls_private_key.actions-runner[0].public_key_openssh
   tags            = local.default_module_tags
 }
 
 resource "aws_launch_template" "actions-runner" {
   name_prefix   = "actions-runner-"
   instance_type = var.instance_type
-  key_name      = var.keypair_name == null ? aws_key_pair.actions-runner.key_name : var.keypair_name
-  image_id      = local.ami_id
+  key_name = var.enable_runnerd ? null : (
+    var.keypair_name == null ? aws_key_pair.actions-runner[0].key_name : var.keypair_name
+  )
+  image_id = local.ami_id
   iam_instance_profile {
     arn = module.instance-profile.instance_profile_arn
   }
@@ -108,6 +115,7 @@ resource "aws_launch_template" "actions-runner" {
     device_name = data.aws_ami.selected.root_device_name
     ebs {
       volume_size           = var.root_volume_size
+      volume_type           = var.enable_runnerd ? "gp3" : null
       delete_on_termination = true
       encrypted             = true
     }
@@ -115,8 +123,18 @@ resource "aws_launch_template" "actions-runner" {
   metadata_options {
     http_tokens   = "required"
     http_endpoint = "enabled"
+    # A runnerd host's metadata, and so its role, is for the host only: a packet forwarded from a slot is one hop
+    # further. A mode-off pool keeps the image's default.
+    http_put_response_hop_limit = var.enable_runnerd ? 1 : null
   }
-  user_data = module.userdata.userdata
+  # Each job's VM runs in KVM on the host, nested in the EC2 instance.
+  dynamic "cpu_options" {
+    for_each = var.enable_runnerd ? [1] : []
+    content {
+      nested_virtualization = "enabled"
+    }
+  }
+  user_data = var.enable_runnerd ? one(module.runnerd_userdata[*].userdata) : one(module.userdata[*].userdata)
   vpc_security_group_ids = [
     aws_security_group.actions-runner.id
   ]
@@ -149,17 +167,30 @@ resource "random_string" "reg_token_suffix" {
 }
 
 locals {
-  asg_name = "${aws_launch_template.actions-runner.name}-${random_string.asg_name.result}"
+  # A runnerd pool's group has a name that doesn't depend on the launch template, so the host's user data can name
+  # it: the host completes its own lifecycle actions, and its role may not look its group up.
+  mode_off_asg_name = "${aws_launch_template.actions-runner.name}-${random_string.asg_name.result}"
+  asg_name          = var.enable_runnerd ? local.runnerd_asg_name : local.mode_off_asg_name
 }
 
 resource "aws_autoscaling_group" "actions-runner" {
-  name                      = local.asg_name
-  min_size                  = var.asg_min_size == null ? length(var.subnet_ids) : var.asg_min_size
+  name = local.asg_name
+  # A runnerd pool is a fixed number of hosts. Its max leaves room for as many again, so that a replacement, by
+  # an instance refresh or at the maximum lifetime, launches the new host before the old one ends (the instance
+  # maintenance policy below).
+  min_size                  = local.asg_min
   max_size                  = local.asg_max
+  desired_capacity          = var.enable_runnerd ? var.runnerd.hosts : null
   vpc_zone_identifier       = var.subnet_ids
   max_instance_lifetime     = var.max_instance_lifetime_days * 24 * 3600
   health_check_grace_period = 0
-  wait_for_capacity_timeout = "15m"
+  # A runnerd pool doesn't wait: a Spot shortage at apply would fail it and taint the group. The alarm on hosts in
+  # service tells when the group has fewer than runnerd.hosts.
+  wait_for_capacity_timeout = var.enable_runnerd ? "0" : "15m"
+  # Until a host signals when its runners listen (slice 2), the group waits this long after a host is in service
+  # before it counts it healthy, and so before a replacement ends the host it replaces. Runners listened 162 s after
+  # boot in SEC-91's test.
+  default_instance_warmup = var.enable_runnerd ? 300 : null
 
   # Group metrics are not emitted to CloudWatch by default; enabling here
   # makes the alarms in cloudwatch.tf and the dashboard widgets actually
@@ -183,47 +214,68 @@ resource "aws_autoscaling_group" "actions-runner" {
     "GroupAndWarmPoolTotalCapacity",
   ]
   dynamic "launch_template" {
-    for_each = var.on_demand_base_capacity == null ? [1] : []
+    for_each = local.mixed_instances_policy_enabled ? [] : [1]
     content {
       id      = aws_launch_template.actions-runner.id
       version = aws_launch_template.actions-runner.latest_version
     }
   }
 
+  # A runnerd pool is all Spot: no On-Demand base, none above it, and never an On-Demand fallback. Its types, each
+  # with nested virtualization and room for the slots, give Spot more pools to launch from.
   dynamic "mixed_instances_policy" {
-    for_each = var.on_demand_base_capacity == null ? [] : [1]
+    for_each = local.mixed_instances_policy_enabled ? [1] : []
     content {
       instances_distribution {
-        on_demand_base_capacity                  = var.on_demand_base_capacity
+        on_demand_base_capacity                  = var.enable_runnerd ? 0 : var.on_demand_base_capacity
         on_demand_percentage_above_base_capacity = 0
+        spot_allocation_strategy                 = var.enable_runnerd ? "price-capacity-optimized" : null
       }
       launch_template {
         launch_template_specification {
           launch_template_id = aws_launch_template.actions-runner.id
           version            = aws_launch_template.actions-runner.latest_version
         }
+        dynamic "override" {
+          for_each = var.enable_runnerd ? local.runnerd_instance_types : []
+          content {
+            instance_type = override.value
+          }
+        }
       }
     }
   }
 
-  initial_lifecycle_hook {
-    lifecycle_transition = "autoscaling:EC2_INSTANCE_LAUNCHING"
-    name                 = local.registration_hookname
-    heartbeat_timeout    = 300
-    default_result       = "ABANDON"
+  # A runnerd host registers its own runners: it has neither launch hook.
+  dynamic "initial_lifecycle_hook" {
+    for_each = var.enable_runnerd ? [] : [
+      { name = local.registration_hookname, heartbeat_timeout = 300 },
+      { name = local.bootstrap_hookname, heartbeat_timeout = 1200 },
+    ]
+    content {
+      lifecycle_transition = "autoscaling:EC2_INSTANCE_LAUNCHING"
+      name                 = initial_lifecycle_hook.value.name
+      heartbeat_timeout    = initial_lifecycle_hook.value.heartbeat_timeout
+      default_result       = "ABANDON"
+    }
   }
 
-  initial_lifecycle_hook {
-    lifecycle_transition = "autoscaling:EC2_INSTANCE_LAUNCHING"
-    name                 = local.bootstrap_hookname
-    heartbeat_timeout    = 1200
-    default_result       = "ABANDON"
+  # Launch before terminating: a replacement at the maximum lifetime, or after a failed health check, launches the
+  # new runnerd host first, and the old one ends after the new one is healthy. A Spot interruption doesn't wait.
+  dynamic "instance_maintenance_policy" {
+    for_each = var.enable_runnerd ? [1] : []
+    content {
+      min_healthy_percentage = 100
+      max_healthy_percentage = 200
+    }
   }
 
   instance_refresh {
     strategy = "Rolling"
     preferences {
       min_healthy_percentage = 100
+      # In an instance refresh too, a runnerd host's replacement launches before the host ends.
+      max_healthy_percentage = var.enable_runnerd ? 200 : null
       # A runner protects itself from scale-in for the length of every job (gha_prerun.sh sets the
       # protection, gha_postrun.sh lifts it). With the provider's default, Ignore, a refresh leaves
       # such a runner out until the protection is lifted, and if it ends first, it ends Successful
@@ -236,7 +288,7 @@ resource "aws_autoscaling_group" "actions-runner" {
   }
 
   dynamic "warm_pool" {
-    for_each = var.on_demand_base_capacity == null ? [1] : []
+    for_each = local.warm_pool_enabled ? [1] : []
     content {
       pool_state                  = "Hibernated"
       min_size                    = local.warm_pool_min
@@ -252,10 +304,13 @@ resource "aws_autoscaling_group" "actions-runner" {
     value               = "actions-runner"
   }
 
-  tag {
-    key                 = "lambda_name"
-    propagate_at_launch = true
-    value               = module.registration.lambda_name
+  dynamic "tag" {
+    for_each = var.enable_runnerd ? [] : [one(module.registration[*].lambda_name)]
+    content {
+      key                 = "lambda_name"
+      propagate_at_launch = true
+      value               = tag.value
+    }
   }
 
   tag {
@@ -264,11 +319,15 @@ resource "aws_autoscaling_group" "actions-runner" {
     value               = local.module_version
   }
 
-  # Removed by local.inspector_unexclude_cmd once the instance has converged.
-  tag {
-    key                 = local.inspector_exclusion_tag
-    propagate_at_launch = true
-    value               = "bootstrapping"
+  # Removed by local.inspector_unexclude_cmd once the instance has converged. A runnerd host's role can't remove
+  # it, and the host has no bootstrap hook to hold it out of service until then, so it isn't excluded.
+  dynamic "tag" {
+    for_each = var.enable_runnerd ? [] : ["bootstrapping"]
+    content {
+      key                 = local.inspector_exclusion_tag
+      propagate_at_launch = true
+      value               = tag.value
+    }
   }
 
   dynamic "tag" {
@@ -284,7 +343,9 @@ resource "aws_autoscaling_group" "actions-runner" {
   }
   lifecycle {
     precondition {
-      condition     = var.on_demand_base_capacity != null ? true : var.root_volume_size >= local.instance_memory_gb + local.hibernation_volume_overhead_gb
+      condition = local.warm_pool_enabled ? (
+        var.root_volume_size >= local.instance_memory_gb + local.hibernation_volume_overhead_gb
+      ) : true
       error_message = <<-EOT
         Warm pool uses hibernation, which requires root_volume_size to be at least
         as large as the instance RAM plus some overhead.
@@ -304,11 +365,16 @@ resource "aws_autoscaling_group" "actions-runner" {
 
 
 resource "aws_autoscaling_lifecycle_hook" "terminating" {
-  name                   = local.deregistration_hookname
+  name                   = var.enable_runnerd ? local.runnerd_termination_hookname : local.deregistration_hookname
   autoscaling_group_name = aws_autoscaling_group.actions-runner.name
   lifecycle_transition   = "autoscaling:EC2_INSTANCE_TERMINATING"
   # Short per-call timeout; the on-host heartbeater extends it every 10 min
   # while a job is still running. See .claude/plans/warm-pool-protection-race.md.
+  # A runnerd host holds its end the same way while its slots finish their jobs: AWS ends an action after
+  # 100 heartbeat timeouts or 48 hours, whichever is shorter, so 1800 s allows the 48 hours. A host that dies
+  # without completing the action misses a heartbeat and ends 1800 s later.
   heartbeat_timeout = 1800
-  default_result    = "ABANDON"
+  # For a termination, both results end the instance. ABANDON skips any later hook; a runnerd pool has none, and
+  # CONTINUE says the host is done.
+  default_result = var.enable_runnerd ? "CONTINUE" : "ABANDON"
 }

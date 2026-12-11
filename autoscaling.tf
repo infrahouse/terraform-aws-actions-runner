@@ -1,4 +1,6 @@
+# Scaling on idle runners, for a pool with the mode off. A runnerd pool is a fixed number of hosts.
 resource "aws_cloudwatch_metric_alarm" "idle_runners_low" {
+  count               = var.enable_runnerd ? 0 : 1
   alarm_name          = "IdleRunnersTooLow-${aws_autoscaling_group.actions-runner.name}"
   comparison_operator = "LessThanThreshold"
   evaluation_periods  = max(1, ceil(var.autoscaling_scaleout_evaluation_period / 60))
@@ -12,10 +14,11 @@ resource "aws_cloudwatch_metric_alarm" "idle_runners_low" {
     asg_name = aws_autoscaling_group.actions-runner.name
   }
 
-  alarm_actions = [aws_autoscaling_policy.scale_out.arn]
+  alarm_actions = [aws_autoscaling_policy.scale_out[0].arn]
 }
 
 resource "aws_cloudwatch_metric_alarm" "idle_runners_high" {
+  count               = var.enable_runnerd ? 0 : 1
   alarm_name          = "IdleRunnersTooHigh-${aws_autoscaling_group.actions-runner.name}"
   comparison_operator = "GreaterThanThreshold"
   evaluation_periods  = 3
@@ -29,10 +32,11 @@ resource "aws_cloudwatch_metric_alarm" "idle_runners_high" {
     asg_name = aws_autoscaling_group.actions-runner.name
   }
 
-  alarm_actions = [aws_autoscaling_policy.scale_in.arn]
+  alarm_actions = [aws_autoscaling_policy.scale_in[0].arn]
 }
 
 resource "aws_autoscaling_policy" "scale_out" {
+  count                  = var.enable_runnerd ? 0 : 1
   name                   = "scale-out-idle-runners"
   scaling_adjustment     = var.autoscaling_step
   adjustment_type        = "ChangeInCapacity"
@@ -42,6 +46,7 @@ resource "aws_autoscaling_policy" "scale_out" {
 }
 
 resource "aws_autoscaling_policy" "scale_in" {
+  count                  = var.enable_runnerd ? 0 : 1
   name                   = "scale-in-idle-runners"
   scaling_adjustment     = -var.autoscaling_step
   adjustment_type        = "ChangeInCapacity"

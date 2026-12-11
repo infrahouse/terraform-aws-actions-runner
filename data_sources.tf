@@ -80,20 +80,25 @@ data "aws_iam_policy_document" "required_permissions" {
   # into this document, or in extra_policies, attached to the role. A caller statement with the same sid
   # can't replace it either: this document's statements override the source documents'.
   statement {
-    sid     = "DenyRegistrationTokenSecrets"
-    effect  = "Deny"
-    actions = ["secretsmanager:*"]
-    resources = [
-      format(
-        "arn:%s:secretsmanager:*:*:secret:%s-*",
-        data.aws_partition.current.partition,
-        local.registration_token_secret_prefix,
-      )
-    ]
+    sid       = "DenyRegistrationTokenSecrets"
+    effect    = "Deny"
+    actions   = ["secretsmanager:*"]
+    resources = [local.registration_token_secrets_arn]
   }
 }
 
+locals {
+  # The pool's registration-token secrets, which earlier module versions created: both instance roles deny them.
+  registration_token_secrets_arn = format(
+    "arn:%s:secretsmanager:*:*:secret:%s-*",
+    data.aws_partition.current.partition,
+    local.registration_token_secret_prefix,
+  )
+}
+
+# A runnerd host boots ami_id, never an image the module looks up.
 data "aws_ami" "ubuntu" {
+  count       = var.enable_runnerd ? 0 : 1
   most_recent = true
 
   filter {
