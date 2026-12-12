@@ -22,6 +22,17 @@ Plus one of:
 `github_app_kms_key_arn` can't be combined with the others. A token and a PEM secret may be set together, for backward
 compatibility; the token is then used. See [Authentication](authentication.md).
 
+## runnerd Mode
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `enable_runnerd` | bool | `false` | Launch runnerd hosts, a VM per job, instead of one runner per instance |
+| `runnerd` | object | `{}` | `hosts` (1), `slots` (3), `slot_vcpus` (2), `slot_memory_gb` (4), `extra_instance_types` (`[]`) |
+
+With `enable_runnerd = true`, `ami_id`, `github_app_kms_key_arn` and `github_app_id` are required, every instance type
+must have nested virtualization and fit the slots, and the plan refuses the inputs only a mode-off pool reads. See
+[runnerd mode](runnerd.md).
+
 ## Instance Configuration
 
 ### Compute
@@ -163,7 +174,7 @@ See [Architecture → IAM role naming](architecture.md#iam-role-naming).
 | Output | Description |
 |--------|-------------|
 | `autoscaling_group_name` | ASG name for monitoring queries |
-| `deregistration_log_group` | CloudWatch log group for deregistration Lambda |
+| `deregistration_log_group` | CloudWatch log group for deregistration Lambda; `null` in runnerd mode |
 | `registration_token_secret_prefix` | Deprecated: prefix of the registration-token secrets that earlier versions created; this version delivers the token over SSM |
 | `runner_role_arn` | IAM role ARN for runner instances |
 | `runner_role_name` | Instance role name, `actions-runner-instance-<pool>` |

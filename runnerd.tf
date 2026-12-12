@@ -1,0 +1,347 @@
+# runnerd mode (SEC-95): runnerd hosts instead of one runner per instance. A host runs infrahouse/runnerd, which gives
+# every job its own VM in one of the host's slots and registers the slots' runners itself, with an installation token
+# of the GitHub App whose JWT the host signs in KMS. See docs/runnerd.md.
+#
+# The mode-off pool's pieces that a host doesn't need get count = 0 here (main.tf, registration.tf, autoscaling.tf,
+# cloudwatch.tf, security_group.tf), and moved.tf keeps their addresses for a pool with the mode off.
+
+locals {
+  # The inputs that only a pool with the mode off reads, set to anything but their defaults. A runnerd pool refuses
+  # them rather than ignore them, so a caller isn't misled. Terraform lists a map's keys in lexical order.
+  runnerd_mode_off_inputs_set = [
+    for name, is_set in {
+      allowed_drain_time                     = var.allowed_drain_time != 900
+      asg_max_size                           = var.asg_max_size != null
+      asg_min_size                           = var.asg_min_size != null
+      autoscaling_scaleout_evaluation_period = var.autoscaling_scaleout_evaluation_period != 60
+      autoscaling_step                       = var.autoscaling_step != 1
+      idle_runners_target_count              = var.idle_runners_target_count != 1
+      keypair_name                           = var.keypair_name != null
+      lambda_subnet_ids                      = var.lambda_subnet_ids != null
+      on_demand_base_capacity                = var.on_demand_base_capacity != null
+      warm_pool_max_size                     = var.warm_pool_max_size != null
+      warm_pool_min_size                     = var.warm_pool_min_size != null
+    } : name if is_set
+  ]
+  # The memory an instance type needs, in MiB: the slots' and the host's own. Slots may share vCPUs, not memory.
+  runnerd_memory_needed_mib = (
+    var.runnerd.slots * var.runnerd.slot_memory_gb * 1024 + local.runnerd_host_memory_reserve_mib
+  )
+  # APT repositories whose credentials cloud-init reads from a secret: the host's role can't read one.
+  runnerd_apt_auth_repos = [for name, repo in var.extra_repos : name if repo.authFrom != null]
+
+  # The instances' role and profile: instance-profile's with the mode off, runnerd.tf's in runnerd mode. The mode-off
+  # side names instance [0], not module.instance-profile[*]: a splat depends on the whole module, its policy too, which
+  # depends on the group's name, and so on the launch template that reads this: a cycle. Terraform reports only the
+  # chosen side's errors, so [0] of no instance in runnerd mode is no error.
+  instance_profile_arn = (
+    var.enable_runnerd
+    ? one(aws_iam_instance_profile.runnerd[*].arn)
+    : module.instance-profile[0].instance_profile_arn
+  )
+  instance_role_arn = (
+    var.enable_runnerd ? one(aws_iam_role.runnerd[*].arn) : module.instance-profile[0].instance_role_arn
+  )
+  instance_role_name_created = (
+    var.enable_runnerd ? one(aws_iam_role.runnerd[*].name) : module.instance-profile[0].instance_role_name
+  )
+}
+
+# The rules of the mode's inputs, checked at plan. Like terraform_data.github_credentials, preconditions: a variable
+# validation that reads another variable needs Terraform 1.9.
+resource "terraform_data" "runnerd" {
+  count = var.enable_runnerd ? 1 : 0
+
+  lifecycle {
+    precondition {
+      condition     = var.ami_id != null
+      error_message = <<-EOT
+        enable_runnerd needs ami_id: a runnerd host boots its image by ID, the image with the slots built in (SEC-93),
+        never one the module looks up. Set ami_id.
+      EOT
+    }
+    precondition {
+      condition = (
+        var.github_app_kms_key_arn != null && var.github_app_id != null
+        && var.github_token_secret_arn == null && var.github_app_pem_secret_arn == null
+      )
+      error_message = <<-EOT
+        enable_runnerd needs github_app_kms_key_arn and github_app_id, and no other GitHub credential: the host
+        signs the GitHub App's JWT in KMS, and its role may read no secret. Remove github_token_secret_arn and
+        github_app_pem_secret_arn, and set github_app_kms_key_arn and github_app_id.
+      EOT
+    }
+    precondition {
+      condition     = length(local.runnerd_mode_off_inputs_set) == 0
+      error_message = <<-EOT
+        These inputs are set, but only a pool with runnerd mode off reads them:
+        ${join(", ", local.runnerd_mode_off_inputs_set)}.
+        Remove them: a runnerd pool's group keeps runnerd.hosts hosts on Spot, with no warm pool, no scaling on idle
+        runners, no SSH key and no registration Lambdas.
+      EOT
+    }
+    precondition {
+      condition = (
+        (var.extra_policies == null ? true : length(var.extra_policies) == 0)
+        && var.extra_instance_profile_permissions == null
+      )
+      error_message = <<-EOT
+        enable_runnerd takes no extra_policies or extra_instance_profile_permissions. The host's role may sign as the
+        GitHub App that controls the organization's runners; it has that, its own group's lifecycle actions and SSM,
+        and nothing else, so a grant can't widen what a host that runs every repository's jobs holds.
+        Remove both inputs.
+      EOT
+    }
+    precondition {
+      condition     = length(local.runnerd_apt_auth_repos) == 0
+      error_message = <<-EOT
+        extra_repos ${join(", ", local.runnerd_apt_auth_repos)}:
+        authFrom reads a secret, and the runnerd host's role can't read one. Use a repository without credentials, or
+        put its packages in the host's image.
+      EOT
+    }
+  }
+}
+
+# Every instance type the group may launch must have nested virtualization and fit the slots. EC2 reports the feature
+# per type, so the plan tells; the provider gives it as supported_cpu_features.
+data "aws_ec2_instance_type" "runnerd" {
+  for_each      = var.enable_runnerd ? toset(local.runnerd_instance_types) : toset([])
+  instance_type = each.key
+
+  lifecycle {
+    postcondition {
+      condition     = try(contains(self.supported_cpu_features, "nested-virtualization"), false)
+      error_message = <<-EOT
+        Instance type ${self.instance_type} has no nested virtualization, which a runnerd host needs for its slots' VMs.
+        EC2 reports it per type (DescribeInstanceTypes: ProcessorInfo.SupportedFeatures, "nested-virtualization").
+        Pick a type that has it, e.g. of the m7i, m7i-flex, c7i, r7i, m8i or c8i families; see docs/runnerd.md.
+      EOT
+    }
+    # Slots may share the host's vCPUs, not its memory.
+    postcondition {
+      condition = (
+        var.runnerd.slot_vcpus <= self.default_vcpus
+        && local.runnerd_memory_needed_mib <= self.memory_size
+      )
+      error_message = <<-EOT
+        Instance type ${self.instance_type} doesn't fit runnerd's slots: it has ${self.default_vcpus} vCPUs and
+        ${self.memory_size} MiB. A slot's ${var.runnerd.slot_vcpus} vCPUs must be no more than the type's, and
+        ${var.runnerd.slots} slots of ${var.runnerd.slot_memory_gb} GiB with the host's own
+        ${local.runnerd_host_memory_reserve_mib} MiB need
+        ${local.runnerd_memory_needed_mib} MiB.
+        Pick a larger type, or fewer or smaller slots.
+      EOT
+    }
+  }
+}
+
+# The host's role: sign the GitHub App's JWT, end its own lifecycle actions, and SSM (AmazonSSMManagedInstanceCore).
+# Nothing else. Its own resources, not instance-profile's: that module adds ec2:DescribeTags and Amazon Inspector's
+# CIS session actions to every role it makes. Named as the mode-off pool's instance role is.
+data "aws_iam_policy_document" "runnerd" {
+  count = var.enable_runnerd ? 1 : 0
+
+  # A job runs in a VM that can't reach the host's metadata, so it can't use this. The Lambdas' roles have the same
+  # grant, with the same condition (modules/*/main.tf).
+  statement {
+    sid       = "SignGitHubAppJWT"
+    actions   = ["kms:Sign"]
+    resources = [var.github_app_kms_key_arn]
+    condition {
+      test     = "StringEquals"
+      variable = "kms:SigningAlgorithm"
+      values   = [local.github_app_jwt_signing_algorithm]
+    }
+  }
+  # Heartbeats while the slots finish their jobs, then the end of the termination hook's action. Its own group
+  # only: the name comes from the user data, and the role can't look up its group.
+  statement {
+    sid = "OwnGroupLifecycleActions"
+    actions = [
+      "autoscaling:CompleteLifecycleAction",
+      "autoscaling:RecordLifecycleActionHeartbeat",
+    ]
+    resources = [
+      format(
+        "arn:%s:autoscaling:%s:%s:autoScalingGroup:*:autoScalingGroupName/%s",
+        data.aws_partition.current.partition,
+        data.aws_region.current.region,
+        data.aws_caller_identity.current.account_id,
+        local.asg_name,
+      )
+    ]
+  }
+  # As in the mode-off role (data_sources.tf): no grant can give the role the pool's registration-token secrets.
+  statement {
+    sid       = "DenyRegistrationTokenSecrets"
+    effect    = "Deny"
+    actions   = ["secretsmanager:*"]
+    resources = [local.registration_token_secrets_arn]
+  }
+}
+
+data "aws_iam_policy_document" "runnerd_assume" {
+  count = var.enable_runnerd ? 1 : 0
+
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["ec2.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "runnerd" {
+  count              = var.enable_runnerd ? 1 : 0
+  name               = local.instance_role_name
+  description        = "A runnerd host's role: signs the GitHub App's JWT, ends its own lifecycle actions, uses SSM"
+  assume_role_policy = data.aws_iam_policy_document.runnerd_assume[0].json
+  tags = merge(
+    { module_version = local.module_version },
+    local.default_module_tags,
+  )
+}
+
+resource "aws_iam_policy" "runnerd" {
+  count       = var.enable_runnerd ? 1 : 0
+  name_prefix = "${local.instance_role_name}-"
+  description = "A runnerd host's grants (SEC-95): kms:Sign on the GitHub App's key, its own group's lifecycle actions"
+  policy      = data.aws_iam_policy_document.runnerd[0].json
+  tags        = local.default_module_tags
+}
+
+resource "aws_iam_role_policy_attachment" "runnerd" {
+  count      = var.enable_runnerd ? 1 : 0
+  role       = aws_iam_role.runnerd[0].name
+  policy_arn = aws_iam_policy.runnerd[0].arn
+}
+
+# SSM, through the AWS managed policy a mode-off pool's role has too.
+resource "aws_iam_role_policy_attachment" "runnerd_ssm" {
+  count      = var.enable_runnerd ? 1 : 0
+  role       = aws_iam_role.runnerd[0].name
+  policy_arn = data.aws_iam_policy.ssm.arn
+}
+
+resource "aws_iam_instance_profile" "runnerd" {
+  count = var.enable_runnerd ? 1 : 0
+  name  = "actions-runner-${random_string.profile-suffix.result}"
+  role  = aws_iam_role.runnerd[0].name
+  tags  = local.default_module_tags
+}
+
+# The host's user data: Puppet's runnerd_host role, with the facts it reads. The role is SEC-94's, in puppet-code;
+# the role's name and the facts are its contract with this module (docs/runnerd.md).
+module "runnerd_userdata" {
+  count   = var.enable_runnerd ? 1 : 0
+  source  = "registry.infrahouse.com/infrahouse/cloud-init/aws"
+  version = "2.4.1"
+
+  environment              = var.environment
+  role                     = local.runnerd_puppet_role
+  puppet_debug_logging     = var.puppet_debug_logging
+  puppet_environmentpath   = var.puppet_environmentpath
+  puppet_hiera_config_path = var.puppet_hiera_config_path
+  puppet_module_path       = var.puppet_module_path
+  puppet_root_directory    = var.puppet_root_directory
+  puppet_manifest          = var.puppet_manifest
+  ubuntu_codename          = var.ubuntu_codename
+  gzip_userdata            = var.gzip_userdata
+  packages                 = var.packages
+  extra_files              = var.extra_files
+  extra_repos              = var.extra_repos
+  post_runcmd              = var.post_runcmd
+  custom_facts = {
+    runnerd = {
+      github_org_name        = var.github_org_name
+      github_app_id          = var.github_app_id
+      github_app_kms_key_arn = var.github_app_kms_key_arn
+      # GitHub's labels of a self-hosted runner, which a just-in-time runner gets only if it is given them, the
+      # pool's own label, by which record_metric counts its runners, and the caller's.
+      labels = concat(
+        ["self-hosted", "Linux", "X64", "installation_id:${random_uuid.installation-id.result}"],
+        var.extra_labels,
+      )
+      slots          = var.runnerd.slots
+      slot_vcpus     = var.runnerd.slot_vcpus
+      slot_memory_gb = var.runnerd.slot_memory_gb
+      # The host completes this hook's action for itself, in this group, in this region.
+      termination_hook_name = local.runnerd_termination_hookname
+      asg_name              = local.runnerd_asg_name
+      aws_region            = data.aws_region.current.region
+    }
+    # Not for Puppet: a new instance role gives the hosts a new launch template version, so they roll (main.tf).
+    instance_role_name = local.instance_role_name
+  }
+}
+
+# No runner listening in the pool for ten minutes: jobs wait, whether the host is broken or all its slots are busy.
+# The host's role can't publish a metric, so the count comes from record_metric, which lists the pool's online runners
+# on GitHub with the App's KMS-signed token and publishes the idle ones.
+resource "aws_cloudwatch_metric_alarm" "runnerd_no_listening_runner" {
+  count = var.enable_runnerd ? 1 : 0
+
+  alarm_name          = "RunnerdNoListeningRunner-${aws_autoscaling_group.actions-runner.name}"
+  alarm_description   = "No runner of ${aws_autoscaling_group.actions-runner.name} listened for a job in 10 minutes"
+  namespace           = "GitHubRunners"
+  metric_name         = "IdleRunners"
+  dimensions          = { asg_name = aws_autoscaling_group.actions-runner.name }
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 10
+  datapoints_to_alarm = 10
+  comparison_operator = "LessThanThreshold"
+  threshold           = 1
+  # No data means nothing counts the runners: as bad as none listening.
+  treat_missing_data = "breaching"
+  alarm_actions      = local.all_alarm_topic_arns
+}
+
+# Fewer hosts in service than the group's size for ten minutes: Spot had no capacity, or hosts fail their checks.
+resource "aws_cloudwatch_metric_alarm" "runnerd_hosts_below_size" {
+  count = var.enable_runnerd ? 1 : 0
+
+  alarm_name          = "RunnerdHostsBelowSize-${aws_autoscaling_group.actions-runner.name}"
+  alarm_description   = "${aws_autoscaling_group.actions-runner.name}: hosts in service below its size for 10 minutes"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  threshold           = 1
+  evaluation_periods  = 10
+  datapoints_to_alarm = 10
+  treat_missing_data  = "breaching"
+  alarm_actions       = local.all_alarm_topic_arns
+
+  metric_query {
+    id          = "e1"
+    expression  = "IF(m_is < m_dc, 1, 0)"
+    label       = "In service below the group's size"
+    return_data = true
+  }
+
+  metric_query {
+    id = "m_is"
+    metric {
+      metric_name = "GroupInServiceInstances"
+      namespace   = "AWS/AutoScaling"
+      period      = 60
+      stat        = "Average"
+      dimensions = {
+        AutoScalingGroupName = aws_autoscaling_group.actions-runner.name
+      }
+    }
+  }
+
+  metric_query {
+    id = "m_dc"
+    metric {
+      metric_name = "GroupDesiredCapacity"
+      namespace   = "AWS/AutoScaling"
+      period      = 60
+      stat        = "Average"
+      dimensions = {
+        AutoScalingGroupName = aws_autoscaling_group.actions-runner.name
+      }
+    }
+  }
+}

@@ -19,12 +19,21 @@ locals {
     "ubuntu/images/hvm-ssd-gp3/ubuntu-${var.ubuntu_codename}-*"
   )
 
-  ami_id             = var.ami_id == null ? data.aws_ami.ubuntu.id : var.ami_id
+  ami_id             = var.ami_id == null ? one(data.aws_ami.ubuntu[*].id) : var.ami_id
   instance_memory_gb = ceil(data.aws_ec2_instance_type.this.memory_size / 1024.0)
   # Extra space on root volume for OS, packages, and swap beyond what hibernation needs for RAM
   hibernation_volume_overhead_gb = 10
-  asg_min                        = var.asg_min_size != null ? var.asg_min_size : length(var.subnet_ids)
-  asg_max                        = var.asg_max_size != null ? var.asg_max_size : length(var.subnet_ids) + 1
+  # A runnerd pool's group keeps runnerd.hosts hosts, with room for as many again while it replaces them.
+  asg_min = var.enable_runnerd ? var.runnerd.hosts : (
+    var.asg_min_size != null ? var.asg_min_size : length(var.subnet_ids)
+  )
+  asg_max = var.enable_runnerd ? 2 * var.runnerd.hosts : (
+    var.asg_max_size != null ? var.asg_max_size : length(var.subnet_ids) + 1
+  )
+  # The group's shape. Mode off: a launch template and a warm pool, or Spot through a mixed instances policy when
+  # on_demand_base_capacity is set. runnerd mode: Spot through the policy, no warm pool.
+  mixed_instances_policy_enabled = var.enable_runnerd ? true : var.on_demand_base_capacity != null
+  warm_pool_enabled              = !local.mixed_instances_policy_enabled
   warm_pool_max                  = var.warm_pool_max_size != null ? var.warm_pool_max_size : local.asg_max
   # +1 ensures at least one pre-warmed instance is always available during scale-out
   warm_pool_min = min(
@@ -70,6 +79,17 @@ locals {
     "--resources $(ec2metadata --instance-id)",
     "--tags Key=${local.inspector_exclusion_tag}",
   ])
+
+  # SEC-95: runnerd mode. Its group's name doesn't depend on the launch template, so the host's user data can name it.
+  runnerd_asg_name             = "actions-runner-runnerd-${random_string.asg_name.result}"
+  runnerd_instance_types       = distinct(concat([var.instance_type], var.runnerd.extra_instance_types))
+  runnerd_puppet_role          = "runnerd_host"
+  runnerd_termination_hookname = "drain"
+  # Memory an instance type keeps for the host itself, besides the slots': the OS, multipassd and each VM's overhead.
+  # SEC-91's host ran 3 slots of 4 GB on 16 GB.
+  runnerd_host_memory_reserve_mib = 2048
+  # The GitHub App's JWT is RS256: the signing algorithm the Lambdas' roles, and a runnerd host's, may use.
+  github_app_jwt_signing_algorithm = "RSASSA_PKCS1_V1_5_SHA_256"
 
   all_alarm_topic_arns = concat(
     [aws_sns_topic.alarms.arn],

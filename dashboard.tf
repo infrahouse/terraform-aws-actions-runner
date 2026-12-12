@@ -1,20 +1,40 @@
 locals {
-  dashboard_region  = data.aws_region.current.name
-  warm_pool_enabled = var.on_demand_base_capacity == null
+  dashboard_region = data.aws_region.current.name
 
   dashboard_alarm_arns = concat(
     [
       aws_cloudwatch_metric_alarm.cpu_utilization_alarm.arn,
       aws_cloudwatch_metric_alarm.asg_zero_in_service.arn,
       aws_cloudwatch_metric_alarm.asg_launch_stuck.arn,
-      aws_cloudwatch_metric_alarm.runner_registration_gap.arn,
-      aws_cloudwatch_metric_alarm.idle_runners_low.arn,
-      aws_cloudwatch_metric_alarm.idle_runners_high.arn,
     ],
+    aws_cloudwatch_metric_alarm.runner_registration_gap[*].arn,
+    aws_cloudwatch_metric_alarm.idle_runners_low[*].arn,
+    aws_cloudwatch_metric_alarm.idle_runners_high[*].arn,
     aws_cloudwatch_metric_alarm.asg_at_max[*].arn,
     aws_cloudwatch_metric_alarm.asg_saturated_at_max[*].arn,
     aws_cloudwatch_metric_alarm.warm_pool_empty[*].arn,
+    aws_cloudwatch_metric_alarm.runnerd_no_listening_runner[*].arn,
+    aws_cloudwatch_metric_alarm.runnerd_hosts_below_size[*].arn,
   )
+
+  # The pool's Lambdas: all three with the mode off, record_metric alone in runnerd mode.
+  dashboard_lambdas = concat(
+    [for name in module.registration[*].lambda_name : { label = "registration", name = name }],
+    [for name in module.deregistration[*].lambda_name : { label = "deregistration", name = name }],
+    [{ label = "record_metric", name = module.record_metric.lambda_name }],
+  )
+  # A widget's metric rows: the first names the metric, the others repeat it with ".".
+  dashboard_lambda_rows = {
+    for metric, stat in { Invocations = "Sum", Errors = "Sum", Throttles = "Sum", Duration = "p95" } : metric => [
+      for index, lambda in local.dashboard_lambdas : concat(
+        index == 0 ? ["AWS/Lambda", metric, "FunctionName"] : [".", ".", "."],
+        [
+          lambda.name,
+          { label = stat == "p95" ? "${lambda.label} p95" : lambda.label, stat = stat },
+        ],
+      )
+    ]
+  }
 
   dashboard_identity_line = join(" · ", compact([
     "**env:** ${var.environment}",
@@ -78,24 +98,33 @@ locals {
         y      = 8
         width  = 12
         height = 6
-        properties = {
-          title  = "Runners (Idle / Busy) with scale thresholds"
-          view   = "timeSeries"
-          region = local.dashboard_region
-          period = 60
-          metrics = [
-            ["GitHubRunners", "IdleRunners", "asg_name", local.asg_name, { label = "Idle", stat = "Average" }],
-            [".", "BusyRunners", ".", ".", { label = "Busy", stat = "Average" }],
-          ]
-          annotations = {
-            horizontal = [
-              { value = var.idle_runners_target_count, label = "Idle scale target (low / high)", color = "#d62728" },
+        # A runnerd pool doesn't scale on idle runners: no scale target to draw.
+        properties = merge(
+          {
+            title  = var.enable_runnerd ? "Runners (Idle / Busy)" : "Runners (Idle / Busy) with scale thresholds"
+            view   = "timeSeries"
+            region = local.dashboard_region
+            period = 60
+            metrics = [
+              ["GitHubRunners", "IdleRunners", "asg_name", local.asg_name, { label = "Idle", stat = "Average" }],
+              [".", "BusyRunners", ".", ".", { label = "Busy", stat = "Average" }],
             ]
-          }
-          yAxis = {
-            left = { min = 0 }
-          }
-        }
+            yAxis = {
+              left = { min = 0 }
+            }
+          },
+          {
+            for name, annotations in {
+              annotations = {
+                horizontal = [
+                  {
+                    value = var.idle_runners_target_count, label = "Idle scale target (low / high)", color = "#d62728"
+                  },
+                ]
+              }
+            } : name => annotations if !var.enable_runnerd
+          },
+        )
       },
       {
         type   = "metric"
@@ -250,15 +279,11 @@ locals {
         width  = 8
         height = 6
         properties = {
-          title  = "Invocations"
-          view   = "timeSeries"
-          region = local.dashboard_region
-          period = 60
-          metrics = [
-            ["AWS/Lambda", "Invocations", "FunctionName", module.registration.lambda_name, { label = "registration", stat = "Sum" }],
-            [".", ".", ".", module.deregistration.lambda_name, { label = "deregistration", stat = "Sum" }],
-            [".", ".", ".", module.record_metric.lambda_name, { label = "record_metric", stat = "Sum" }],
-          ]
+          title   = "Invocations"
+          view    = "timeSeries"
+          region  = local.dashboard_region
+          period  = 60
+          metrics = local.dashboard_lambda_rows["Invocations"]
           yAxis = {
             left = { min = 0 }
           }
@@ -271,15 +296,11 @@ locals {
         width  = 8
         height = 6
         properties = {
-          title  = "Errors"
-          view   = "timeSeries"
-          region = local.dashboard_region
-          period = 60
-          metrics = [
-            ["AWS/Lambda", "Errors", "FunctionName", module.registration.lambda_name, { label = "registration", stat = "Sum" }],
-            [".", ".", ".", module.deregistration.lambda_name, { label = "deregistration", stat = "Sum" }],
-            [".", ".", ".", module.record_metric.lambda_name, { label = "record_metric", stat = "Sum" }],
-          ]
+          title   = "Errors"
+          view    = "timeSeries"
+          region  = local.dashboard_region
+          period  = 60
+          metrics = local.dashboard_lambda_rows["Errors"]
           yAxis = {
             left = { min = 0 }
           }
@@ -292,15 +313,11 @@ locals {
         width  = 8
         height = 6
         properties = {
-          title  = "Throttles"
-          view   = "timeSeries"
-          region = local.dashboard_region
-          period = 60
-          metrics = [
-            ["AWS/Lambda", "Throttles", "FunctionName", module.registration.lambda_name, { label = "registration", stat = "Sum" }],
-            [".", ".", ".", module.deregistration.lambda_name, { label = "deregistration", stat = "Sum" }],
-            [".", ".", ".", module.record_metric.lambda_name, { label = "record_metric", stat = "Sum" }],
-          ]
+          title   = "Throttles"
+          view    = "timeSeries"
+          region  = local.dashboard_region
+          period  = 60
+          metrics = local.dashboard_lambda_rows["Throttles"]
           yAxis = {
             left = { min = 0 }
           }
@@ -313,15 +330,11 @@ locals {
         width  = 24
         height = 6
         properties = {
-          title  = "p95 duration"
-          view   = "timeSeries"
-          region = local.dashboard_region
-          period = 60
-          metrics = [
-            ["AWS/Lambda", "Duration", "FunctionName", module.registration.lambda_name, { label = "registration p95", stat = "p95" }],
-            [".", ".", ".", module.deregistration.lambda_name, { label = "deregistration p95", stat = "p95" }],
-            [".", ".", ".", module.record_metric.lambda_name, { label = "record_metric p95", stat = "p95" }],
-          ]
+          title   = "p95 duration"
+          view    = "timeSeries"
+          region  = local.dashboard_region
+          period  = 60
+          metrics = local.dashboard_lambda_rows["Duration"]
           yAxis = {
             left = { min = 0, label = "ms" }
           }

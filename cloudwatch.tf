@@ -15,9 +15,9 @@ resource "aws_cloudwatch_metric_alarm" "cpu_utilization_alarm" {
 }
 
 # Skipped on fixed-size pools (asg_min == asg_max) where sitting at max is
-# the intended steady state and would alarm continuously.
+# the intended steady state and would alarm continuously, and in runnerd mode, whose max is only room to replace hosts.
 resource "aws_cloudwatch_metric_alarm" "asg_at_max" {
-  count = local.asg_min < local.asg_max ? 1 : 0
+  count = !var.enable_runnerd && local.asg_min < local.asg_max ? 1 : 0
 
   alarm_name          = "ASGAtMax-${aws_autoscaling_group.actions-runner.name}"
   comparison_operator = "GreaterThanOrEqualToThreshold"
@@ -79,7 +79,7 @@ resource "aws_cloudwatch_metric_alarm" "asg_zero_in_service" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "warm_pool_empty" {
-  count = var.on_demand_base_capacity == null ? 1 : 0
+  count = local.warm_pool_enabled ? 1 : 0
 
   alarm_name          = "WarmPoolEmpty-${aws_autoscaling_group.actions-runner.name}"
   comparison_operator = "GreaterThanOrEqualToThreshold"
@@ -153,7 +153,11 @@ resource "aws_cloudwatch_metric_alarm" "asg_launch_stuck" {
 # GitHub yet, so m_is=1 and m_busy+m_idle=0. The 5-period sustained window
 # already covers this, but > 1 adds a belt to the suspenders. The real
 # #93 failure mode is a permanent gap, which trips any positive threshold.
+#
+# A runnerd host has several runners and registers them itself: runnerd_no_listening_runner (runnerd.tf) takes this
+# alarm's place.
 resource "aws_cloudwatch_metric_alarm" "runner_registration_gap" {
+  count               = var.enable_runnerd ? 0 : 1
   alarm_name          = "RunnerRegistrationGap-${aws_autoscaling_group.actions-runner.name}"
   comparison_operator = "GreaterThanThreshold"
   threshold           = 1
@@ -212,9 +216,10 @@ resource "aws_cloudwatch_metric_alarm" "runner_registration_gap" {
 # Distinct from IdleRunnersTooLow (which triggers scale-out): here we're
 # already at max size with zero idle runners, so scale-out can't help and
 # jobs are queueing. Skipped on fixed-size pools where scaling isn't
-# available — saturation is the intended steady state.
+# available — saturation is the intended steady state. In runnerd mode, runnerd_no_listening_runner alarms when every
+# slot is busy.
 resource "aws_cloudwatch_metric_alarm" "asg_saturated_at_max" {
-  count = local.asg_min < local.asg_max ? 1 : 0
+  count = !var.enable_runnerd && local.asg_min < local.asg_max ? 1 : 0
 
   alarm_name          = "ASGSaturatedAtMax-${aws_autoscaling_group.actions-runner.name}"
   comparison_operator = "GreaterThanOrEqualToThreshold"
@@ -258,6 +263,8 @@ resource "aws_cloudwatch_metric_alarm" "asg_saturated_at_max" {
   }
 }
 
+# Kept in runnerd mode: it counts the pool's listening runners, which the host's role can't publish, for
+# runnerd_no_listening_runner (runnerd.tf).
 module "record_metric" {
   source                         = "./modules/record_metric"
   asg_name                       = aws_autoscaling_group.actions-runner.name

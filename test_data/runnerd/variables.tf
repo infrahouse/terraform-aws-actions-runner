@@ -1,0 +1,56 @@
+variable "region" {
+  description = "AWS region of the pool."
+  type        = string
+}
+
+variable "role_arn" {
+  description = "Role the AWS provider assumes, if any."
+  type        = string
+  default     = null
+}
+
+variable "github_org_name" {
+  description = "GitHub organization of the pool."
+  type        = string
+}
+
+variable "github_app_id" {
+  description = "ID of the GitHub App whose JWT the host signs in KMS."
+  type        = number
+}
+
+variable "github_app_kms_key_arn" {
+  description = "ARN of the KMS key with the GitHub App's private key."
+  type        = string
+}
+
+variable "subnet_ids" {
+  description = "Subnets of the pool's host."
+  type        = list(string)
+}
+
+variable "ami_id" {
+  description = "ID of the image the host boots."
+  type        = string
+}
+
+variable "instance_type" {
+  description = "The host's instance type, the first of the group's types."
+  type        = string
+}
+
+variable "extra_instance_types" {
+  description = "More instance types for Spot capacity."
+  type        = list(string)
+  default     = []
+}
+
+variable "architecture" {
+  description = "The CPU architecture of the record_metric Lambda: x86_64 or arm64."
+  type        = string
+}
+
+variable "python_version" {
+  description = "The record_metric Lambda's Python runtime."
+  type        = string
+}

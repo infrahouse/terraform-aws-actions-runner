@@ -10,7 +10,7 @@ This contains InfraHouse's comprehensive coding standards for Terraform, Python,
 
 ## Project Overview
 
-This is an InfraHouse Terraform module (`terraform-aws-actions-runner`) that provisions GitHub Actions self-hosted runners on AWS using EC2 Auto Scaling Groups. It supports both GitHub token and GitHub App authentication, warm pools, spot instances, and automated runner lifecycle management via Lambda functions.
+This is an InfraHouse Terraform module (`terraform-aws-actions-runner`) that provisions GitHub Actions self-hosted runners on AWS using EC2 Auto Scaling Groups. It supports both GitHub token and GitHub App authentication, warm pools, spot instances, and automated runner lifecycle management via Lambda functions. In runnerd mode (`enable_runnerd = true`, SEC-95) it launches runnerd hosts instead: a fixed group of Spot instances with nested virtualization, each running a VM per job (see "runnerd mode" below and `docs/runnerd.md`).
 
 ## Common Commands
 
@@ -21,6 +21,7 @@ make lint               # Check formatting (black --check + terraform fmt -check
 make docs               # Regenerate README.md via terraform-docs
 make test-keep          # Run integration tests, keep infrastructure after
 make test-clean         # Run integration tests, destroy infrastructure after
+make test                # Run the full suite, as CI does: test_lambdas.py, test_module.py, test_upgrade_mode_off.py
 make test-migration-keep   # Run migration tests, keep infrastructure
 make test-migration-clean  # Run migration tests, destroy infrastructure
 make clean              # Remove .terraform dirs, lockfiles, pytest cache
@@ -38,6 +39,8 @@ pytest -xvvs --aws-region=us-west-2 \
 ```
 
 Tests require AWS credentials (via `--test-role-arn`) and a GitHub token (`--github-token`). They create real AWS infrastructure (EC2 instances, ASGs, Lambdas).
+
+`test-keep` and `test-clean` run `tests/test_module.py` and `tests/test_upgrade_mode_off.py` filtered by `TEST_SELECTOR`, e.g. `TEST_SELECTOR=test_runnerd_mode` or `TEST_SELECTOR=test_upgrade_from_7_0_1`.
 
 ## Architecture
 
@@ -58,6 +61,19 @@ Each sub-module contains a Python Lambda function and EventBridge trigger:
 - **`runner_deregistration/`** — Triggered by ASG terminate lifecycle events. Removes the runner from GitHub before the instance is terminated. Uses `terraform-aws-lambda-monitored` for built-in error alerting.
 - **`record_metric/`** — Runs on a schedule via EventBridge. Publishes custom CloudWatch metrics (e.g., idle runner count) for autoscaling decisions.
 
+### runnerd mode (SEC-95)
+
+`enable_runnerd = true` (off by default) launches runnerd hosts; the host's settings are the `runnerd` object (`hosts`, `slots`, `slot_vcpus`, `slot_memory_gb`, `extra_instance_types`). Its resources are in `runnerd.tf`:
+- `terraform_data.runnerd` preconditions refuse: no `ami_id`; any credential but `github_app_kms_key_arn` with `github_app_id`; a mode-off-only input set to non-default; `extra_policies`/`extra_instance_profile_permissions`; an `extra_repos` entry with `authFrom`.
+- `data.aws_ec2_instance_type.runnerd` postconditions refuse a type without `nested-virtualization` in `supported_cpu_features`, or too small for the slots (vCPUs per slot, memory of all slots + 2 GiB).
+- The host's role (`aws_iam_role.runnerd`, its policy `data.aws_iam_policy_document.runnerd`, `aws_iam_instance_profile.runnerd`): `kms:Sign` with RS256 on the App's key, `CompleteLifecycleAction`/`RecordLifecycleActionHeartbeat` on its own group, SSM's managed policy, the registration-token-secrets Deny. Nothing else. Not `module.instance-profile`, which adds `ec2:DescribeTags` and Inspector CIS actions to every role it makes; that module has `count` (mode off only). `test_runnerd_mode` compares the role's policy document with these statements exactly.
+- `module.runnerd_userdata`: Puppet role `runnerd_host` with one structured fact, `runnerd` (the contract with SEC-94, tabled in `docs/runnerd.md`).
+- Alarms `RunnerdNoListeningRunner-<asg>` (record_metric's `IdleRunners`) and `RunnerdHostsBelowSize-<asg>`.
+
+In `main.tf`, the launch template gets `cpu_options.nested_virtualization`, hop limit 1 and gp3; the group is all Spot through the mixed instances policy, `runnerd.hosts` in size with max twice that, an instance maintenance policy and refresh preferences of 100 to 200 percent (launch before terminate), and the termination hook `drain`. Not created in runnerd mode (count 0): the registration and deregistration Lambdas, the launch hooks, the warm pool, the idle-runner alarms and scaling policies, the key pair, the SSH and ICMP ingress rules, the `gha_runner` user data. `moved.tf` keeps their addresses for mode-off pools.
+
+**With the mode off, nothing may change**: every expression must evaluate as in 7.0.1. `tests/test_upgrade_mode_off.py` applies 7.0.1 and plans this checkout; any create/update/replace/destroy fails it. A new count on an existing resource needs a `moved` block and an entry in that test's `MOVED_TO_INDEX_ZERO`.
+
 ### Authentication Flow
 
 The module supports two auth methods (configured via mutually exclusive variables):
@@ -68,7 +84,7 @@ The module supports two auth methods (configured via mutually exclusive variable
 
 - `registry.infrahouse.com/infrahouse/instance-profile/aws` — IAM instance profile
 - `registry.infrahouse.com/infrahouse/cloud-init/aws` — cloud-init/user data generation
-- Provider requirements: Terraform ~> 1.5, AWS >= 5.31 < 7.0
+- Provider requirements: Terraform ~> 1.5, AWS >= 6.33 < 7.0 (6.33 added `cpu_options.nested_virtualization`)
 
 ## Conventions
 
@@ -81,4 +97,7 @@ The module supports two auth methods (configured via mutually exclusive variable
 
 ## Testing
 
-Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure lives in `test_data/actions-runner/`. Tests are parametrized for AWS provider versions (5.x and 6.x) and authentication methods. The default test selector is `token-noble-aws-6` (set via `TEST_SELECTOR` in the Makefile).
+Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure lives in `test_data/actions-runner/` (mode off), `test_data/runnerd/` (runnerd mode) and `test_data/mode-off-upgrade/` (the 7.0.1 upgrade proof). Tests run with AWS provider `~> 6.0` and are parametrized by authentication method. The default test selector is `token-noble-aws-6` (set via `TEST_SELECTOR` in the Makefile). `make test` (CI) runs in pytest-infrahouse's default region, us-east-1; the Makefile's local targets in us-west-2.
+
+- `test_runnerd_mode` applies a runnerd pool and checks it from AWS (`tests/runnerd_checks.py`): Spot from the group's mixed instances policy (it fails, never falls back to On-Demand, when Spot has no capacity), nested virtualization, IMDS, the root volume, no inbound rule, no mode-off resources, the hook, the alarms, the facts, the host's role by IAM policy simulation. Instance types come from `NestedVirtualizationTypes` (conftest), which asks EC2 in the test's region.
+- The plan-time tests need no AWS, except `test_runnerd_instance_type_checked_at_plan`, which reads instance types with the test role and creates nothing.

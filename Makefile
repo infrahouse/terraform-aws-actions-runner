@@ -41,7 +41,8 @@ test:  ## Run tests on the module
 			--github-app-pem-secret=${GITHUB_APP_PEM_SECRET} \
 			--github-app-pem-secret-region=${GITHUB_APP_PEM_SECRET_REGION} \
 			tests/test_lambdas.py \
-			tests/test_module.py
+			tests/test_module.py \
+			tests/test_upgrade_mode_off.py
 
 
 .PHONY: bootstrap
@@ -78,7 +79,7 @@ test-keep:  ## Run a test and keep resources
 		--github-app-pem-secret=${GITHUB_APP_PEM_SECRET} \
 		--github-app-pem-secret-region=${GITHUB_APP_PEM_SECRET_REGION} \
 		--keep-after \
-		tests/test_module.py 2>&1 | tee pytest-$(shell date +%Y%m%d-%H%M%S)-output.log
+		tests/test_module.py tests/test_upgrade_mode_off.py 2>&1 | tee pytest-$(shell date +%Y%m%d-%H%M%S)-output.log
 
 .PHONY: test-clean
 test-clean:  ## Run a test and destroy resources
@@ -89,7 +90,7 @@ test-clean:  ## Run a test and destroy resources
 		--github-app-pem-secret=${GITHUB_APP_PEM_SECRET} \
 		--github-app-pem-secret-region=${GITHUB_APP_PEM_SECRET_REGION} \
 		-k $(TEST_SELECTOR) \
-		tests/test_module.py 2>&1 | tee pytest-$(shell date +%Y%m%d-%H%M%S)-output.log
+		tests/test_module.py tests/test_upgrade_mode_off.py 2>&1 | tee pytest-$(shell date +%Y%m%d-%H%M%S)-output.log
 
 .PHONY: test-migration-keep
 test-migration-keep:  ## Run migration test and keep resources
