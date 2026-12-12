@@ -408,8 +408,10 @@ def test_runnerd_mode(
         checks.assert_host(host)
         checks.assert_no_inbound_rule(host)
 
-        assert tf_output["registration_lambda_name"]["value"] is None, tf_output
-        assert tf_output["deregistration_lambda_name"]["value"] is None, tf_output
+        # The module's outputs for the two Lambdas are null in runnerd mode, and Terraform keeps no root output
+        # whose value is null: `terraform output -json` leaves them out. AWS has neither Lambda (below).
+        for name in ("registration_lambda_name", "deregistration_lambda_name"):
+            assert tf_output.get(name, {}).get("value") is None, tf_output
         checks.assert_mode_off_resources_absent(
             RunnerdPoolChecks.state_addresses(terraform_module_dir)
         )

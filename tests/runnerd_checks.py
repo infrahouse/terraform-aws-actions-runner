@@ -365,9 +365,13 @@ class RunnerdPoolChecks:
             not other_targets
         ), f"EventBridge rules of {self._asg_name} target {other_targets}"
 
-        assert "WarmPoolConfiguration" not in self._autoscaling.describe_warm_pool(
+        # As the repository's other callers read it: no key, or an empty one, is no warm pool.
+        warm_pool = self._autoscaling.describe_warm_pool(
             AutoScalingGroupName=self._asg_name
-        ), f"{self._asg_name} has a warm pool"
+        )
+        assert not warm_pool.get(
+            "WarmPoolConfiguration"
+        ), f"{self._asg_name} has a warm pool: {warm_pool}"
         policies = self._autoscaling.describe_policies(
             AutoScalingGroupName=self._asg_name
         )["ScalingPolicies"]
