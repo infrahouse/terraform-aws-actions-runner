@@ -124,6 +124,9 @@ class RunnerdPoolChecks:
     HEARTBEAT_TIMEOUT = 1800
     #: AWS's limit for one lifecycle action: 100 heartbeat timeouts, but at most 48 hours.
     GLOBAL_TIMEOUT = 48 * 3600
+    #: How long the group's launch activity may take to be Successful once the host is in service: the mode's
+    #: 300-second default instance warmup, and as long again.
+    LAUNCH_ACTIVITY_TIMEOUT = 600
     NO_LISTENING_RUNNER_ALARM = "RunnerdNoListeningRunner-{asg_name}"
     HOSTS_BELOW_SIZE_ALARM = "RunnerdHostsBelowSize-{asg_name}"
     #: The mode-off alarms on the group, none of which a runnerd pool has.
@@ -605,19 +608,7 @@ class RunnerdPoolChecks:
         tags = {tag["Key"]: tag["Value"] for tag in instance.get("Tags", [])}
         assert tags.get("aws:autoscaling:groupName") == self._asg_name, tags
         # The group launched it: a scaling activity of the group, not a run-instances call, made it.
-        activities = self._autoscaling.describe_scaling_activities(
-            AutoScalingGroupName=self._asg_name
-        )["Activities"]
-        launched = [
-            activity
-            for activity in activities
-            if activity["StatusCode"] == "Successful"
-            and f"Launching a new EC2 instance: {instance_id}"
-            in activity["Description"]
-        ]
-        assert (
-            launched
-        ), f"No successful activity of {self._asg_name} launched {instance_id}: {activities}"
+        self._wait_for_launch_activity(instance_id)
 
     def assert_termination_hook(self) -> None:
         """
@@ -910,3 +901,39 @@ class RunnerdPoolChecks:
                 if write_file["path"] == path:
                     return write_file["content"]
         raise AssertionError(f"The user data writes no {path}")
+
+    def _wait_for_launch_activity(self, instance_id: str) -> None:
+        """
+        Wait until the group's activity that launched the host is ``Successful``.
+
+        The activity stays ``WaitingForInstanceWarmup`` for the group's default instance warmup after the host is in
+        service, 300 seconds in runnerd mode, so the wait outlasts it.
+
+        :param instance_id: The host.
+        :raises AssertionError: If the activity is ``Failed`` or ``Cancelled``, or isn't ``Successful`` after
+            ``LAUNCH_ACTIVITY_TIMEOUT`` seconds, or the group has no activity that launched the host.
+        """
+        description = f"Launching a new EC2 instance: {instance_id}"
+        deadline = monotonic() + self.LAUNCH_ACTIVITY_TIMEOUT
+        while True:
+            activities = [
+                activity
+                for activity in self._autoscaling.describe_scaling_activities(
+                    AutoScalingGroupName=self._asg_name
+                )["Activities"]
+                if description in activity["Description"]
+            ]
+            statuses = [activity["StatusCode"] for activity in activities]
+            LOG.info(
+                "%s's activity launching %s: %s", self._asg_name, instance_id, statuses
+            )
+            if "Successful" in statuses:
+                return
+            assert not {"Failed", "Cancelled"} & set(
+                statuses
+            ), f"{self._asg_name}'s activity launching {instance_id} ended {statuses}: {activities}"
+            assert monotonic() < deadline, (
+                f"No activity of {self._asg_name} launched {instance_id} successfully in "
+                f"{self.LAUNCH_ACTIVITY_TIMEOUT} seconds: {activities}"
+            )
+            sleep(POLL_SECONDS)
