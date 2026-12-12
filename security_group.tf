@@ -10,7 +10,9 @@ resource "aws_security_group" "actions-runner" {
   )
 }
 
+# A runnerd host takes no inbound traffic: SSM reaches it from inside, over the egress rule.
 resource "aws_vpc_security_group_ingress_rule" "ssh" {
+  count             = var.enable_runnerd ? 0 : 1
   description       = "Allow SSH traffic"
   security_group_id = aws_security_group.actions-runner.id
   from_port         = 22
@@ -26,6 +28,7 @@ resource "aws_vpc_security_group_ingress_rule" "ssh" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "icmp" {
+  count             = var.enable_runnerd ? 0 : 1
   description       = "Allow all ICMP traffic"
   security_group_id = aws_security_group.actions-runner.id
   from_port         = -1

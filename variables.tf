@@ -10,7 +10,11 @@ variable "allowed_drain_time" {
 }
 
 variable "ami_id" {
-  description = "AMI id for EC2 instances. By default, latest Ubuntu var.ubuntu_codename."
+  description = <<-EOT
+    AMI id for EC2 instances. By default, latest Ubuntu var.ubuntu_codename.
+    Required with enable_runnerd: a runnerd host boots its image by ID (the image with the slots, SEC-93), never one
+    the module looks up.
+  EOT
   type        = string
   default     = null
 }
@@ -76,6 +80,52 @@ variable "error_rate_threshold" {
   validation {
     condition     = var.error_rate_threshold > 0 && var.error_rate_threshold <= 100
     error_message = "error_rate_threshold must be between 0 and 100"
+  }
+}
+
+variable "enable_runnerd" {
+  description = <<-EOT
+    Launch runnerd hosts instead of one runner per instance (SEC-95). A host runs infrahouse/runnerd, which gives
+    every job its own VM, restored from a snapshot, in one of the host's slots, and registers the slots' runners
+    itself. The group is a fixed number of hosts on Spot, with nested virtualization, booting ami_id, and the host's
+    role may sign the GitHub App's JWT with github_app_kms_key_arn. Off by default: the module then creates what it
+    always has. See docs/runnerd.md.
+  EOT
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "runnerd" {
+  description = <<-EOT
+    The runnerd hosts, when enable_runnerd is true; ignored otherwise.
+    - hosts: how many hosts the group keeps in service, a fixed size.
+    - slots, slot_vcpus, slot_memory_gb: how many slots a host runs, and each slot's vCPUs and memory in GiB. The
+      host's image must have that many slots built in (SEC-93). Every instance type must have slot_vcpus vCPUs or
+      more, and memory for all the slots plus 2 GiB for the host itself: slots may share vCPUs, not memory.
+    - extra_instance_types: instance types besides instance_type that the group may launch on Spot, for more Spot
+      capacity. Each must have nested virtualization and fit the slots, as instance_type must.
+  EOT
+  type = object({
+    hosts                = optional(number, 1)
+    slots                = optional(number, 3)
+    slot_vcpus           = optional(number, 2)
+    slot_memory_gb       = optional(number, 4)
+    extra_instance_types = optional(list(string), [])
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition = alltrue([
+      for value in [var.runnerd.hosts, var.runnerd.slots, var.runnerd.slot_vcpus, var.runnerd.slot_memory_gb] :
+      value >= 1 && floor(value) == value
+    ])
+    error_message = <<-EOT
+      runnerd's hosts, slots, slot_vcpus and slot_memory_gb must be whole numbers of 1 or more.
+      Got: hosts ${var.runnerd.hosts}, slots ${var.runnerd.slots}, slot_vcpus ${var.runnerd.slot_vcpus},
+      slot_memory_gb ${var.runnerd.slot_memory_gb}.
+    EOT
   }
 }
 

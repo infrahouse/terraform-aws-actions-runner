@@ -86,6 +86,18 @@ Created automatically, all routed to the module-owned SNS topic (and to any ARNs
 | `RunnerRegistrationGap-<name>` | `GroupInServiceInstances - (BusyRunners + IdleRunners) > 0` for >5 minutes | EC2 is InService but runner never registered with GitHub |
 | `ASGSaturatedAtMax-<name>` | At max size with every runner busy for 10 minutes | Scale-out cannot help; jobs are queueing |
 
+### runnerd Mode Alarms
+
+A runnerd pool ([runnerd mode](runnerd.md#alarms)) has none of the autoscaling alarms, nor `ASGAtMax`,
+`ASGSaturatedAtMax`, `WarmPoolEmpty` or `RunnerRegistrationGap`. It has two of its own:
+
+| Alarm | Condition | Why |
+|-------|-----------|-----|
+| `RunnerdNoListeningRunner-<name>` | `IdleRunners < 1` for 10 minutes, or no data | No runner listens for a job: the host is broken, or every slot is busy |
+| `RunnerdHostsBelowSize-<name>` | `GroupInServiceInstances < GroupDesiredCapacity` for 10 minutes | Spot had no capacity, or hosts fail their checks |
+
+Of the Lambdas, a runnerd pool has record_metric only, with its alarms below.
+
 ### Lambda Alarms
 
 Each Lambda function has an error alarm, a throttle alarm and a memory alarm, created by

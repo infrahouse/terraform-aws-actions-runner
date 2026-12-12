@@ -1,6 +1,6 @@
 output "runner_role_arn" {
-  description = "ARN of the runner instance role, the role the runner EC2 instances use."
-  value       = module.instance-profile.instance_role_arn
+  description = "ARN of the runner instance role, the role the runner EC2 instances use, or the runnerd hosts."
+  value       = local.instance_role_arn
 }
 
 output "runner_role_name" {
@@ -8,7 +8,7 @@ output "runner_role_name" {
     Name of the runner instance role: actions-runner-instance-<pool>, with the same <pool> as
     lambda_role_name_prefix. It never matches actions-runner-lambda-*, the prefix of the module's Lambda roles.
   EOT
-  value       = module.instance-profile.instance_role_name
+  value       = local.instance_role_name_created
 }
 
 output "lambda_role_name_prefix" {
@@ -55,18 +55,18 @@ output "registration_token_secret_prefix" {
 }
 
 output "deregistration_log_group" {
-  description = "CloudWatch log group name for the deregistration lambda"
-  value       = module.deregistration.log_group_name
+  description = "CloudWatch log group name for the deregistration lambda. null in runnerd mode, which has none."
+  value       = one(module.deregistration[*].log_group_name)
 }
 
 output "registration_lambda_name" {
-  description = "Name of the runner_registration lambda function."
-  value       = module.registration.lambda_name
+  description = "Name of the runner_registration lambda function. null in runnerd mode, which has no such Lambda."
+  value       = one(module.registration[*].lambda_name)
 }
 
 output "deregistration_lambda_name" {
-  description = "Name of the runner_deregistration lambda function."
-  value       = module.deregistration.lambda_name
+  description = "Name of the runner_deregistration lambda function. null in runnerd mode, which has no such Lambda."
+  value       = one(module.deregistration[*].lambda_name)
 }
 
 output "record_metric_lambda_name" {

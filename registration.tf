@@ -1,4 +1,6 @@
+# A runnerd host registers its own runners and removes them when it drains: neither Lambda runs for it.
 module "registration" {
+  count                            = var.enable_runnerd ? 0 : 1
   source                           = "./modules/runner_registration"
   asg_name                         = local.asg_name
   cloudwatch_log_group_retention   = var.cloudwatch_log_group_retention
@@ -19,6 +21,7 @@ module "registration" {
 }
 
 module "deregistration" {
+  count                            = var.enable_runnerd ? 0 : 1
   source                           = "./modules/runner_deregistration"
   asg_name                         = local.asg_name
   cloudwatch_log_group_retention   = var.cloudwatch_log_group_retention

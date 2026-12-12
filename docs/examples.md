@@ -189,6 +189,38 @@ module "actions_runner" {
 }
 ```
 
+## runnerd Hosts: a VM per Job
+
+runnerd hosts on Spot, each running 3 slots, one job per slot in its own VM (8.0.0 and later). The image has the slots
+built in, and the host signs the GitHub App's JWT in KMS. See [runnerd mode](runnerd.md) and
+[examples/runnerd](https://github.com/infrahouse/terraform-aws-actions-runner/tree/main/examples/runnerd).
+
+```hcl
+module "actions_runner" {
+  source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
+  version = "7.0.1"
+
+  environment     = "production"
+  github_org_name = "your-org"
+  subnet_ids      = ["subnet-abc123", "subnet-def456"]
+  alarm_emails    = ["oncall@example.com"]
+
+  enable_runnerd   = true
+  ami_id           = "ami-0123456789abcdef0"
+  instance_type    = "m7i-flex.xlarge"
+  root_volume_size = 60
+  runnerd = {
+    slots                = 3
+    slot_vcpus           = 2
+    slot_memory_gb       = 4
+    extra_instance_types = ["m7i.xlarge"]
+  }
+
+  github_app_kms_key_arn = aws_kms_external_key.github_app.arn
+  github_app_id          = 123456
+}
+```
+
 ## See Also
 
 - [Getting Started](getting-started.md)
