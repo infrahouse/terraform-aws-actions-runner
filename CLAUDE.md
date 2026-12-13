@@ -21,7 +21,7 @@ make lint               # Check formatting (black --check + terraform fmt -check
 make docs               # Regenerate README.md via terraform-docs
 make test-keep          # Run integration tests, keep infrastructure after
 make test-clean         # Run integration tests, destroy infrastructure after
-make test                # Run the full suite, as CI does: test_lambdas.py, test_module.py, test_upgrade_mode_off.py
+make test                # Run the full CI suite, including pool teardown and mode-off upgrade tests
 make test-migration-keep   # Run migration tests, keep infrastructure
 make test-migration-clean  # Run migration tests, destroy infrastructure
 make clean              # Remove .terraform dirs, lockfiles, pytest cache

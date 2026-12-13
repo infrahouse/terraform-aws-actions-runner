@@ -2,9 +2,10 @@
 
 from collections import deque
 from json import dumps
-from typing import Iterator, Optional
+from typing import Iterator, List, Optional
 
 import pytest
+from infrahouse_core import github as core_github
 from infrahouse_core.github import GitHubActions, GitHubAuth
 from requests import HTTPError, PreparedRequest, Response, Session
 
@@ -53,7 +54,9 @@ class FakeGitHub:
             response.headers["Link"] = f'<{RUNNERS_URL}{next_page}>; rel="next"'
         self.responses.append((method, response))
 
-    def list_runners(self, *runners: dict, page: str = "", next_page: str = "") -> None:
+    def list_runners(
+        self, *runners: dict, page: str = "?per_page=100", next_page: str = ""
+    ) -> None:
         """
         Queue one page of the organization runner list.
 
@@ -98,27 +101,6 @@ class FakeGitHub:
         }
 
 
-class FakeClock:
-    """Advance monotonic time only when the cleanup sleeps."""
-
-    def __init__(self) -> None:
-        self.now = 0.0
-        self.delays = []
-
-    def monotonic(self) -> float:
-        """:return: Current fake monotonic time."""
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        """
-        Advance the clock by the requested delay.
-
-        :param seconds: Number of seconds to advance.
-        """
-        self.delays.append(seconds)
-        self.now += seconds
-
-
 @pytest.fixture
 def github(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeGitHub]:
     """Exercise the pinned client with fake responses and no real GitHub requests."""
@@ -128,13 +110,19 @@ def github(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeGitHub]:
     assert not fake.responses
 
 
-@pytest.fixture
-def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
-    """Replace real waits and time reads with a deterministic clock."""
-    clock = FakeClock()
-    monkeypatch.setattr(conftest, "monotonic", clock.monotonic, raising=False)
-    monkeypatch.setattr(conftest, "sleep", clock.sleep)
-    return clock
+@pytest.fixture(autouse=True)
+def delays(monkeypatch: pytest.MonkeyPatch) -> List[float]:
+    """Advance the runner cache and teardown deadline together whenever teardown sleeps."""
+    sleeps = []
+
+    def now() -> float:
+        """:return: Elapsed seconds on the fake clock."""
+        return sum(sleeps)
+
+    monkeypatch.setattr(core_github, "monotonic", now)
+    monkeypatch.setattr(conftest, "monotonic", now)
+    monkeypatch.setattr(conftest, "sleep", sleeps.append)
+    return sleeps
 
 
 def test_deregister_all_snapshots_only_matching_runners(github: FakeGitHub) -> None:
@@ -153,7 +141,7 @@ def test_deregister_all_snapshots_only_matching_runners(github: FakeGitHub) -> N
 
 @pytest.mark.parametrize(("status", "busy"), [("online", False), ("offline", True)])
 def test_deregister_all_refreshes_busy_runner(
-    github: FakeGitHub, clock: FakeClock, status: str, busy: bool
+    github: FakeGitHub, delays: List[float], status: str, busy: bool
 ) -> None:
     """Poll a listed busy runner by ID until it is idle or offline."""
     github.list_runners(github.runner(11, busy=True))
@@ -163,12 +151,12 @@ def test_deregister_all_refreshes_busy_runner(
 
     github.pool.deregister_all()
 
-    assert len(clock.delays) == 1
+    assert delays == [10, 10]
 
 
 @pytest.mark.parametrize("explicit_reply", [True, False])
 def test_deregister_all_handles_job_assigned_after_snapshot(
-    github: FakeGitHub, clock: FakeClock, explicit_reply: bool
+    github: FakeGitHub, delays: List[float], explicit_reply: bool
 ) -> None:
     """Retry a raced deletion when its reply or a fresh lookup identifies a busy runner."""
     github.list_runners(github.runner(11))
@@ -185,7 +173,7 @@ def test_deregister_all_handles_job_assigned_after_snapshot(
 
     github.pool.deregister_all()
 
-    assert len(clock.delays) == 1
+    assert delays == [10]
 
 
 @pytest.mark.parametrize("operation", ["GET", "DELETE"])
@@ -193,20 +181,54 @@ def test_deregister_all_handles_runner_removed_by_another_cleanup(
     github: FakeGitHub, operation: str
 ) -> None:
     """Treat a runner that disappears during polling or deletion as removed."""
-    github.list_runners(github.runner(11, busy=operation == "GET"))
+    github.list_runners(github.runner(11, busy=operation == "GET"), github.runner(22))
     github.expect(operation, 404, runner_id=11)
+    if operation == "GET":
+        # Waiting for the first runner expired the second runner's list entry too.
+        github.expect(
+            "GET", 200, runner_id=22, data={"status": "online", "busy": False}
+        )
+    github.expect("DELETE", 204, runner_id=22)
 
     github.pool.deregister_all()
 
 
+def test_runner_disappears_during_ambiguous_rejection(github: FakeGitHub) -> None:
+    """A concurrent cleanup can win between a DELETE rejection and its immediate probe."""
+    github.list_runners(github.runner(11))
+    github.expect("DELETE", 422, runner_id=11)
+    github.expect("GET", 404, runner_id=11)
+
+    github.pool.deregister_all()
+
+
+def test_delete_consumes_remaining_time(
+    github: FakeGitHub, delays: List[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preserve an ambiguous 422 when the deadline rules out a fresh lookup."""
+    github.list_runners(github.runner(11))
+    github.expect("DELETE", 422, runner_id=11)
+
+    def slow_delete(
+        session: Session, request: PreparedRequest, **kwargs: object
+    ) -> Response:
+        """Simulate a DELETE that takes the entire teardown budget."""
+        if request.method == "DELETE":
+            delays.append(github.pool.DEREGISTRATION_TIMEOUT)
+        return github.send(request, **kwargs)
+
+    monkeypatch.setattr(Session, "send", slow_delete)
+    with pytest.raises(HTTPError) as exc_info:
+        github.pool.deregister_all()
+    assert exc_info.value.response.status_code == 422
+
+
 def test_deregister_all_stops_at_deadline(
-    github: FakeGitHub, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+    github: FakeGitHub, delays: List[float], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Share one deadline across the pool and identify the runner still busy at expiry."""
-    monkeypatch.setattr(conftest.PoolRunners, "DEREGISTRATION_TIMEOUT", 3)
-    monkeypatch.setattr(conftest.PoolRunners, "DEREGISTRATION_POLL_INTERVAL", 2)
+    monkeypatch.setattr(conftest.PoolRunners, "DEREGISTRATION_TIMEOUT", 13)
     github.list_runners(github.runner(11, busy=True), github.runner(22, busy=True))
-    github.expect("GET", 200, runner_id=11, data={"status": "online", "busy": True})
     github.expect("GET", 200, runner_id=11, data={"status": "online", "busy": False})
     github.expect("DELETE", 204, runner_id=11)
     github.expect("GET", 200, runner_id=22, data={"status": "online", "busy": True})
@@ -214,7 +236,7 @@ def test_deregister_all_stops_at_deadline(
     with pytest.raises(TimeoutError, match=r"Runner 22.*busy-runner.*deadline"):
         github.pool.deregister_all()
 
-    assert clock.delays == [2, 1]
+    assert delays == [10, 3]
 
 
 @pytest.mark.parametrize(
