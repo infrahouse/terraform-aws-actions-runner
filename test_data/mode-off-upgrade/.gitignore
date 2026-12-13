@@ -1,0 +1,5 @@
+terraform.tf
+main.tf
+main.tf.new
+tfplan
+.build

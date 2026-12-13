@@ -2,6 +2,38 @@
 
 All notable changes to this project will be documented in this file.
 
+## [8.0.0] - 2026-12-12
+
+### Bug Fixes
+
+- A runnerd host's role is the module's own, with item 7's grants only (SEC-95)
+- The registration hook's timeout one attribute a line, where test_lambdas reads it
+
+### Documentation
+
+- Runnerd mode, the facts its Puppet role reads, and examples/runnerd (SEC-95)
+- Wrap the lines over 120 characters that this branch added
+
+### Features
+
+- Require hashicorp/aws 6.33 or later (SEC-95)
+- Runnerd mode, a fixed group of Spot hosts with nested virtualization (SEC-95)
+
+### Testing
+
+- Prove a 7.0.1 pool upgraded with runnerd mode off changes nothing (SEC-95)
+- Runnerd mode's refusals at plan and its integration test (SEC-95)
+- Write the validation roots' module source with "/" on Windows too
+- Each instance-type case fails on its own rule; boto3 that parses nested virtualization
+- The mode-off proof applies both pools in one stack
+- The runnerd tests' helpers are methods of classes
+- Wait for the host's launch activity to succeed, past the warmup
+- Runnerd mode's null Lambda outputs are absent from terraform output
+
+### Ci
+
+- Skip CKV_AWS_341 on the launch template, with the reason
+
 ## [7.0.1] - 2026-12-06
 
 ### Bug Fixes

@@ -77,6 +77,48 @@ The warm pool keeps instances in a hibernated state:
 - When needed, they wake up in seconds (vs. minutes for cold start)
 - Disabled automatically when using spot instances (AWS limitation)
 
+## runnerd Mode
+
+With `enable_runnerd = true` ([SEC-95](https://linear.app/infrahouse/issue/SEC-95)), each instance is a runnerd host:
+[runnerd](https://github.com/infrahouse/runnerd) runs `runnerd.slots` VMs on it, one job per VM, each restored from
+its snapshot after the job, and registers each slot's just-in-time runner itself. The module then creates:
+
+- **A launch template** with `cpu_options.nested_virtualization = "enabled"`, the image by `ami_id`, IMDSv2 with hop
+  limit 1, an encrypted gp3 root volume, and user data for Puppet's `runnerd_host` role.
+- **A group of `runnerd.hosts` hosts, all Spot**, through the mixed instances policy, from `instance_type` and
+  `runnerd.extra_instance_types`, each with nested virtualization and room for the slots. A replacement launches
+  before the host it replaces ends.
+- **The termination hook `drain`**, which a host holds by heartbeats while its slots finish their jobs, up to 48 hours.
+- **The host's role**: `kms:Sign` on the GitHub App's key with RS256's algorithm, the lifecycle actions on its own
+  group, SSM. Nothing else. A job can't reach it: the host's rules drop a slot's packets to the instance metadata,
+  and its hop limit is 1.
+- **record_metric**, which counts the pool's listening runners on GitHub for the no-listening-runner alarm, and the
+  alarm on hosts in service.
+
+It doesn't create the registration and deregistration Lambdas, the launch hooks, the warm pool, the scaling on idle
+runners, a key pair or an inbound rule. [runnerd mode](runnerd.md) has the details, and the facts the host's Puppet
+role reads.
+
+```
+1. The group launches a host on Spot from the launch template
+         │
+         ▼
+2. cloud-init runs Puppet's runnerd_host role with the runnerd facts
+         │
+         ▼
+3. runnerd restores the slots and registers a runner in each, with an
+   installation token of the GitHub App, whose JWT the host signs in KMS
+         │
+         ▼
+4. A job runs in a slot's VM; after it, runnerd restores the slot and
+   registers a new runner
+         │
+         ▼
+5. At the maximum lifetime or in a refresh, a new host launches first;
+   the old one gets the drain hook, stops its idle runners, records
+   heartbeats while busy slots finish, then completes the action
+```
+
 ## Instance Lifecycle
 
 ### Launch Sequence

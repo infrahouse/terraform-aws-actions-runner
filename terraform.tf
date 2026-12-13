@@ -3,8 +3,9 @@ terraform {
   //noinspection HILUnresolvedReference
   required_providers {
     aws = {
-      source  = "hashicorp/aws"
-      version = ">= 5.31, < 7.0"
+      source = "hashicorp/aws"
+      # 6.33 is the first with cpu_options.nested_virtualization in a launch template, which runnerd mode sets.
+      version = ">= 6.33, < 7.0"
     }
     null = {
       source  = "hashicorp/null"

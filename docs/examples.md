@@ -12,7 +12,7 @@ The smallest viable configuration — a single runner authenticated with a class
 ```hcl
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "7.0.1"
+  version = "8.0.0"
 
   environment             = "production"
   github_org_name         = "your-org"
@@ -30,7 +30,7 @@ Lambdas sign with `kms:Sign`.
 ```hcl
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "7.0.1"
+  version = "8.0.0"
 
   environment     = "production"
   github_org_name = "your-org"
@@ -53,7 +53,7 @@ Preferred over classic tokens — App credentials scope cleanly to the org and r
 ```hcl
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "7.0.1"
+  version = "8.0.0"
 
   environment              = "production"
   github_org_name          = "your-org"
@@ -74,7 +74,7 @@ Use spot for the elastic tail, keep a small on-demand baseline so at least one r
 ```hcl
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "7.0.1"
+  version = "8.0.0"
 
   environment             = "production"
   github_org_name         = "your-org"
@@ -96,7 +96,7 @@ The warm pool keeps hibernated instances ready so newly scheduled jobs don't wai
 ```hcl
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "7.0.1"
+  version = "8.0.0"
 
   environment             = "production"
   github_org_name         = "your-org"
@@ -118,7 +118,7 @@ Add labels so specific workflows can target this runner pool with `runs-on: [sel
 ```hcl
 module "actions_runner_heavy" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "7.0.1"
+  version = "8.0.0"
 
   environment             = "production"
   github_org_name         = "your-org"
@@ -140,7 +140,7 @@ Deploy separate pools for different workload classes by invoking the module mult
 ```hcl
 module "runners_linux_small" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "7.0.1"
+  version = "8.0.0"
 
   environment             = "production"
   github_org_name         = "your-org"
@@ -154,7 +154,7 @@ module "runners_linux_small" {
 
 module "runners_linux_large" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "7.0.1"
+  version = "8.0.0"
 
   environment             = "production"
   github_org_name         = "your-org"
@@ -174,7 +174,7 @@ module "runners_linux_large" {
 ```hcl
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "7.0.1"
+  version = "8.0.0"
 
   environment             = "production"
   github_org_name         = "your-org"
@@ -186,6 +186,38 @@ module "actions_runner" {
     aws_sns_topic.pagerduty_bridge.arn,
     aws_sns_topic.shared_org_alerts.arn,
   ]
+}
+```
+
+## runnerd Hosts: a VM per Job
+
+runnerd hosts on Spot, each running 3 slots, one job per slot in its own VM (8.0.0 and later). The image has the slots
+built in, and the host signs the GitHub App's JWT in KMS. See [runnerd mode](runnerd.md) and
+[examples/runnerd](https://github.com/infrahouse/terraform-aws-actions-runner/tree/main/examples/runnerd).
+
+```hcl
+module "actions_runner" {
+  source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
+  version = "8.0.0"
+
+  environment     = "production"
+  github_org_name = "your-org"
+  subnet_ids      = ["subnet-abc123", "subnet-def456"]
+  alarm_emails    = ["oncall@example.com"]
+
+  enable_runnerd   = true
+  ami_id           = "ami-0123456789abcdef0"
+  instance_type    = "m7i-flex.xlarge"
+  root_volume_size = 60
+  runnerd = {
+    slots                = 3
+    slot_vcpus           = 2
+    slot_memory_gb       = 4
+    extra_instance_types = ["m7i.xlarge"]
+  }
+
+  github_app_kms_key_arn = aws_kms_external_key.github_app.arn
+  github_app_id          = 123456
 }
 ```
 
