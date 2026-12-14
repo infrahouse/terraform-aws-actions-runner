@@ -22,7 +22,7 @@ from github import GithubIntegration
 from github.Consts import MAX_JWT_EXPIRY
 from infrahouse_core.aws.asg import ASG
 from infrahouse_core.aws.asg_instance import ASGInstance
-from infrahouse_core.exceptions import IHGitHubRunnerNotFound
+from infrahouse_core.exceptions import IHGitHubRunnerBusy, IHGitHubRunnerNotFound
 from infrahouse_core.github import (
     GitHubActions,
     GitHubActionsRunner,
@@ -34,7 +34,7 @@ from infrahouse_core.logging import setup_logging
 from infrahouse_core.timeout import timeout
 from pytest_infrahouse.plugin import aws_region
 from pytest_infrahouse.utils import wait_for_instance_refresh
-from requests import HTTPError, get
+from requests import get
 from requests.exceptions import RequestException
 
 LOG = logging.getLogger(__name__)
@@ -336,12 +336,7 @@ class PoolRunners:
     """
 
     DEREGISTRATION_TIMEOUT = 300
-    DEREGISTRATION_POLL_INTERVAL = 10
-    _BUSY_DELETE_RESPONSE = re.compile(
-        r"\brunner (?:\S+ )?is (?:currently )?busy\b"
-        r"|\bis currently running a job and cannot be deleted\b",
-        re.IGNORECASE,
-    )
+    DEREGISTRATION_RETRY_INTERVAL = 10
 
     def __init__(self, gha: GitHubActions, label: str):
         self._gha = gha
@@ -383,9 +378,9 @@ class PoolRunners:
         The runners are listed first, then deleted: a deletion while the organization's listing is paged through
         shifts later runners onto pages already read, and they would be missed. A runner already gone (404), which
         the pool's deregistration Lambda or another sweep deleted in the meantime, counts as deregistered.
-        Busy runners are polled by ID under one shared deadline until they are idle or offline.
+        After a DELETE 422, infrahouse-core checks the runner by ID. Retry busy runners under one pool deadline.
 
-        :raises TimeoutError: If the poll or deletion would start after the deadline.
+        :raises TimeoutError: If the deadline expires before the next deregistration attempt.
         :raises requests.exceptions.RequestException: If a GitHub request fails for another reason.
         """
         try:
@@ -403,65 +398,36 @@ class PoolRunners:
                 self._label,
             )
             try:
-                self._remove_when_idle(runner, deadline)
+                self._remove_with_retry(runner, deadline)
             except IHGitHubRunnerNotFound:
-                # Another cleanup can remove the runner during either a poll or a DELETE.
+                # Another cleanup can win during the DELETE or its follow-up lookup.
                 LOG.info("Runner %s was already deregistered.", runner.runner_id)
             except RequestException as error:
                 self._log_github_error(error, runner.runner_id)
                 raise
 
-    def _remove_when_idle(self, runner: GitHubActionsRunner, deadline: float) -> None:
+    def _remove_with_retry(self, runner: GitHubActionsRunner, deadline: float) -> None:
         """
-        Wait for an idle or offline runner and retry if a job races the DELETE.
+        Retry only when infrahouse-core confirms the runner is busy after a refused DELETE.
 
         :param runner: A runner from the pool snapshot.
         :param deadline: Monotonic deadline shared by the pool.
-        :raises TimeoutError: If the runner cannot be removed in time.
-        :raises HTTPError: If GitHub rejects a request for another reason.
+        :raises TimeoutError: If the deadline expires before removal.
+        :raises RequestException: If GitHub rejects a request for another reason.
         """
         while monotonic() < deadline:
-            # Reading busy can fetch by ID when the 10-second live state cache expires.
-            ready = not runner.busy or runner.status == "offline"
-            if ready and monotonic() < deadline:
-                try:
-                    self._gha.deregister_runner(runner)
-                    return
-                except HTTPError as error:
-                    if not self._busy_rejection(runner, error, deadline):
-                        raise
-
-            remaining = deadline - monotonic()
-            if remaining > 0:
-                sleep(min(self.DEREGISTRATION_POLL_INTERVAL, remaining))
+            try:
+                self._gha.deregister_runner(runner)
+                return
+            except IHGitHubRunnerBusy:
+                remaining = deadline - monotonic()
+                if remaining > 0:
+                    sleep(min(self.DEREGISTRATION_RETRY_INTERVAL, remaining))
 
         raise TimeoutError(
             f"Runner {runner.runner_id} exceeded the {self.DEREGISTRATION_TIMEOUT}s busy-runner "
             f"deregistration deadline for pool {self._label}."
         )
-
-    @classmethod
-    def _busy_rejection(
-        cls, runner: GitHubActionsRunner, error: HTTPError, deadline: float
-    ) -> bool:
-        """
-        Check whether a job assignment explains a rejected DELETE.
-
-        :param runner: The runner GitHub refused to remove.
-        :param error: The failed DELETE.
-        :param deadline: Monotonic deadline for checking an ambiguous response.
-        :return: Whether the response or a fresh lookup identifies a busy runner.
-        :raises HTTPError: If GitHub refuses the lookup.
-        """
-        if error.response is None or error.response.status_code != 422:
-            return False
-        if cls._BUSY_DELETE_RESPONSE.search(error.response.text):
-            return True
-        if monotonic() >= deadline:
-            return False
-        # The cached idle check preceded the DELETE. Bypass it while the job may still be running.
-        runner.refresh()
-        return runner.busy
 
     @staticmethod
     def _log_github_error(

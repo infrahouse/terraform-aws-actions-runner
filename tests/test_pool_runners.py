@@ -5,7 +5,6 @@ from json import dumps
 from typing import Iterator, List, Optional
 
 import pytest
-from infrahouse_core import github as core_github
 from infrahouse_core.github import GitHubActions, GitHubAuth
 from requests import HTTPError, PreparedRequest, Response, Session
 
@@ -112,14 +111,13 @@ def github(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeGitHub]:
 
 @pytest.fixture(autouse=True)
 def delays(monkeypatch: pytest.MonkeyPatch) -> List[float]:
-    """Advance the runner cache and teardown deadline together whenever teardown sleeps."""
+    """Advance teardown's monotonic clock whenever it sleeps."""
     sleeps = []
 
     def now() -> float:
         """:return: Elapsed seconds on the fake clock."""
         return sum(sleeps)
 
-    monkeypatch.setattr(core_github, "monotonic", now)
     monkeypatch.setattr(conftest, "monotonic", now)
     monkeypatch.setattr(conftest, "sleep", sleeps.append)
     return sleeps
@@ -139,37 +137,18 @@ def test_deregister_all_snapshots_only_matching_runners(github: FakeGitHub) -> N
     github.pool.deregister_all()
 
 
-@pytest.mark.parametrize(("status", "busy"), [("online", False), ("offline", True)])
-def test_deregister_all_refreshes_busy_runner(
-    github: FakeGitHub, delays: List[float], status: str, busy: bool
+@pytest.mark.parametrize(
+    ("listed_busy", "status"), [(True, "online"), (False, "online"), (False, "offline")]
+)
+def test_deregister_all_retries_a_busy_runner(
+    github: FakeGitHub, delays: List[float], listed_busy: bool, status: str
 ) -> None:
-    """Poll a listed busy runner by ID until it is idle or offline."""
-    github.list_runners(github.runner(11, busy=True))
-    github.expect("GET", 200, runner_id=11, data={"status": "online", "busy": True})
-    github.expect("GET", 200, runner_id=11, data={"status": status, "busy": busy})
+    """A job can start after listing or outlive the runner's connection to GitHub."""
+    github.list_runners(github.runner(11, busy=listed_busy), github.runner(22))
+    github.expect("DELETE", 422, runner_id=11)
+    github.expect("GET", 200, runner_id=11, data={"status": status, "busy": True})
     github.expect("DELETE", 204, runner_id=11)
-
-    github.pool.deregister_all()
-
-    assert delays == [10, 10]
-
-
-@pytest.mark.parametrize("explicit_reply", [True, False])
-def test_deregister_all_handles_job_assigned_after_snapshot(
-    github: FakeGitHub, delays: List[float], explicit_reply: bool
-) -> None:
-    """Retry a raced deletion when its reply or a fresh lookup identifies a busy runner."""
-    github.list_runners(github.runner(11))
-    message = (
-        "Runner runner-11 is currently running a job and cannot be deleted."
-        if explicit_reply
-        else "Unprocessable Entity"
-    )
-    github.expect("DELETE", 422, runner_id=11, data={"message": message})
-    if not explicit_reply:
-        github.expect("GET", 200, runner_id=11, data={"status": "online", "busy": True})
-    github.expect("GET", 200, runner_id=11, data={"status": "online", "busy": False})
-    github.expect("DELETE", 204, runner_id=11)
+    github.expect("DELETE", 204, runner_id=22)
 
     github.pool.deregister_all()
 
@@ -180,24 +159,12 @@ def test_deregister_all_handles_job_assigned_after_snapshot(
 def test_deregister_all_handles_runner_removed_by_another_cleanup(
     github: FakeGitHub, operation: str
 ) -> None:
-    """Treat a runner that disappears during polling or deletion as removed."""
-    github.list_runners(github.runner(11, busy=operation == "GET"), github.runner(22))
-    github.expect(operation, 404, runner_id=11)
+    """Continue the snapshot after a 404 from DELETE or core's follow-up lookup."""
+    github.list_runners(github.runner(11), github.runner(22))
     if operation == "GET":
-        # Waiting for the first runner expired the second runner's list entry too.
-        github.expect(
-            "GET", 200, runner_id=22, data={"status": "online", "busy": False}
-        )
+        github.expect("DELETE", 422, runner_id=11)
+    github.expect(operation, 404, runner_id=11)
     github.expect("DELETE", 204, runner_id=22)
-
-    github.pool.deregister_all()
-
-
-def test_runner_disappears_during_ambiguous_rejection(github: FakeGitHub) -> None:
-    """A concurrent cleanup can win between a DELETE rejection and its immediate probe."""
-    github.list_runners(github.runner(11))
-    github.expect("DELETE", 422, runner_id=11)
-    github.expect("GET", 404, runner_id=11)
 
     github.pool.deregister_all()
 
@@ -205,9 +172,10 @@ def test_runner_disappears_during_ambiguous_rejection(github: FakeGitHub) -> Non
 def test_delete_consumes_remaining_time(
     github: FakeGitHub, delays: List[float], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Preserve an ambiguous 422 when the deadline rules out a fresh lookup."""
+    """Let core finish classifying a slow DELETE, then stop without another retry."""
     github.list_runners(github.runner(11))
     github.expect("DELETE", 422, runner_id=11)
+    github.expect("GET", 200, runner_id=11, data={"busy": True})
 
     def slow_delete(
         session: Session, request: PreparedRequest, **kwargs: object
@@ -218,9 +186,9 @@ def test_delete_consumes_remaining_time(
         return github.send(request, **kwargs)
 
     monkeypatch.setattr(Session, "send", slow_delete)
-    with pytest.raises(HTTPError) as exc_info:
+    with pytest.raises(TimeoutError, match="Runner 11"):
         github.pool.deregister_all()
-    assert exc_info.value.response.status_code == 422
+    assert delays == [github.pool.DEREGISTRATION_TIMEOUT]
 
 
 def test_deregister_all_stops_at_deadline(
@@ -228,10 +196,12 @@ def test_deregister_all_stops_at_deadline(
 ) -> None:
     """Share one deadline across the pool and identify the runner still busy at expiry."""
     monkeypatch.setattr(conftest.PoolRunners, "DEREGISTRATION_TIMEOUT", 13)
-    github.list_runners(github.runner(11, busy=True), github.runner(22, busy=True))
-    github.expect("GET", 200, runner_id=11, data={"status": "online", "busy": False})
+    github.list_runners(github.runner(11), github.runner(22))
+    github.expect("DELETE", 422, runner_id=11)
+    github.expect("GET", 200, runner_id=11, data={"busy": True})
     github.expect("DELETE", 204, runner_id=11)
-    github.expect("GET", 200, runner_id=22, data={"status": "online", "busy": True})
+    github.expect("DELETE", 422, runner_id=22)
+    github.expect("GET", 200, runner_id=22, data={"busy": True})
 
     with pytest.raises(TimeoutError, match=r"Runner 22.*busy-runner.*deadline"):
         github.pool.deregister_all()
@@ -243,25 +213,30 @@ def test_deregister_all_stops_at_deadline(
     ("operation", "status"), [("GET", 403), ("DELETE", 403), ("DELETE", 422)]
 )
 def test_deregister_all_logs_and_propagates_unexpected_error(
-    github: FakeGitHub, caplog: pytest.LogCaptureFixture, operation: str, status: int
+    github: FakeGitHub,
+    caplog: pytest.LogCaptureFixture,
+    delays: List[float],
+    operation: str,
+    status: int,
 ) -> None:
-    """Log the operation, runner ID, status and response text with the token redacted."""
-    github.list_runners(github.runner(11, busy=operation == "GET"))
+    """Even a busy-looking 422 is an error when the fresh lookup returns idle."""
+    github.list_runners(github.runner(11))
+    if operation == "GET":
+        github.expect("DELETE", 422, runner_id=11)
     github.expect(
         operation,
         status,
         runner_id=11,
-        data={"message": f"Runner access denied {github.token}"},
+        data={"message": f"Runner is busy {github.token}"},
     )
     if status == 422:
-        github.expect(
-            "GET", 200, runner_id=11, data={"status": "online", "busy": False}
-        )
+        github.expect("GET", 200, runner_id=11, data={"busy": False})
 
     with pytest.raises(HTTPError) as exc_info:
         github.pool.deregister_all()
 
     assert exc_info.value.response.status_code == status
+    assert delays == []
     assert f"GitHub {operation} failed for runner 11 (HTTP {status})" in caplog.text
-    assert "Runner access denied [redacted]" in caplog.text
+    assert "Runner is busy [redacted]" in caplog.text
     assert github.token not in caplog.text
