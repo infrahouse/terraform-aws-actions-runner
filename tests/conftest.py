@@ -9,7 +9,7 @@ from os import path as osp
 from statistics import median
 from tempfile import TemporaryDirectory
 from textwrap import dedent
-from time import sleep, time
+from time import monotonic, sleep, time
 from typing import Dict, Iterator, List, Optional
 
 import jwt
@@ -22,6 +22,7 @@ from github import GithubIntegration
 from github.Consts import MAX_JWT_EXPIRY
 from infrahouse_core.aws.asg import ASG
 from infrahouse_core.aws.asg_instance import ASGInstance
+from infrahouse_core.exceptions import IHGitHubRunnerBusy, IHGitHubRunnerNotFound
 from infrahouse_core.github import (
     GitHubActions,
     GitHubActionsRunner,
@@ -33,7 +34,8 @@ from infrahouse_core.logging import setup_logging
 from infrahouse_core.timeout import timeout
 from pytest_infrahouse.plugin import aws_region
 from pytest_infrahouse.utils import wait_for_instance_refresh
-from requests import HTTPError, get
+from requests import get
+from requests.exceptions import RequestException
 
 LOG = logging.getLogger(__name__)
 GITHUB_ORG_NAME = "infrahouse"
@@ -333,6 +335,9 @@ class PoolRunners:
     :param label: The pool's label, ``installation_id:<id>``.
     """
 
+    DEREGISTRATION_TIMEOUT = 300
+    DEREGISTRATION_RETRY_INTERVAL = 10
+
     def __init__(self, gha: GitHubActions, label: str):
         self._gha = gha
         self._label = label
@@ -373,22 +378,80 @@ class PoolRunners:
         The runners are listed first, then deleted: a deletion while the organization's listing is paged through
         shifts later runners onto pages already read, and they would be missed. A runner already gone (404), which
         the pool's deregistration Lambda or another sweep deleted in the meantime, counts as deregistered.
+        After a DELETE 422, infrahouse-core checks the runner by ID. Retry busy runners under one pool deadline.
 
-        :raises requests.HTTPError: If GitHub refuses a deletion for another reason.
+        :raises TimeoutError: If the deadline expires before the next deregistration attempt.
+        :raises requests.exceptions.RequestException: If a GitHub request fails for another reason.
         """
-        for runner in self.snapshot():
+        try:
+            runners = self.snapshot()
+        except RequestException as error:
+            self._log_github_error(error)
+            raise
+
+        deadline = monotonic() + self.DEREGISTRATION_TIMEOUT
+        for runner in runners:
             LOG.info(
-                "Deregistering runner %s (%s), labeled %s",
+                "Deregistering runner %s (%s) in %s",
                 runner.name,
-                runner.status,
+                runner.runner_id,
                 self._label,
             )
             try:
+                self._remove_with_retry(runner, deadline)
+            except IHGitHubRunnerNotFound:
+                # Another cleanup can win during the DELETE or its follow-up lookup.
+                LOG.info("Runner %s was already deregistered.", runner.runner_id)
+            except RequestException as error:
+                self._log_github_error(error, runner.runner_id)
+                raise
+
+    def _remove_with_retry(self, runner: GitHubActionsRunner, deadline: float) -> None:
+        """
+        Retry only when infrahouse-core confirms the runner is busy after a refused DELETE.
+
+        :param runner: A runner from the pool snapshot.
+        :param deadline: Monotonic deadline shared by the pool.
+        :raises TimeoutError: If the deadline expires before removal.
+        :raises RequestException: If GitHub rejects a request for another reason.
+        """
+        while monotonic() < deadline:
+            try:
                 self._gha.deregister_runner(runner)
-            except HTTPError as error:
-                if error.response is None or error.response.status_code != 404:
-                    raise
-                LOG.info("Runner %s was already deregistered.", runner.name)
+                return
+            except IHGitHubRunnerBusy:
+                remaining = deadline - monotonic()
+                if remaining > 0:
+                    sleep(min(self.DEREGISTRATION_RETRY_INTERVAL, remaining))
+
+        raise TimeoutError(
+            f"Runner {runner.runner_id} exceeded the {self.DEREGISTRATION_TIMEOUT}s busy-runner "
+            f"deregistration deadline for pool {self._label}."
+        )
+
+    @staticmethod
+    def _log_github_error(
+        error: RequestException, runner_id: Optional[int] = None
+    ) -> None:
+        """
+        Log the failed operation and GitHub's reply, redacting any echoed credential.
+
+        :param error: Request failure from the GitHub client.
+        :param runner_id: Runner ID, omitted when listing the pool.
+        """
+        request = error.request
+        response = error.response
+        operation = request.method if request is not None else "request"
+        target = f"runner {runner_id}" if runner_id is not None else "runner list"
+        status = response.status_code if response is not None else "unavailable"
+        body = response.text if response is not None else type(error).__name__
+        if request is not None:
+            token = request.headers.get("Authorization", "").partition(" ")[2]
+            if token:
+                body = body.replace(token, "[redacted]")
+        LOG.error(
+            "GitHub %s failed for %s (HTTP %s): %s", operation, target, status, body
+        )
 
 
 def ensure_runners(

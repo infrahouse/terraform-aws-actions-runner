@@ -42,6 +42,7 @@ test:  ## Run tests on the module
 			--github-app-pem-secret-region=${GITHUB_APP_PEM_SECRET_REGION} \
 			tests/test_lambdas.py \
 			tests/test_module.py \
+			tests/test_pool_runners.py \
 			tests/test_upgrade_mode_off.py
 
 

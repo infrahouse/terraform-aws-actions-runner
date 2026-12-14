@@ -17,10 +17,9 @@ the AWS provider has from 6.33.0, so the module now requires **`hashicorp/aws >=
   `~> 6.33`, and run `terraform init -upgrade`. An AWS provider 5.x configuration can't use 8.0.0: upgrade the
   provider to 6.x first, following HashiCorp's
   [version 6 upgrade guide](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/guides/version-6-upgrade).
-- **Nothing else, with the mode off.** `enable_runnerd` is `false` by default, and then the module creates what 7.0.1
-  creates. Resources that runnerd mode leaves out got `count`, and `moved` blocks keep their addresses, so the plan
-  of a 7.0.1 pool moves them to index `[0]` and replaces, creates, updates and destroys nothing.
-  `tests/test_upgrade_mode_off.py` proves it on every pull request, for a pool with a warm pool and for a Spot pool.
+- **With runnerd mode off** (the default), upgrading from 7.0.1 requires no other configuration changes.
+  Terraform moves resources that gained `count` to index `[0]` and updates only the value of the Auto Scaling
+  group's `module_version` tag in place. `tests/test_upgrade_mode_off.py` checks this for both warm and Spot pools.
 - **To use runnerd mode,** see [runnerd mode](runnerd.md). It is new: no pool switches to it on upgrade.
 
 ## Upgrading past 7.0.0 (the host that applies needs the Lambdas' Python)

@@ -1,11 +1,9 @@
 """
-The mode-off proof of SEC-95: a caller of 7.0.1 that upgrades with runnerd mode off gets a plan that creates,
-updates, replaces and destroys nothing.
+With runnerd mode off, upgrading a 7.0.1 pool may change only the value of the group's ``module_version`` tag.
 
 The test applies 7.0.1 from the registry, then points the same configuration at this checkout and plans. Every
-resource and module call that the mode gives ``count`` keeps its address through a ``moved`` block, so the plan may
-move objects and must do nothing else. A plan that moves an object needs no apply, so the test doesn't apply it: the
-clean-up destroys the stack with 7.0.1's configuration, which matches the state.
+resource and module call that gains ``count`` must move to index 0 through a ``moved`` block. The test never applies
+the upgrade plan. Cleanup destroys the stack with the original 7.0.1 configuration.
 
 One stack holds two pools, one for each of the module's two shapes of group: ``warm_pool``, the default, with a warm
 pool, and ``spot``, on Spot with ``on_demand_base_capacity = 0``, as InfraHouse's own pools run. Terraform creates and
@@ -35,6 +33,7 @@ TERRAFORM_MODULE_DIR = osp.join(TERRAFORM_ROOT_DIR, "mode-off-upgrade")
 PYTHON_VERSION = "python3.12"
 # The stack's pools: the module call's name and its on_demand_base_capacity.
 POOLS = {"warm_pool": None, "spot": 0}
+POOL_GROUPS = {f"module.{pool}.aws_autoscaling_group.actions-runner" for pool in POOLS}
 
 # The addresses, under a pool's module call, that the mode gives count and that hold managed resources. Each must
 # reach the plan as a move from its 7.0.1 address to index 0, so a moved block that is missing or names the wrong
@@ -156,18 +155,19 @@ class ModeOffUpgrade:
             elif osp.isfile(leftover_path):
                 remove(leftover_path)
 
-    @staticmethod
-    def changes(plan: Dict) -> List[str]:
+    @classmethod
+    def changes(cls, plan: Dict) -> List[str]:
         """
-        List what the plan would do besides moving objects and reading data sources.
+        Allow address moves, data reads and updates to the groups' module_version tag values.
 
         :param plan: The plan, as ``terraform show -json`` gives it.
-        :return: One line per resource change, e.g. ``["update", "delete"] <address>``. Empty if the plan only moves.
+        :return: One line per unexpected resource change.
         """
         return [
-            f"{change['change']['actions']} {change['address']}"
-            for change in plan.get("resource_changes", [])
-            if change["change"]["actions"] not in (["no-op"], ["read"])
+            f"{resource['change']['actions']} {resource['address']}"
+            for resource in plan.get("resource_changes", [])
+            if resource["change"]["actions"] not in (["no-op"], ["read"])
+            and not cls._only_module_version_changed(resource)
         ]
 
     @staticmethod
@@ -204,6 +204,49 @@ class ModeOffUpgrade:
         ]
 
     # --- Private methods ---
+
+    @classmethod
+    def _has_unknown(cls, value: object) -> bool:
+        """
+        :param value: A subtree of Terraform's ``after_unknown`` mask.
+        :return: Whether any attribute is known only after apply.
+        """
+        if isinstance(value, dict):
+            return any(cls._has_unknown(item) for item in value.values())
+        if isinstance(value, list):
+            return any(cls._has_unknown(item) for item in value)
+        return value is True
+
+    @classmethod
+    def _only_module_version_changed(cls, resource: Dict) -> bool:
+        """
+        :param resource: One entry from the plan's ``resource_changes``.
+        :return: Whether the only change is a new value for a runner group's existing module_version tag.
+        """
+        change = resource["change"]
+        if resource["address"] not in POOL_GROUPS or change["actions"] != ["update"]:
+            return False
+        if cls._has_unknown(change.get("after_unknown")):
+            return False
+
+        before = change["before"].copy()
+        after = change["after"].copy()
+        # Terraform serializes the tag set as a list. Ignore order but reject duplicate keys.
+        for group in (before, after):
+            tags = group.get("tag") or []
+            by_key = {tag["key"]: tag.copy() for tag in tags}
+            if len(by_key) != len(tags) or "module_version" not in by_key:
+                return False
+            group["tag"] = by_key
+
+        old = before["tag"]["module_version"].pop("value", None)
+        new = after["tag"]["module_version"].pop("value", None)
+        return (
+            isinstance(old, str)
+            and isinstance(new, str)
+            and old != new
+            and before == after
+        )
 
     def _write_main_tf(self, source: str, version: Optional[str]) -> None:
         """
@@ -246,8 +289,73 @@ class ModeOffUpgrade:
         replace(f"{main_tf}.new", main_tf)
 
 
+class TestModeOffPlan:
+    """Check the upgrade rule against Terraform plan entries without creating AWS resources."""
+
+    NAME = {"key": "Name", "value": "runner", "propagate_at_launch": True}
+    OLD = {"key": "module_version", "value": FROM_VERSION, "propagate_at_launch": True}
+    NEW = {**OLD, "value": "8.0.0"}
+    # Terraform may return the tag set in a different order after the update.
+    BEFORE = {"tag": [NAME, OLD], "min_size": 0}
+    AFTER = {"tag": [NEW, NAME], "min_size": 0}
+    UPDATE = {
+        "actions": ["update"],
+        "before": BEFORE,
+        "after": AFTER,
+        "after_unknown": {"tag": [{}, {}]},
+    }
+
+    def test_only_runner_groups_can_update_the_version(self) -> None:
+        """Report the unrelated group even when both runner groups have valid version updates."""
+        other = "module.spot.aws_autoscaling_group.other"
+        resources = [
+            {"address": address, "change": self.UPDATE}
+            for address in (
+                "module.spot.aws_autoscaling_group.actions-runner",
+                "module.warm_pool.aws_autoscaling_group.actions-runner",
+                other,
+            )
+        ]
+        assert ModeOffUpgrade.changes({"resource_changes": resources}) == [
+            f"['update'] {other}"
+        ]
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"actions": ["delete", "create"]},
+            {"after_unknown": {"launch_template": [{"version": True}]}},
+            {"before": {**BEFORE, "tag": [NAME]}},
+            {"after": {**AFTER, "tag": [NAME]}},
+            {"after": {**AFTER, "tag": [NEW, NEW, NAME]}},
+            {"after": {**AFTER, "tag": [{**NEW, "key": "release"}, NAME]}},
+            {"after": {**AFTER, "tag": [{**NEW, "propagate_at_launch": False}, NAME]}},
+            {"after": {**AFTER, "tag": [NEW, {**NAME, "value": "other"}]}},
+            {"after": {**AFTER, "min_size": 1}},
+        ],
+        ids=[
+            "replacement",
+            "unknown",
+            "added",
+            "removed",
+            "duplicate",
+            "renamed",
+            "propagation",
+            "other-tag",
+            "capacity",
+        ],
+    )
+    def test_rejects_other_changes(self, change: Dict) -> None:
+        """A release must not hide any other change to the group or its tags."""
+        resource = {
+            "address": "module.spot.aws_autoscaling_group.actions-runner",
+            "change": {**self.UPDATE, **change},
+        }
+        assert ModeOffUpgrade.changes({"resource_changes": [resource]})
+
+
 @pytest.mark.parametrize("aws_provider_version", ["~> 6.0"], ids=["aws-6"])
-def test_upgrade_from_7_0_1_with_mode_off_changes_nothing(
+def test_upgrade_from_7_0_1_with_mode_off(
     service_network,
     test_role_arn,
     keep_after,
@@ -256,11 +364,11 @@ def test_upgrade_from_7_0_1_with_mode_off_changes_nothing(
     aws_provider_version,
 ):
     """
-    7.0.1 pools, upgraded to this checkout with runnerd mode off, get a plan that only moves objects.
+    Upgrading 7.0.1 pools with runnerd mode off preserves the pools and their configuration.
 
     1. Apply 7.0.1 from the registry: a pool with a warm pool and a Spot pool
     2. Plan the same configuration with this checkout as the source
-    3. Fail on any create, update, replacement or destroy in the plan
+    3. Reject every resource change except an in-place update to the group's module_version tag value
     4. Fail unless, in each pool, every address that gained count reached the plan as a move to index 0
     """
     assert github_token, "Set GitHub token value with --github-token CLI argument."
@@ -302,8 +410,8 @@ def test_upgrade_from_7_0_1_with_mode_off_changes_nothing(
 
         changes = stack.changes(plan)
         assert not changes, (
-            f"Upgrading {FROM_VERSION} pools with runnerd mode off must change nothing, but the plan would: "
-            + "; ".join(changes)
+            f"Upgrading {FROM_VERSION} pools with runnerd off may only update the module_version tag value. "
+            f"Found {', '.join(changes)}"
         )
         for pool in POOLS:
             missing = stack.missing_moves(plan, pool)
