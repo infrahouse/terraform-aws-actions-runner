@@ -72,7 +72,10 @@ Each sub-module contains a Python Lambda function and EventBridge trigger:
 
 In `main.tf`, the launch template gets `cpu_options.nested_virtualization`, hop limit 1 and gp3; the group is all Spot through the mixed instances policy, `runnerd.hosts` in size with max twice that, an instance maintenance policy and refresh preferences of 100 to 200 percent (launch before terminate), and the termination hook `drain`. Not created in runnerd mode (count 0): the registration and deregistration Lambdas, the launch hooks, the warm pool, the idle-runner alarms and scaling policies, the key pair, the SSH and ICMP ingress rules, the `gha_runner` user data. `moved.tf` keeps their addresses for mode-off pools.
 
-**With the mode off, nothing may change**: every expression must evaluate as in 7.0.1. `tests/test_upgrade_mode_off.py` applies 7.0.1 and plans this checkout; any create/update/replace/destroy fails it. A new count on an existing resource needs a `moved` block and an entry in that test's `MOVED_TO_INDEX_ZERO`.
+**With runnerd mode off**, upgrading from 7.0.1 may change only the value of the Auto Scaling group's
+`module_version` tag. `tests/test_upgrade_mode_off.py` applies 7.0.1 and plans this checkout for both pools.
+It rejects every other update, creation, replacement or deletion. A new `count` on an existing resource needs a
+`moved` block and an entry in that test's `MOVED_TO_INDEX_ZERO`.
 
 ### Authentication Flow
 
