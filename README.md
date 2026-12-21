@@ -151,11 +151,11 @@ module "actions_runner" {
 if a pool read it from `github_app_pem_secret_arn` before, that secret, once no pool uses it.
 
 **Key policy.** The KMS key needs a key policy that lets the Lambda roles' IAM policies take effect. The default key
-policy, which `create-key` attaches when you pass none, does: it delegates access to IAM, and the module grants each
-Lambda role `kms:Sign` on the key. Then any principal in the account whose IAM policies allow `kms:Sign` on the key
-can sign as the App, an administrator for instance. To allow signing to the pool's Lambdas only, use a key policy
-that keeps key administration for the account and grants `kms:Sign` only to the roles matching the pool's
-`lambda_role_arn_pattern` output, for instance with Terraform after the pool exists:
+policy, which the runbook's `aws kms create-key` attaches when you pass none, does: it delegates access to IAM, and
+the module grants each Lambda role `kms:Sign` on the key. Then any principal in the account whose IAM policies allow
+`kms:Sign` on the key can sign as the App, an administrator for instance. To allow signing to the pool's Lambdas
+only, use a key policy that keeps key administration for the account and grants `kms:Sign` only to the roles
+matching the pool's `lambda_role_arn_pattern` output, for instance with Terraform after the pool exists:
 
 ```hcl
 resource "aws_kms_key_policy" "github_app" {
