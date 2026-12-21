@@ -55,9 +55,10 @@ Under "Permissions":
 
 ### Step 5: Import the Key into KMS (Recommended)
 
-Import the private key into a KMS key that can't export it, check it, and delete the PEM. The module's README has
-the commands: [GitHub App key in KMS](https://github.com/infrahouse/terraform-aws-actions-runner#github-app-key-in-kms).
-The test suite runs the same commands on every run of its `kms` case. Don't import the key with Terraform: the key
+Import the private key into a KMS key that can't export it, check it, and delete the PEM, with infrahouse-core's
+runbook [GitHub App key in KMS](https://infrahouse-core.readthedocs.io/en/stable/github_app_kms.html).
+Create the KMS key in the pool's account and region. This module's `kms` test case runs the runbook's commands, from
+the infrahouse-core that its `requirements.txt` installs, on every run. Don't import the key with Terraform: the key
 material would be stored in the Terraform state.
 
 Then configure the module with the key ARN (not an alias ARN or a key ID):
@@ -76,8 +77,9 @@ module "actions-runner" {
 
 The Lambdas' roles get `kms:Sign` on that key, with `kms:SigningAlgorithm = RSASSA_PKCS1_V1_5_SHA_256`, and no
 access to any GitHub credential in Secrets Manager. The registration and deregistration Lambdas run in
-`lambda_subnet_ids`, so those subnets need a route to KMS: a NAT gateway or a KMS VPC endpoint. The README also
-describes key policies that let only the pool's Lambdas sign, rotation and what to do about a lost key.
+`lambda_subnet_ids`, so those subnets need a route to KMS: a NAT gateway or a KMS VPC endpoint. The README's
+[GitHub App key in KMS](https://github.com/infrahouse/terraform-aws-actions-runner#github-app-key-in-kms) describes key
+policies that let only the pool's Lambdas sign. The runbook covers rotation and what to do about a lost key.
 
 ### Step 5, alternatively: Store the Key in Secrets Manager
 
@@ -157,8 +159,8 @@ module "actions-runner" {
 ### Rotate Credentials
 
 **GitHub App, key in KMS:** generate a new key on GitHub, import it into a new KMS key, point
-`github_app_kms_key_arn` at it and apply, then delete the old key on GitHub. See the README's
-[rotation notes](https://github.com/infrahouse/terraform-aws-actions-runner#github-app-key-in-kms).
+`github_app_kms_key_arn` at it and apply, then delete the old key on GitHub. See the runbook's
+[Rotation](https://infrahouse-core.readthedocs.io/en/stable/github_app_kms.html#rotation).
 
 **GitHub App, key in Secrets Manager:**
 ```bash

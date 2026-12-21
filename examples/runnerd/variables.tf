@@ -33,7 +33,7 @@ variable "ami_id" {
 variable "github_app_kms_key_arn" {
   description = <<-EOT
     ARN of the KMS key that holds the GitHub App's private key: an RSA_2048 SIGN_VERIFY key in the hosts' region,
-    with the App's key imported as the module's README describes. A key ARN, not an alias.
+    with the App's key imported with infrahouse-core's runbook "GitHub App key in KMS". A key ARN, not an alias.
   EOT
   type        = string
 }
