@@ -71,7 +71,7 @@ while [ -n "$waiting" ] && [ "$SECONDS" -lt "$deadline" ]; do
 done
 
 if [ -z "$waiting" ]; then
-    say "every slot's runner has listened, $SECONDS s after this script started, $(cut -d. -f1 /proc/uptime) s after boot"
+    say "every slot's runner has listened, $SECONDS s after this script began, $(cut -d. -f1 /proc/uptime) s after boot"
     retry "CONTINUE" launch_action complete-lifecycle-action --lifecycle-action-result CONTINUE
     say "completed the launch hook $hook with CONTINUE"
     exit 0
