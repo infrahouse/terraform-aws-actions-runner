@@ -17,7 +17,7 @@ jobs:
   slot-job:
     name: "Slot job"
     runs-on: ["self-hosted", "${{ github.ref_name }}"]
-    timeout-minutes: 35
+    timeout-minutes: 30
     steps:
       - name: "Print the slot's name"
         run: hostname
@@ -26,7 +26,8 @@ jobs:
         run: docker run --rm public.ecr.aws/docker/library/hello-world:latest
 
       # While this runs, the test runs Puppet on the host, gives the group a new image, waits until the new host's
-      # runners listen, and then watches the old host drain for at least 5 minutes. It ends within the 30 minutes that
-      # deleting the group may take, so a test that fails meanwhile still cleans up.
+      # runners listen, and then watches the old host drain for at least 5 minutes. The drain began 7 minutes after the
+      # job when this was measured, so a new host may take 8 minutes longer than that one did. The job ends within the
+      # 30 minutes that deleting the group may take, so a test that fails meanwhile still cleans up.
       - name: "Hold the slot while the group replaces its host"
-        run: sleep 1500
+        run: sleep 1200
