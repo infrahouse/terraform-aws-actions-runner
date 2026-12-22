@@ -95,6 +95,18 @@ test-clean:  ## Run a test and destroy resources
 		-k $(TEST_SELECTOR) \
 		tests/test_module.py tests/test_upgrade_mode_off.py 2>&1 | tee pytest-$(shell date +%Y%m%d-%H%M%S)-output.log
 
+# The image test_runnerd_mode's hosts boot, until SEC-93 publishes one: see tests/runnerd_image/__init__.py. By hand only:
+# neither the tests nor CI make it. COPY_FROM=<region> copies that region's image instead of building one.
+REGION ?= $(TEST_REGION)
+COPY_FROM ?=
+
+.PHONY: runnerd-test-image
+runnerd-test-image:  ## Make the image test_runnerd_mode boots, by hand, in REGION: about 35 minutes
+	python -m tests.runnerd_image \
+		--region=$(REGION) \
+		--role-arn=$(TEST_ROLE) \
+		$(if $(COPY_FROM),--copy-from=$(COPY_FROM))
+
 .PHONY: test-migration-keep
 test-migration-keep:  ## Run migration test and keep resources
 	pytest -xvvs \
