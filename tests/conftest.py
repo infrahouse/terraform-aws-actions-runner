@@ -86,7 +86,8 @@ DEREGISTRATION_ERROR_RATE_PERIOD = 1800  # one period per 30-minute sweep
 RECORD_METRIC_ERROR_RATE_PERIOD = 60  # record_metric runs every minute
 
 
-setup_logging(LOG, debug=True, debug_botocore=False)
+# "tests" and not this module's own logger: the runnerd test's helpers log what they see, too.
+setup_logging(logging.getLogger("tests"), debug=True, debug_botocore=False)
 setup_logging(logging.getLogger("pytest_infrahouse"), debug=True, debug_botocore=False)
 
 

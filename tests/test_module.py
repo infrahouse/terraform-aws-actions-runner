@@ -418,7 +418,7 @@ def test_runnerd_mode(
         job_label              = "{slot_job.branch}"
         """)
     if test_role_arn:
-        tfvars += f'role_arn = "{test_role_arn}"\n'
+        tfvars += f'role_arn               = "{test_role_arn}"\n'
     tfvars_path.write_text(tfvars)
 
     try:
