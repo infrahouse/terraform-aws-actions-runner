@@ -53,6 +53,7 @@ MOVED_TO_INDEX_ZERO = [
     "aws_autoscaling_policy.scale_out",
     "aws_autoscaling_policy.scale_in",
     "aws_cloudwatch_metric_alarm.runner_registration_gap",
+    "aws_autoscaling_lifecycle_hook.terminating",
 ]
 
 

@@ -194,10 +194,8 @@ resource "aws_autoscaling_group" "actions-runner" {
   # A runnerd pool doesn't wait: a Spot shortage at apply would fail it and taint the group. The alarm on hosts in
   # service tells when the group has fewer than runnerd.hosts.
   wait_for_capacity_timeout = var.enable_runnerd ? "0" : "15m"
-  # Until a host signals when its runners listen (slice 2), the group waits this long after a host is in service
-  # before it counts it healthy, and so before a replacement ends the host it replaces. Runners listened 162 s after
-  # boot in SEC-91's test.
-  default_instance_warmup = var.enable_runnerd ? 300 : null
+  # No default_instance_warmup: without one, the group's warmup is the grace period above, 0. A runnerd host is in
+  # service only once its runners listen (the launch hook below), so a replacement ends the old host right then.
 
   # Group metrics are not emitted to CloudWatch by default; enabling here
   # makes the alarms in cloudwatch.tf and the dashboard widgets actually
@@ -253,29 +251,55 @@ resource "aws_autoscaling_group" "actions-runner" {
     }
   }
 
-  # A runnerd host registers its own runners: it has neither launch hook.
+  # Hooks that are there before the first instance launches. A runnerd host registers its own runners, so its pool has
+  # neither the registration nor the bootstrap hook, but these two:
+  #   ready  A new host completes it once every slot's runner has listened (files/runnerd-ready.sh.tftpl). ABANDON: a
+  #          host whose runners never listen is replaced, and never takes the place of one that works.
+  #   drain  A host holds its end by heartbeats while its slots finish their jobs. It is here and not a resource of
+  #          its own, as the mode-off pool's is, because a destroy would delete that one before the group ends its
+  #          last hosts, which then wouldn't drain.
   # One attribute a line: tests/test_lambdas.py reads the registration hook's heartbeat_timeout after its name.
   dynamic "initial_lifecycle_hook" {
-    for_each = var.enable_runnerd ? [] : [
+    for_each = var.enable_runnerd ? [
       {
-        name              = local.registration_hookname
-        heartbeat_timeout = 300
+        name                 = local.runnerd_launch_hookname
+        heartbeat_timeout    = local.runnerd_launch_hook_timeout
+        lifecycle_transition = "autoscaling:EC2_INSTANCE_LAUNCHING"
+        default_result       = "ABANDON"
       },
       {
-        name              = local.bootstrap_hookname
-        heartbeat_timeout = 1200
+        # AWS ends an action after 100 heartbeat timeouts or 48 hours, whichever is shorter, so 1800 s allows the 48
+        # hours. A host that dies without completing the action misses a heartbeat and ends 1800 s later. For a
+        # termination, both results end the instance; CONTINUE says the host is done.
+        name                 = local.runnerd_termination_hookname
+        heartbeat_timeout    = 1800
+        lifecycle_transition = "autoscaling:EC2_INSTANCE_TERMINATING"
+        default_result       = "CONTINUE"
+      },
+      ] : [
+      {
+        name                 = local.registration_hookname
+        heartbeat_timeout    = 300
+        lifecycle_transition = "autoscaling:EC2_INSTANCE_LAUNCHING"
+        default_result       = "ABANDON"
+      },
+      {
+        name                 = local.bootstrap_hookname
+        heartbeat_timeout    = 1200
+        lifecycle_transition = "autoscaling:EC2_INSTANCE_LAUNCHING"
+        default_result       = "ABANDON"
       },
     ]
     content {
-      lifecycle_transition = "autoscaling:EC2_INSTANCE_LAUNCHING"
+      lifecycle_transition = initial_lifecycle_hook.value.lifecycle_transition
       name                 = initial_lifecycle_hook.value.name
       heartbeat_timeout    = initial_lifecycle_hook.value.heartbeat_timeout
-      default_result       = "ABANDON"
+      default_result       = initial_lifecycle_hook.value.default_result
     }
   }
 
   # Launch before terminating: a replacement at the maximum lifetime, or after a failed health check, launches the
-  # new runnerd host first, and the old one ends after the new one is healthy. A Spot interruption doesn't wait.
+  # new runnerd host first, and the old one ends after the new one's runners listen. A Spot interruption doesn't wait.
   dynamic "instance_maintenance_policy" {
     for_each = var.enable_runnerd ? [1] : []
     content {
@@ -334,7 +358,7 @@ resource "aws_autoscaling_group" "actions-runner" {
   }
 
   # Removed by local.inspector_unexclude_cmd once the instance has converged. A runnerd host's role can't remove
-  # it, and the host has no bootstrap hook to hold it out of service until then, so it isn't excluded.
+  # it, so the host isn't excluded.
   dynamic "tag" {
     for_each = var.enable_runnerd ? [] : ["bootstrapping"]
     content {
@@ -369,11 +393,13 @@ resource "aws_autoscaling_group" "actions-runner" {
       EOT
     }
   }
-  # The instances get their role's grants from their first boot.
+  # The instances get their role's grants, and the way out to the network, from their first boot. A destroy goes the
+  # other way: the last runnerd hosts still have both while they drain, to reach GitHub and complete their hook.
   depends_on = [
     module.instance-profile,
     aws_iam_role_policy_attachment.runnerd,
     aws_iam_role_policy_attachment.runnerd_ssm,
+    aws_vpc_security_group_egress_rule.default,
   ]
   timeouts {
     delete = "30m"
@@ -381,17 +407,14 @@ resource "aws_autoscaling_group" "actions-runner" {
 }
 
 
+# The mode-off pool's termination hook. A runnerd pool's is one of the group's initial_lifecycle_hooks.
 resource "aws_autoscaling_lifecycle_hook" "terminating" {
-  name                   = var.enable_runnerd ? local.runnerd_termination_hookname : local.deregistration_hookname
+  count                  = var.enable_runnerd ? 0 : 1
+  name                   = local.deregistration_hookname
   autoscaling_group_name = aws_autoscaling_group.actions-runner.name
   lifecycle_transition   = "autoscaling:EC2_INSTANCE_TERMINATING"
   # Short per-call timeout; the on-host heartbeater extends it every 10 min
   # while a job is still running. See .claude/plans/warm-pool-protection-race.md.
-  # A runnerd host holds its end the same way while its slots finish their jobs: AWS ends an action after
-  # 100 heartbeat timeouts or 48 hours, whichever is shorter, so 1800 s allows the 48 hours. A host that dies
-  # without completing the action misses a heartbeat and ends 1800 s later.
   heartbeat_timeout = 1800
-  # For a termination, both results end the instance. ABANDON skips any later hook; a runnerd pool has none, and
-  # CONTINUE says the host is done.
-  default_result = var.enable_runnerd ? "CONTINUE" : "ABANDON"
+  default_result    = "ABANDON"
 }

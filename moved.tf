@@ -70,3 +70,8 @@ moved {
   from = aws_cloudwatch_metric_alarm.runner_registration_gap
   to   = aws_cloudwatch_metric_alarm.runner_registration_gap[0]
 }
+
+moved {
+  from = aws_autoscaling_lifecycle_hook.terminating
+  to   = aws_autoscaling_lifecycle_hook.terminating[0]
+}

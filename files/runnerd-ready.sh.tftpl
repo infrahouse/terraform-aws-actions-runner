@@ -1,0 +1,92 @@
+#!/bin/bash
+# Completes the launch hook of a runnerd host's group once every slot's runner has listened for a job (SEC-95). It is
+# the bootstrap's last command: Puppet has started runnerd and installed the AWS CLI. A Terraform template: runnerd.tf
+# fills the upper-case names in, and no shell variable has braces, which Terraform would take for its own.
+#
+# Every slot's runner has listened: CONTINUE, and the host goes into service. The wait runs out: ABANDON, exit 1, and
+# the group replaces the host. A bootstrap that fails earlier never gets here: the hook times out, with ABANDON.
+#
+# The upper-case names are Terraform's, not misspelled (SC2153), and retry calls some functions by name (SC2329).
+# shellcheck disable=SC2153,SC2329
+set -euo pipefail
+
+region="${REGION}"
+group="${ASG_NAME}"
+hook="${HOOK_NAME}"
+slots="${SLOTS}"
+wait_seconds="${WAIT_SECONDS}"
+poll_seconds="${POLL_SECONDS}"
+retry_seconds="${RETRY_SECONDS}"
+tries=10
+call_seconds=30
+
+say() {
+    echo "runnerd-ready: $1"
+}
+
+retry() { # retry <what> <command...>: until it works, at most $tries times
+    local what=$1 try
+    shift
+    for try in $(seq "$tries"); do
+        if "$@"; then
+            return 0
+        fi
+        say "$what failed, try $try of $tries"
+        sleep "$retry_seconds"
+    done
+    return 1
+}
+
+find_instance_id() {
+    instance_id=$(ec2metadata --instance-id) && [[ "$instance_id" == i-* ]]
+}
+
+launch_action() { # launch_action <operation> [<argument>...]: a call about this host's launch
+    timeout "$call_seconds" aws autoscaling "$@" --region "$region" --auto-scaling-group-name "$group" \
+        --lifecycle-hook-name "$hook" --instance-id "$instance_id"
+}
+
+journal() { # this boot's only: the image carries the journal of the instance it was made on
+    journalctl --boot --unit runnerd.service --output cat --no-pager
+}
+
+slots_to_wait_for() { # the slots, not the lines: one that has a job already has listened, and twice is one slot
+    local lines n
+    lines=$(journal) || say "reading runnerd's journal failed" >&2
+    for n in $(seq "$slots"); do
+        grep -q "\[runnerd-$n\] .*: Listening for Jobs$" <<< "$lines" || echo "$n"
+    done
+}
+
+retry "reading the instance's ID" find_instance_id
+# The hook's time counts from the launch, and the bootstrap has used some of it. A heartbeat starts it again.
+retry "the heartbeat" launch_action record-lifecycle-action-heartbeat || say "going on without a heartbeat"
+
+say "waiting up to $wait_seconds s for the runners of $slots slots to listen"
+deadline=$((SECONDS + wait_seconds))
+waiting=$(slots_to_wait_for)
+while [ -n "$waiting" ] && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep "$poll_seconds"
+    waiting=$(slots_to_wait_for)
+done
+
+if [ -z "$waiting" ]; then
+    say "every slot's runner has listened, $SECONDS s after this script started, $(cut -d. -f1 /proc/uptime) s after boot"
+    retry "CONTINUE" launch_action complete-lifecycle-action --lifecycle-action-result CONTINUE
+    say "completed the launch hook $hook with CONTINUE"
+    exit 0
+fi
+
+for n in $(seq "$slots"); do
+    if grep -qx "$n" <<< "$waiting"; then
+        say "slot runnerd-$n: its runner didn't listen in $wait_seconds s. Its last lines:"
+        journal | grep -F "[runnerd-$n]" | tail -n 5 || say "none"
+    else
+        say "slot runnerd-$n: its runner listened"
+    fi
+done
+say "the end of runnerd's journal:"
+journal | tail -n 20 || say "none"
+retry "ABANDON" launch_action complete-lifecycle-action --lifecycle-action-result ABANDON
+say "completed the launch hook $hook with ABANDON"
+exit 1

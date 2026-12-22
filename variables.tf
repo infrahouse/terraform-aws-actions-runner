@@ -195,7 +195,7 @@ variable "instance_type" {
 }
 
 variable "gzip_userdata" {
-  description = "Whether to compress user data. Enable if user data exceeds the EC2 16 KB limit (base64-encoded)."
+  description = "Whether to compress user data. Enable if user data exceeds the EC2 16 KB limit (base64-encoded). A runnerd pool's (enable_runnerd) is always compressed."
   type        = bool
   default     = false
 }
