@@ -1,0 +1,32 @@
+# The job that test_runnerd_mode (tests/test_module.py) runs in a slot of its pool. Nobody else needs it.
+#
+# The test pushes a branch runnerd-slot-job-<random>, whose name is also a label of its pool's runners and of no other
+# runner, so the job runs on that pool or not at all. A branch and not workflow_dispatch: GitHub dispatches a workflow
+# only once its file is on main, and a pull request's own CI has to run this one.
+---
+name: "runnerd slot job"
+
+on:  # yamllint disable-line rule:truthy
+  push:
+    branches:
+      - "runnerd-slot-job-*"
+
+permissions: {}
+
+jobs:
+  slot-job:
+    name: "Slot job"
+    runs-on: ["self-hosted", "${{ github.ref_name }}"]
+    timeout-minutes: 35
+    steps:
+      - name: "Print the slot's name"
+        run: hostname
+
+      - name: "Run a container from an image it pulls"
+        run: docker run --rm public.ecr.aws/docker/library/hello-world:latest
+
+      # While this runs, the test runs Puppet on the host, gives the group a new image, waits until the new host's
+      # runners listen, and then watches the old host drain for at least 5 minutes. It ends within the 30 minutes that
+      # deleting the group may take, so a test that fails meanwhile still cleans up.
+      - name: "Hold the slot while the group replaces its host"
+        run: sleep 1500
