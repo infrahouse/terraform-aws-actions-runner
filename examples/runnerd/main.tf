@@ -15,7 +15,7 @@ provider "aws" {
 # runnerd mode needs the module's 8.0.0 or later.
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "8.0.0"
+  version = "8.0.1"
 
   environment     = var.environment
   github_org_name = var.github_org_name

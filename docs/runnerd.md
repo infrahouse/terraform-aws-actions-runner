@@ -19,7 +19,7 @@ The mode is off by default. With it off, the module creates what it always has: 
 ```hcl
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "8.0.0" # runnerd mode needs 8.0.0 or later
+  version = "8.0.1" # runnerd mode needs 8.0.0 or later
 
   environment     = "production"
   github_org_name = "your-org"
