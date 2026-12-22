@@ -5,10 +5,11 @@ import re
 import subprocess
 from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
+from importlib.metadata import version
+from importlib.resources import as_file, files
 from os import path as osp
 from statistics import median
 from tempfile import TemporaryDirectory
-from textwrap import dedent
 from time import monotonic, sleep, time
 from typing import Dict, Iterator, List, Optional
 
@@ -49,11 +50,13 @@ GH_APP_ID = 5969194
 EXTRA_LABEL = "awesome"
 INSPECTOR_EXCLUSION_TAG = "InspectorEc2Exclusion"
 
-# SEC-46: the kms case imports the test App's key into a new KMS key with the commands the
-# README documents. The fixture runs the shell block that follows each marker in README.md.
-README_PATH = osp.join(osp.dirname(__file__), "..", "README.md")
-README_IMPORT_KEY_MARKER = "<!-- kms-import-key-material -->"
-README_CHECK_KEY_MARKER = "<!-- kms-check-key -->"
+# SEC-46: the kms case imports the test App's key into a new KMS key with the commands of infrahouse-core's runbook
+# "GitHub App key in KMS" (https://infrahouse-core.readthedocs.io/en/stable/github_app_kms.html). infrahouse-core
+# ships them as files, which the runbook shows as they are; the fixture runs the files of the infrahouse-core that
+# requirements.txt installs, so the documented commands are the tested ones.
+RUNBOOK_SCRIPTS_PACKAGE = "infrahouse_core.github_app_kms"
+RUNBOOK_IMPORT_KEY_SCRIPT = "import-key-material.sh"
+RUNBOOK_CHECK_KEY_SCRIPT = "check-key.sh"
 KMS_SIGNING_ALGORITHM = "RSASSA_PKCS1_V1_5_SHA_256"
 # The minimum: a key left over from a run that couldn't clean up goes away in a week.
 KMS_KEY_PENDING_WINDOW_DAYS = 7
@@ -131,65 +134,57 @@ def github_app_pem_secret_arn(request, boto3_session, aws_region) -> Optional[st
     )["ARN"]
 
 
-def readme_shell_block(marker: str) -> str:
+def _run_runbook_script(name: str, environment: Dict[str, str]) -> str:
     """
-    Return the shell commands of the README's code block that follows ``marker``.
+    Run one of infrahouse-core's runbook scripts with bash, as the runbook tells an operator to.
 
-    :param marker: An HTML comment on its own line in README.md, before a fenced ``bash`` block.
-    :return: The block's commands, dedented.
-    :raises ValueError: If the marker isn't in the README once, or no bash block follows it.
-    """
-    with open(README_PATH) as fp:
-        readme = fp.read()
-    if readme.count(marker) != 1:
-        raise ValueError(
-            f"README.md must have {marker} once, found {readme.count(marker)}."
-        )
-    match = re.compile(
-        r"\n(?P<indent>[ \t]*)```bash\n(?P<body>.*?)\n(?P=indent)```\n", re.DOTALL
-    ).match(readme, readme.index(marker) + len(marker))
-    if match is None:
-        raise ValueError(f"README.md has no bash block right after {marker}.")
-    return dedent(match["body"])
+    The script is the installed infrahouse-core's own file. If that infrahouse-core doesn't have it, the fixture
+    fails: the kms case must never run without the documented commands.
 
-
-def _run_readme_block(marker: str, environment: Dict[str, str]) -> str:
-    """
-    Run the README's shell block after ``marker`` with bash, as an operator would.
-
-    :param marker: The README marker of the block.
+    :param name: The script's file name in ``infrahouse_core.github_app_kms``.
     :param environment: The whole environment of the commands.
     :return: The commands' standard output.
-    :raises AssertionError: If the commands fail.
+    :raises AssertionError: If the installed infrahouse-core has no such script, or the commands fail.
     """
-    LOG.info("Running the README's block after %s", marker)
-    # --norc and no stdin: bash reads ~/.bashrc when it thinks a remote shell daemon started it,
-    # and the commands must not depend on the runner's shell setup.
-    result = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-c", readme_shell_block(marker)],
-        stdin=subprocess.DEVNULL,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    core_version = version("infrahouse-core")
+    try:
+        script = files(RUNBOOK_SCRIPTS_PACKAGE).joinpath(name)
+        if not script.is_file():
+            raise FileNotFoundError(name)
+    except (ModuleNotFoundError, FileNotFoundError) as err:
+        raise AssertionError(
+            f"infrahouse-core {core_version} has no runbook script {RUNBOOK_SCRIPTS_PACKAGE}/{name} ({err!r}). "
+            "requirements.txt must install a release that ships it."
+        ) from err
+    with as_file(script) as script_path:
+        LOG.info("Running %s, from infrahouse-core %s", script_path, core_version)
+        # --norc and no stdin: bash reads ~/.bashrc when it thinks a remote shell daemon started it,
+        # and the commands must not depend on the runner's shell setup.
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", str(script_path)],
+            stdin=subprocess.DEVNULL,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     # The commands print no key material: the key stays in files, and the JWT goes to curl in one.
     LOG.info("stdout: %s\nstderr: %s", result.stdout, result.stderr)
     assert (
         result.returncode == 0
-    ), f"The README's block after {marker} failed with exit code {result.returncode}: {result.stderr}"
+    ), f"infrahouse-core's {name} failed with exit code {result.returncode}: {result.stderr}"
     return result.stdout
 
 
-def _readme_environment(
+def _runbook_environment(
     boto3_session, work_dir: str, variables: Dict[str, str]
 ) -> Dict[str, str]:
     """
-    Build the environment for the README's commands: the test role's credentials and nothing else from AWS.
+    Build the environment for the runbook's commands: the test role's credentials and nothing else from AWS.
 
     :param boto3_session: Session with the test role's credentials.
     :param work_dir: Private directory for the commands' temporary files.
-    :param variables: The variables the README tells the operator to set.
+    :param variables: The variables the runbook tells the operator to set.
     :return: The environment.
     :raises AssertionError: If ``openssl`` in ``PATH`` isn't OpenSSL 3 or later.
     """
@@ -218,7 +213,7 @@ def _readme_environment(
         text=True,
     ).stdout
     assert re.match(r"OpenSSL ([3-9]|[1-9][0-9])\.", openssl_version), (
-        f"The README's key import needs OpenSSL 3 or later for AES key wrap, but openssl is "
+        f"The runbook's key import needs OpenSSL 3 or later for AES key wrap, but openssl is "
         f"{openssl_version!r}. Put OpenSSL 3 first in PATH, e.g. $(brew --prefix openssl@3)/bin."
     )
     return environment
@@ -255,10 +250,12 @@ def github_app_kms_key_arn(
     """
     Import the test GitHub App's key into a new KMS key, and return the key's ARN.
 
-    SEC-46 decided on a fresh key per run. The key is created as the README's step 2 creates it,
-    with tags to find a leftover, and the PEM is imported with the README's own commands (steps 3
-    and 4). The fixture then checks that a JWT signed through KMS verifies against the PEM's
-    public key. At teardown the key is scheduled for deletion, unless ``--keep-after``.
+    SEC-46 decided on a fresh key per run. The key is created with the spec, usage and origin of
+    step 2 of infrahouse-core's runbook "GitHub App key in KMS", and tags to find a leftover. The
+    PEM is imported and checked with the runbook's own scripts (steps 3 and 4), from the installed
+    infrahouse-core.
+    The fixture then checks that a JWT signed through KMS verifies against the PEM's public key.
+    At teardown the key is scheduled for deletion, unless ``--keep-after``.
 
     The PEM, and every file the import makes, stays in memory or in a private temporary directory
     that is deleted, also when the import fails. Nothing is logged from them.
@@ -294,7 +291,7 @@ def github_app_kms_key_arn(
                 os.open(pem_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
             ) as fp:
                 fp.write(pem)
-            environment = _readme_environment(
+            environment = _runbook_environment(
                 boto3_session,
                 work_dir,
                 {
@@ -303,8 +300,8 @@ def github_app_kms_key_arn(
                     "GITHUB_APP_ID": str(GH_APP_ID),
                 },
             )
-            _run_readme_block(README_IMPORT_KEY_MARKER, environment)
-            slug = _run_readme_block(README_CHECK_KEY_MARKER, environment)
+            _run_runbook_script(RUNBOOK_IMPORT_KEY_SCRIPT, environment)
+            slug = _run_runbook_script(RUNBOOK_CHECK_KEY_SCRIPT, environment)
             LOG.info("GitHub accepts a JWT %s signed: %s", key_arn, slug.strip())
 
         _assert_kms_signs_as_pem(boto3_session, key_arn, pem)

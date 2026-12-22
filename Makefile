@@ -46,11 +46,13 @@ test:  ## Run tests on the module
 			tests/test_upgrade_mode_off.py
 
 
+# pip install -U: a self-hosted runner keeps the packages of earlier runs, and without -U pip keeps any installed
+# version the specifier allows. The kms case must run the newest infrahouse-core 1.x, whose runbook the docs show.
 .PHONY: bootstrap
 bootstrap: install-hooks ## bootstrap the development environment
 	pip install -U "pip ~= 26.0"
 	pip install -U "setuptools ~= 82.0"
-	pip install -r requirements.txt
+	pip install -U -r requirements.txt
 
 .PHONY: clean
 clean: ## clean the repo from cruft

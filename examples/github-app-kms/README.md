@@ -18,8 +18,10 @@ an installation token with only the permissions it needs.
 - A GitHub App installed in the organization, with Read access to Actions and Read & Write access to
   Self-hosted runners.
 - A KMS key in the runners' region with the App's private key imported into it, and the PEM deleted afterwards:
-  follow [GitHub App key in KMS](../../README.md#github-app-key-in-kms) in the module's README. It also describes key
-  policies that limit signing to the pool's Lambdas.
+  follow infrahouse-core's runbook
+  [GitHub App key in KMS](https://infrahouse-core.readthedocs.io/en/stable/github_app_kms.html).
+  [GitHub App key in KMS](../../README.md#github-app-key-in-kms) in the module's README describes key policies that
+  limit signing to the pool's Lambdas.
 - Puppet Hiera data that sets `profile::github_runner::url` and `profile::github_runner::org` for the `gha_runner`
   role, on the runner by the time Puppet runs, for instance in a package listed in `packages`.
   `puppet_hiera_config_path` points at its `hiera.yaml`.

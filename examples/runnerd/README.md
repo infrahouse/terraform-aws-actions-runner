@@ -25,9 +25,11 @@ It creates no registration Lambdas, no warm pool, no SSH key and no inbound rule
 - The host's image, with Multipass, runnerd and 3 slots built in, and its firewall rules
   ([SEC-93](https://linear.app/infrahouse/issue/SEC-93)), in the region, by its ID.
 - A GitHub App installed in the organization with the organization's Self-hosted runners permission, read and write,
-  and its private key imported into a KMS key in the region: follow
-  [GitHub App key in KMS](../../README.md#github-app-key-in-kms) in the module's README. If the key's policy names the
-  roles that may sign, add the pool's `runner_role_arn`.
+  and its private key imported into a KMS key in the region: follow infrahouse-core's runbook
+  [GitHub App key in KMS](https://infrahouse-core.readthedocs.io/en/stable/github_app_kms.html).
+  If the key's policy names the roles that may sign, as
+  [GitHub App key in KMS](../../README.md#github-app-key-in-kms) in the module's README shows, add the pool's
+  `runner_role_arn`.
 - Puppet code with the `runnerd_host` role, which reads the module's `runnerd` facts
   ([runnerd mode](https://infrahouse.github.io/terraform-aws-actions-runner/runnerd/#the-hosts-puppet-role-and-facts)),
   and Hiera data at `puppet_hiera_config_path`, for instance in a package listed in `packages`.
