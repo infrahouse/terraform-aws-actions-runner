@@ -5,11 +5,13 @@ import platform
 import re
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from os import path as osp, remove
 from pathlib import Path
 from shutil import copytree, ignore_patterns, rmtree
 from textwrap import dedent
-from typing import Any, Dict, List, Optional
+from time import monotonic, sleep
+from typing import Any, Dict, List, Optional, Tuple
 
 import boto3
 import pytest
@@ -42,6 +44,16 @@ from tests.conftest import (
 )
 from tests.registration_delivery import PoolRegistrationChecks
 from tests.runnerd_checks import RunnerdInputs, RunnerdPoolChecks
+from tests.runnerd_host import RunnerdHost
+from tests.runnerd_image import RunnerdTestImage
+from tests.runnerd_job import (
+    RUNNER_NAME_RE,
+    ListeningWatch,
+    SecondImage,
+    SlotJob,
+    github_time,
+    runner_state,
+)
 
 
 @pytest.mark.parametrize("aws_provider_version", ["~> 6.0"], ids=["aws-6"])
@@ -329,6 +341,7 @@ def test_runnerd_mode(
     service_network,
     test_role_arn,
     keep_after,
+    github_token,
     github_app_kms_key_arn,
     github_app_pem_secret_arn,
     aws_region,
@@ -336,28 +349,40 @@ def test_runnerd_mode(
     aws_provider_version,
 ):
     """
-    SEC-95, slice 1: a runnerd pool, applied in the test account, gives a host without a job.
+    SEC-95, slice 2: a runnerd host takes jobs, and the group replaces it without a gap and without losing one.
 
-    The host boots an Ubuntu noble image by its ID. It has no slots and its Puppet role doesn't exist yet, so it
-    never converges and the test doesn't wait for it. The test checks, from AWS:
+    The host boots the test's own image (tests/runnerd_image), with three built slots. In order, and under these
+    letters in the log:
 
-    - the host is Spot, launched by the group through its mixed instances policy; with no Spot capacity the test
-      fails and says so;
-    - EC2 reports nested virtualization enabled, IMDSv2 required with hop limit 1, and an encrypted gp3 root volume;
-    - the security group has no inbound rule, and nothing only a mode-off pool has exists;
-    - the termination hook and the alarms, and record_metric publishing the count the no-listening-runner alarm reads;
-    - the user data's Puppet role and facts, SEC-94's contract;
-    - the host's role, by IAM's policy simulation: it signs with the App's key, completes its own group's lifecycle
-      actions, uses SSM, and nothing else.
+    a. The launch hook holds the host, and once it is in service, every slot has a runner that listens.
+    b. What Terraform and Auto Scaling made: Spot from the group's mixed instances policy, nested virtualization,
+       IMDS, the root volume, no inbound rule, nothing of a mode-off pool, the hooks, no warmup, the alarms, the user
+       data with SEC-94's facts, and the host's role.
+    c. The host converged as SEC-94's Puppet role should make it, and no GitHub token is anywhere on it.
+    d. A job runs in a slot.
+    e. A Puppet run during the job leaves runnerd as it was.
+    f. The group gets a new image ID while the job runs: it launches a host from it, and the old one stays in
+       service until the new one is.
+    g. All that time, GitHub lists a listening runner of the pool.
+    h. The old host drains: the job finishes there, and then the host ends.
+    i. The two hosts, of one image, leave each other's runners alone.
+    j. After the destroy, no runner of the pool is left.
     """
+    assert github_token, "Set GitHub token value with --github-token CLI argument."
+    slots = 3
     ec2_client = boto3_session.client("ec2", region_name=aws_region)
-    instance_types = NestedVirtualizationTypes(ec2_client).supported
+    # Up to six types: more Spot capacity for the group, each with nested virtualization and room for the slots.
+    instance_types = NestedVirtualizationTypes(ec2_client).supported[:6]
     assert (
-        instance_types
-    ), f"No candidate instance type has nested virtualization in {aws_region}"
-    # Up to four types: more Spot capacity for the group, each with nested virtualization and room for the slot.
-    instance_types = instance_types[:4]
-    ami_id = RunnerdInputs(boto3_session, aws_region).ubuntu_noble_image_id
+        len(instance_types) >= 4
+    ), f"Too few candidate instance types have nested virtualization in {aws_region}: {instance_types}"
+    image = RunnerdTestImage(ec2_client).latest
+    second_image = SecondImage(ec2_client, image)
+    slot_job = SlotJob(github_token)
+    # By the job's own label, which the test knows before the pool has an installation ID.
+    runners = PoolRunners(
+        GitHubActions(GitHubAuth(github_token, GITHUB_ORG_NAME)), slot_job.branch
+    )
 
     terraform_module_dir = osp.join(TERRAFORM_ROOT_DIR, "runnerd")
     for leftover in (".terraform", ".terraform.lock.hcl"):
@@ -378,103 +403,308 @@ def test_runnerd_mode(
                   }}
                 }}
                 """))
-    with open(osp.join(terraform_module_dir, "terraform.tfvars"), "w") as fp:
-        fp.write(dedent(f"""
-                region                 = "{aws_region}"
-                github_org_name        = "{GITHUB_ORG_NAME}"
-                github_app_id          = {GH_APP_ID}
-                github_app_kms_key_arn = "{github_app_kms_key_arn}"
-                subnet_ids             = {json.dumps(service_network["subnet_private_ids"]["value"])}
-                ami_id                 = "{ami_id}"
-                instance_type          = "{instance_types[0]}"
-                extra_instance_types   = {json.dumps(instance_types[1:])}
-                architecture           = "{platform.machine()}"
-                python_version         = "{DEFAULT_PYTHON_VERSION}"
-                """))
-        if test_role_arn:
-            fp.write(f'role_arn = "{test_role_arn}"\n')
+    tfvars_path = Path(terraform_module_dir) / "terraform.tfvars"
+    tfvars = dedent(f"""
+        region                 = "{aws_region}"
+        github_org_name        = "{GITHUB_ORG_NAME}"
+        github_app_id          = {GH_APP_ID}
+        github_app_kms_key_arn = "{github_app_kms_key_arn}"
+        subnet_ids             = {json.dumps(service_network["subnet_private_ids"]["value"])}
+        ami_id                 = "{image["ImageId"]}"
+        instance_type          = "{instance_types[0]}"
+        extra_instance_types   = {json.dumps(instance_types[1:])}
+        architecture           = "{platform.machine()}"
+        python_version         = "{DEFAULT_PYTHON_VERSION}"
+        job_label              = "{slot_job.branch}"
+        """)
+    if test_role_arn:
+        tfvars += f'role_arn = "{test_role_arn}"\n'
+    tfvars_path.write_text(tfvars)
 
-    with terraform_apply(
-        terraform_module_dir,
-        destroy_after=not keep_after,
-        json_output=True,
-    ) as tf_output:
-        LOG.info("%s", json.dumps(tf_output, indent=4))
-        asg_name = tf_output["autoscaling_group_name"]["value"]
-        checks = RunnerdPoolChecks(boto3_session, aws_region, asg_name)
-
-        host = checks.wait_for_host()
-        checks.assert_spot_from_group(host, instance_types, hosts=1)
-        checks.assert_host(host)
-        checks.assert_no_inbound_rule(host)
-
-        # The module's outputs for the two Lambdas are null in runnerd mode, and Terraform keeps no root output
-        # whose value is null: `terraform output -json` leaves them out. AWS has neither Lambda (below).
-        for name in ("registration_lambda_name", "deregistration_lambda_name"):
-            assert tf_output.get(name, {}).get("value") is None, tf_output
-        checks.assert_mode_off_resources_absent(
-            RunnerdPoolChecks.state_addresses(terraform_module_dir)
-        )
-        checks.assert_termination_hook()
-        checks.assert_alarms(tf_output["alarm_topic_arn"]["value"], hosts=1)
-
-        # The no-listening-runner alarm reads what record_metric counts on GitHub with the App's KMS-signed token.
-        # Its role signs and reads no secret, as in every kms pool.
-        record_metric_lambda_name = tf_output["record_metric_lambda_name"]["value"]
-        lambda_role_arns = assert_role_name_prefixes(
-            boto3_session,
-            aws_region,
-            tf_output["runner_role_arn"]["value"],
-            asg_name,
-            {"metric": record_metric_lambda_name},
-        )
-        assert_lambdas_use_kms_key(
-            boto3_session.client("lambda", region_name=aws_region),
-            [record_metric_lambda_name],
-            github_app_kms_key_arn,
-        )
-        assert_lambda_roles_sign_only(
-            boto3_session,
-            lambda_role_arns,
-            github_app_kms_key_arn,
-            github_app_pem_secret_arn,
-        )
-        assert_record_metric_publishes(
-            boto3_session.client("cloudwatch", region_name=aws_region),
-            asg_name,
-            record_metric_lambda_name,
-        )
-
-        # SEC-94's contract: the Puppet role and its facts.
-        facts = checks.facts()
-        LOG.info("The host's facts: %s", json.dumps(facts, indent=4))
-        runnerd_facts = facts["runnerd"]
-        assert set(runnerd_facts) == RunnerdPoolChecks.FACT_NAMES, runnerd_facts
-        assert runnerd_facts == {
-            "github_org_name": GITHUB_ORG_NAME,
-            "github_app_id": GH_APP_ID,
-            "github_app_kms_key_arn": github_app_kms_key_arn,
-            "labels": [
+    try:
+        with terraform_apply(
+            terraform_module_dir,
+            destroy_after=not keep_after,
+            json_output=True,
+        ) as tf_output:
+            LOG.info("%s", json.dumps(tf_output, indent=4))
+            asg_name = tf_output["autoscaling_group_name"]["value"]
+            checks = RunnerdPoolChecks(boto3_session, aws_region, asg_name)
+            labels = [
                 "self-hosted",
                 "Linux",
                 "X64",
                 f"installation_id:{tf_output['installation_id']['value']}",
                 "awesome",
-            ],
-            "slots": 1,
-            "slot_vcpus": 2,
-            "slot_memory_gb": 4,
-            "termination_hook_name": RunnerdPoolChecks.TERMINATION_HOOK_NAME,
-            "asg_name": asg_name,
-            "aws_region": aws_region,
-        }, runnerd_facts
+                slot_job.branch,
+            ]
+            try:
+                old_id = checks.wait_for_host()
+                old_host = RunnerdHost(boto3_session, aws_region, old_id)
+                listening = assert_slots_listen(runners, old_host, slots, labels)
+                LOG.info(
+                    "11a: %s was held in Pending:Wait, and is in service with %s listening",
+                    old_id,
+                    listening,
+                )
 
-        checks.assert_role(
-            tf_output["runner_role_arn"]["value"],
-            github_app_kms_key_arn,
-            github_app_pem_secret_arn,
-            tf_output["registration_token_secret_prefix"]["value"],
-        )
+                checks.assert_spot_from_group(old_id, instance_types, hosts=1)
+                checks.assert_host(old_id)
+                checks.assert_no_inbound_rule(old_id)
+                # The module's outputs for the two Lambdas are null in runnerd mode, and Terraform keeps no root
+                # output whose value is null: `terraform output -json` leaves them out. AWS has neither Lambda (below).
+                for name in ("registration_lambda_name", "deregistration_lambda_name"):
+                    assert tf_output.get(name, {}).get("value") is None, tf_output
+                checks.assert_mode_off_resources_absent(
+                    RunnerdPoolChecks.state_addresses(terraform_module_dir)
+                )
+                checks.assert_launch_hook()
+                checks.assert_termination_hook()
+                checks.assert_no_warmup()
+                checks.assert_user_data_fits()
+                checks.assert_alarms(tf_output["alarm_topic_arn"]["value"], hosts=1)
+
+                # The no-listening-runner alarm reads what record_metric counts on GitHub with the App's KMS-signed
+                # token. Its role signs and reads no secret, as in every kms pool.
+                record_metric_lambda_name = tf_output["record_metric_lambda_name"][
+                    "value"
+                ]
+                lambda_role_arns = assert_role_name_prefixes(
+                    boto3_session,
+                    aws_region,
+                    tf_output["runner_role_arn"]["value"],
+                    asg_name,
+                    {"metric": record_metric_lambda_name},
+                )
+                assert_lambdas_use_kms_key(
+                    boto3_session.client("lambda", region_name=aws_region),
+                    [record_metric_lambda_name],
+                    github_app_kms_key_arn,
+                )
+                assert_lambda_roles_sign_only(
+                    boto3_session,
+                    lambda_role_arns,
+                    github_app_kms_key_arn,
+                    github_app_pem_secret_arn,
+                )
+                assert_record_metric_publishes(
+                    boto3_session.client("cloudwatch", region_name=aws_region),
+                    asg_name,
+                    record_metric_lambda_name,
+                )
+
+                # SEC-94's contract: the Puppet role and its facts.
+                facts = checks.facts()
+                LOG.info("The host's facts: %s", json.dumps(facts, indent=4))
+                runnerd_facts = facts["runnerd"]
+                assert set(runnerd_facts) == RunnerdPoolChecks.FACT_NAMES, runnerd_facts
+                assert runnerd_facts == {
+                    "github_org_name": GITHUB_ORG_NAME,
+                    "github_app_id": GH_APP_ID,
+                    "github_app_kms_key_arn": github_app_kms_key_arn,
+                    "labels": labels,
+                    "slots": slots,
+                    "slot_vcpus": 2,
+                    "slot_memory_gb": 4,
+                    "termination_hook_name": RunnerdPoolChecks.TERMINATION_HOOK_NAME,
+                    "asg_name": asg_name,
+                    "aws_region": aws_region,
+                }, runnerd_facts
+                checks.assert_role(
+                    tf_output["runner_role_arn"]["value"],
+                    github_app_kms_key_arn,
+                    github_app_pem_secret_arn,
+                    tf_output["registration_token_secret_prefix"]["value"],
+                )
+                LOG.info("11b: slice 1's checks passed, with both hooks")
+
+                old_host.assert_converged(runnerd_facts)
+                for line in old_host.ready_log:
+                    LOG.info("%s: %s", old_id, line)
+                old_host.assert_no_token()
+                old_host.assert_utc_and_sources()
+                LOG.info("11c: steps 1, 2 and 5 of the acceptance run passed")
+
+                slot_job.push()
+                job_runner = slot_job.wait_until_running()["runner_name"]
+                assert (
+                    RUNNER_NAME_RE.match(job_runner)["host"] == old_id
+                ), f"The job runs on {job_runner}, not on {old_id}"
+                LOG.info("11d: the job runs on %s", job_runner)
+
+                runnerd_pid = old_host.runnerd_pid
+                puppet_exit = old_host.run_puppet()
+                assert runnerd_pid and old_host.runnerd_pid == runnerd_pid
+                LOG.info(
+                    "11e: Puppet exited %d during the job, and runnerd is still process %d",
+                    puppet_exit,
+                    runnerd_pid,
+                )
+
+                second_image_id = second_image.register()
+                old_runners = {
+                    runner.name
+                    for runner in runners.snapshot()
+                    if runner.name.startswith(f"{old_id}-")
+                }
+                watch = ListeningWatch(runners, slots)
+                watch.start()
+                try:
+                    tfvars_path.write_text(
+                        tfvars.replace(image["ImageId"], second_image_id)
+                    )
+                    with terraform_apply(
+                        terraform_module_dir, destroy_after=False, json_output=False
+                    ):
+                        new_id = checks.wait_for_host(old=old_id)
+                    in_service = monotonic()
+                    new_host = RunnerdHost(boto3_session, aws_region, new_id)
+                    listening = assert_slots_listen(runners, new_host, slots, labels)
+                    assert checks.image_id(new_id) == second_image_id
+                    LOG.info(
+                        "11f: %s runs %s and is in service, with %s listening; %s was in service until then",
+                        new_id,
+                        second_image_id,
+                        listening,
+                        old_id,
+                    )
+                    job, journal = drain_with_job(checks, old_host, slot_job)
+                    ended = checks.wait_for_end(old_id)
+                finally:
+                    watch.stop()
+
+                watch.assert_always_listening(job_runner)
+                LOG.info(
+                    "11g: a runner listened in every one of GitHub's %d answers; the longest time between two was "
+                    "%.1f s",
+                    len(watch.answers),
+                    watch.longest_gap,
+                )
+
+                assert job["conclusion"] == "success", job
+                assert job["runner_name"] == job_runner, job
+                old_host.assert_drained_by_heartbeats(journal)
+                completed = github_time(job["completed_at"])
+                drained = completed - journal_start(journal)
+                assert drained >= timedelta(
+                    minutes=5
+                ), f"The job ended {drained} into the drain: make its sleep longer"
+                assert (
+                    timedelta(0) < ended - completed < timedelta(minutes=5)
+                ), f"The job ended at {completed}, the host at {ended}"
+                LOG.info(
+                    "11h: the job ended with success %s into the drain, and the host %s after the job",
+                    drained,
+                    ended - completed,
+                )
+
+                watch.assert_registered(old_runners, until=in_service)
+                new_host.assert_leaves_runners_alone(old_id)
+                LOG.info("11i: neither host took the other's runners")
+            except BaseException:
+                checks.log_hosts()
+                raise
+
+        if not keep_after:
+            left = [runner.name for runner in runners.snapshot()]
+            assert not left, f"The destroyed pool left runners on GitHub: {left}"
+            LOG.info("11j: GitHub lists no runner of the destroyed pool")
+    finally:
+        # Each of these, whatever happened before it. The pool uses the second image until it is destroyed.
+        try:
+            slot_job.delete_branch()
+        finally:
+            if not keep_after:
+                try:
+                    runners.deregister_all()
+                finally:
+                    second_image.deregister()
+
+
+def assert_slots_listen(
+    runners: PoolRunners, host: RunnerdHost, slots: int, labels: List[str]
+) -> List[str]:
+    """
+    Fail unless GitHub lists one online runner for each slot of a host, with the pool's labels.
+
+    A slot may have none if its runner has taken a job already: a runner is for one job, and the next one comes once
+    the slot is restored. Other repositories' jobs may land on the pool (SEC-100).
+
+    :param runners: The pool's runners.
+    :param host: The host.
+    :param slots: Its slots.
+    :param labels: The pool's labels.
+    :return: The runners' names.
+    :raises AssertionError: If a slot has none otherwise, or two, or one that is offline or has other labels.
+    """
+    names: Dict[int, List[str]] = {}
+    for runner in runners.snapshot():
+        match = RUNNER_NAME_RE.match(runner.name)
+        assert match, f"A runner of the pool is named {runner.name}"
+        if match["host"] != host.instance_id:
+            continue
+        assert runner_state(runner) != "offline", f"{runner.name} is offline"
+        assert set(runner.labels) == set(labels), f"{runner.name}: {runner.labels}"
+        names.setdefault(int(match["slot"]), []).append(runner.name)
+    assert all(len(of_slot) == 1 for of_slot in names.values()), names
+    missing = set(range(1, slots + 1)) - set(names)
+    if missing:
+        taken = host.slots_with_a_job
+        LOG.warning("Slots %s have no runner; jobs ran in %s", missing, taken)
+        assert (
+            missing <= taken
+        ), f"{host.instance_id} is in service, and slots {missing - taken} have no runner: {names}"
+    return sorted(name for of_slot in names.values() for name in of_slot)
+
+
+def drain_with_job(
+    checks: RunnerdPoolChecks, host: RunnerdHost, slot_job: SlotJob
+) -> Tuple[Dict, List[Tuple[datetime, str]]]:
+    """
+    Follow a host that the group ends while the test's job runs on it, until the job is over.
+
+    :param checks: The pool's checks.
+    :param host: The host.
+    :param slot_job: The job.
+    :return: The job at its end, and the last of the drain's journal that the host gave.
+    :raises AssertionError: If the drain doesn't start, a Puppet run starts runnerd again or fails, or the host ends
+        before the job.
+    """
+    deadline = monotonic() + 300
+    while not any(message == host.DRAINING for _, message in host.drain_journal):
+        assert monotonic() < deadline, f"{host.instance_id} doesn't drain"
+        sleep(10)
+    puppet_exit = host.run_puppet()
+    state = host.runnerd_state
+    assert state == "deactivating", f"runnerd is {state} after a Puppet run"
+    LOG.info(
+        "%s drains: Puppet exited %d, and runnerd is %s",
+        host.instance_id,
+        puppet_exit,
+        state,
+    )
+    deadline = monotonic() + 1800
+    journal = host.drain_journal
+    while True:
+        # In this order: a host that is gone while its job isn't over fails here.
+        state = checks.state(host.instance_id)
+        job = slot_job.job
+        if job.get("status") == "completed":
+            return job, journal
+        assert (
+            state == "running"
+        ), f"{host.instance_id} is {state}, and its job isn't over: {job}"
+        assert monotonic() < deadline, f"The job isn't over: {job}"
+        journal = host.drain_journal
+        sleep(15)
+
+
+def journal_start(journal: List[Tuple[datetime, str]]) -> datetime:
+    """
+    :param journal: A drain's journal.
+    :return: When the drain saw that the group ends the host.
+    """
+    return next(when for when, message in journal if message == RunnerdHost.DRAINING)
 
 
 # The input validation tests below need no AWS account: Terraform rejects an invalid

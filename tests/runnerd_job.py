@@ -1,0 +1,460 @@
+"""
+What test_runnerd_mode needs on GitHub, and the second image ID (SEC-95, slice 2): a job that runs in a slot of its
+pool, a watch of the pool's listening runners, and another ID for the content of the test's image.
+"""
+
+import logging
+import re
+import subprocess
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import Event, Thread
+from time import monotonic, sleep
+from typing import Dict, List, Optional, Set
+from uuid import uuid4
+
+import requests
+from botocore.client import BaseClient
+from infrahouse_core.github import GitHubActionsRunner
+from requests.adapters import HTTPAdapter
+from requests.exceptions import RequestException
+from urllib3.util import Retry
+
+from tests.conftest import PoolRunners
+
+LOG = logging.getLogger(__name__)
+
+#: A runner's name: its host's instance ID, its slot, and 8 hex digits that differ for every runner.
+RUNNER_NAME_RE = re.compile(r"^(?P<host>i-[0-9a-f]+)-(?P<slot>\d+)-[0-9a-f]{8}$")
+
+
+class SlotJob:
+    """
+    One run of ``.github/workflows/runnerd-slot-job.yml``: the test pushes a branch, whose name is a label of its pool's
+    runners only, and GitHub gives the job to one of them.
+
+    :param github_token: A token that may write to the repository: the classic scope ``public_repo`` or ``repo``.
+    """
+
+    API = "https://api.github.com/repos/infrahouse/terraform-aws-actions-runner"
+    WORKFLOW = ".github/workflows/runnerd-slot-job.yml"
+    BRANCH_PREFIX = "runnerd-slot-job-"
+    POLL_SECONDS = 10
+
+    def __init__(self, github_token: str):
+        self._session = requests.Session()
+        self._session.headers.update(
+            {
+                "Authorization": f"Bearer {github_token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
+        )
+        # Every call here may be repeated: a second creation of the branch says that it exists.
+        self._session.mount(
+            "https://",
+            HTTPAdapter(
+                max_retries=Retry(
+                    total=5,
+                    backoff_factor=1,
+                    status_forcelist=(429, 500, 502, 503, 504),
+                    allowed_methods=None,
+                    raise_on_status=False,
+                )
+            ),
+        )
+        self._branch = f"{self.BRANCH_PREFIX}{uuid4().hex[:12]}"
+        self._run_id: Optional[int] = None
+
+    # --- Public properties ---
+
+    @property
+    def branch(self) -> str:
+        """
+        :return: The run's branch, which is also the label its job asks for.
+        """
+        return self._branch
+
+    @property
+    def job(self) -> Dict:
+        """
+        :return: The run's job as GitHub reports it now, or an empty dictionary if there is none yet.
+        """
+        if self._run_id is None:
+            runs = self._get("/actions/runs", branch=self._branch, event="push")
+            for run in runs["workflow_runs"]:
+                if run["path"].partition("@")[0] == self.WORKFLOW:
+                    self._run_id = run["id"]
+                    LOG.info("The slot job's run: %s", run["html_url"])
+        if self._run_id is None:
+            return {}
+        jobs = self._get(f"/actions/runs/{self._run_id}/jobs")["jobs"]
+        return jobs[0] if jobs else {}
+
+    # --- Public methods ---
+
+    def delete_branch(self) -> None:
+        """
+        Delete the branch, if it exists. Its run, if it still goes on, ends by itself.
+
+        :raises requests.exceptions.HTTPError: If GitHub refuses.
+        """
+        response = self._session.delete(
+            f"{self.API}/git/refs/heads/{self._branch}", timeout=30
+        )
+        # 422: the reference doesn't exist.
+        if response.status_code not in (404, 422):
+            response.raise_for_status()
+        LOG.info("Branch %s: deleted (HTTP %s)", self._branch, response.status_code)
+
+    def push(self) -> None:
+        """
+        Make the branch, on the commit the tests run from, which starts the job.
+
+        :raises AssertionError: If GitHub doesn't have that commit, or its workflow isn't the checkout's.
+        :raises requests.exceptions.HTTPError: If GitHub refuses.
+        """
+        root = Path(__file__).resolve().parent.parent
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        response = self._session.get(
+            f"{self.API}/contents/{self.WORKFLOW}",
+            params={"ref": commit},
+            headers={"Accept": "application/vnd.github.raw+json"},
+            timeout=30,
+        )
+        assert response.status_code == 200, (
+            f"GitHub has no {self.WORKFLOW} at the checkout's commit {commit} (HTTP {response.status_code}): push the "
+            f"commit first, the test's job runs from it."
+        )
+        assert response.text == (root / self.WORKFLOW).read_text(
+            encoding="utf-8"
+        ), f"{self.WORKFLOW} differs from the one at {commit}: commit and push it, the test's job runs from there."
+        self._session.post(
+            f"{self.API}/git/refs",
+            json={"ref": f"refs/heads/{self._branch}", "sha": commit},
+            timeout=30,
+        ).raise_for_status()
+        LOG.info("Branch %s: made on %s", self._branch, commit)
+
+    def wait_until_running(self, timeout: int = 600) -> Dict:
+        """
+        :param timeout: How long to wait, in seconds.
+        :return: The job, once a runner has it.
+        :raises AssertionError: If none has it after ``timeout`` seconds, or it is over already.
+        """
+        deadline = monotonic() + timeout
+        while True:
+            job = self.job
+            if job.get("status") == "in_progress" and job.get("runner_name"):
+                LOG.info("The slot job runs on %s", job["runner_name"])
+                return job
+            assert job.get("status") != "completed", f"The slot job is over: {job}"
+            assert (
+                monotonic() < deadline
+            ), f"No runner took the slot job in {timeout} seconds: {job}"
+            sleep(self.POLL_SECONDS)
+
+    # --- Private methods ---
+
+    def _get(self, path: str, **parameters: str) -> Dict:
+        """
+        :param path: A path under the repository's.
+        :param parameters: The query's parameters.
+        :return: GitHub's answer.
+        :raises requests.exceptions.HTTPError: If GitHub refuses.
+        """
+        response = self._session.get(f"{self.API}{path}", params=parameters, timeout=30)
+        response.raise_for_status()
+        return response.json()
+
+
+@dataclass
+class ListeningAnswer:
+    """
+    One answer of GitHub about the pool's runners.
+
+    :param at: When it came, on the monotonic clock.
+    :param runners: The pool's runners, by name: ``idle``, ``busy`` or ``offline``.
+    """
+
+    at: float
+    runners: Dict[str, str] = field(default_factory=dict)
+
+    @property
+    def idle(self) -> int:
+        """
+        :return: How many runners listen: online, and with no job.
+        """
+        return list(self.runners.values()).count("idle")
+
+    @property
+    def summary(self) -> str:
+        """
+        :return: The counts by host.
+        """
+        hosts: Dict[str, List[str]] = {}
+        for name, state in self.runners.items():
+            hosts.setdefault(name.rsplit("-", 2)[0], []).append(state)
+        return (
+            "; ".join(
+                f"{host}: "
+                + ", ".join(
+                    f"{states.count(state)} {state}"
+                    for state in ("idle", "busy", "offline")
+                )
+                for host, states in sorted(hosts.items())
+            )
+            or "no runner"
+        )
+
+
+class ListeningWatch(Thread):
+    """
+    Asks GitHub about the pool's runners every 10 seconds, in a thread of its own, until it is stopped.
+
+    A request that fails is logged and made again at once. It is no answer: the time between the answers around it is
+    longer, and the log says so.
+
+    :param runners: The pool's runners.
+    :param slots: A host's slots.
+    """
+
+    INTERVAL = 10
+
+    def __init__(self, runners: PoolRunners, slots: int):
+        super().__init__(name="listening-watch", daemon=True)
+        self._runners = runners
+        self._slots = slots
+        self._answers: List[ListeningAnswer] = []
+        self._error: Optional[BaseException] = None
+        self._stopped = Event()
+
+    # --- Public properties ---
+
+    @property
+    def answers(self) -> List[ListeningAnswer]:
+        """
+        :return: The answers so far, in order.
+        """
+        return list(self._answers)
+
+    @property
+    def longest_gap(self) -> float:
+        """
+        :return: The longest time between two answers, in seconds.
+        """
+        answers = self.answers
+        return max(
+            (later.at - earlier.at for earlier, later in zip(answers, answers[1:])),
+            default=0.0,
+        )
+
+    # --- Public methods ---
+
+    def assert_always_listening(self, job_runner: str) -> None:
+        """
+        Fail unless every answer had a runner of the pool that listened.
+
+        An answer without one is let through in one case: a host has a runner online in every slot and all of them have
+        jobs, of which the test's own is at most one. Jobs of other repositories may land on the pool (SEC-100), and a
+        host that they fill did listen.
+
+        :param job_runner: The runner of the test's own job.
+        :raises AssertionError: If an answer had none otherwise, or there are too few answers.
+        """
+        answers = self.answers
+        assert len(answers) > 1, f"GitHub gave {len(answers)} answers"
+        for answer in answers:
+            if answer.idle:
+                continue
+            assert self._filled_by_others(
+                answer, job_runner
+            ), f"No runner of the pool listened: {answer.summary}: {answer.runners}"
+            LOG.warning("Other repositories' jobs fill the pool: %s", answer.summary)
+        LOG.info(
+            "Of GitHub's %d answers in %d s, each had a listening runner, at least %d. The longest time between two: "
+            "%.1f s",
+            len(answers),
+            answers[-1].at - answers[0].at,
+            min(answer.idle for answer in answers),
+            self.longest_gap,
+        )
+
+    def assert_registered(self, names: Set[str], until: float) -> None:
+        """
+        Fail if one of a host's runners went away while the host was in service. One that took a job may go: it is for
+        one job.
+
+        :param names: The runners' names.
+        :param until: The time until which they must be there, on the monotonic clock.
+        :raises AssertionError: If one went away.
+        """
+        answers = [answer for answer in self.answers if answer.at <= until]
+        assert answers, "GitHub gave no answer"
+        for name in sorted(names):
+            taken = False
+            for answer in answers:
+                state = answer.runners.get(name)
+                taken = taken or state == "busy"
+                assert (
+                    state in ("idle", "busy") or taken
+                ), f"Runner {name} was {state or 'gone'} while its host was in service: {answer.summary}"
+        LOG.info(
+            "%s stayed registered through %d answers while a second host of the image started",
+            ", ".join(sorted(names)),
+            len(answers),
+        )
+
+    def run(self) -> None:
+        """
+        Ask until ``stop``. An error that isn't a failed request ends the watch, and ``stop`` raises it.
+        """
+        try:
+            while not self._stopped.is_set():
+                started = monotonic()
+                if self._ask():
+                    self._stopped.wait(max(0.0, started + self.INTERVAL - monotonic()))
+                else:
+                    self._stopped.wait(1)
+        except BaseException as error:  # pylint: disable=broad-exception-caught
+            self._error = error
+            raise
+
+    def stop(self) -> None:
+        """
+        End the watch.
+
+        :raises Exception: What ended it before, if something did.
+        """
+        self._stopped.set()
+        self.join(timeout=300)
+        if self._error is not None:
+            raise self._error
+        assert not self.is_alive(), "The watch of the runners didn't stop"
+
+    # --- Private methods ---
+
+    def _ask(self) -> bool:
+        """
+        :return: Whether GitHub answered.
+        """
+        try:
+            runners = self._runners.snapshot()
+        except RequestException as error:
+            # Its text may name the URL, never the token, which is in a header.
+            LOG.warning("GitHub didn't answer, asking again: %s", type(error).__name__)
+            return False
+        answer = ListeningAnswer(
+            monotonic(), {runner.name: runner_state(runner) for runner in runners}
+        )
+        self._answers.append(answer)
+        LOG.info("Listening: %d idle. %s", answer.idle, answer.summary)
+        return True
+
+    def _filled_by_others(self, answer: ListeningAnswer, job_runner: str) -> bool:
+        """
+        :param answer: An answer with no idle runner.
+        :param job_runner: The runner of the test's own job.
+        :return: Whether a host has a busy runner in every slot, one of which at most has the test's job.
+        """
+        busy: Dict[str, Set[str]] = {}
+        for name, state in answer.runners.items():
+            if state == "busy":
+                busy.setdefault(name.rsplit("-", 2)[0], set()).add(name)
+        return any(
+            len(names) >= self._slots and names - {job_runner}
+            for names in busy.values()
+        )
+
+
+class SecondImage:
+    """
+    Another image ID for the content of the test's image, so that the group has something to replace its host for.
+
+    ``RegisterImage`` on the image's own snapshot gives one in seconds. It hasn't the tag the tests find their image by,
+    so no other run takes it, and it goes without the snapshot, which the first image uses.
+
+    :param ec2_client: Boto3 EC2 client, in the test's region.
+    :param image: The test's image, as ``DescribeImages`` has it.
+    """
+
+    def __init__(self, ec2_client: BaseClient, image: Dict):
+        self._ec2_client = ec2_client
+        self._image = image
+        self._image_id: Optional[str] = None
+
+    def register(self) -> str:
+        """
+        :return: The new ID.
+        """
+        root = next(
+            mapping
+            for mapping in self._image["BlockDeviceMappings"]
+            if mapping["DeviceName"] == self._image["RootDeviceName"]
+        )
+        # Encrypted can't be given with a snapshot's ID.
+        ebs = {key: value for key, value in root["Ebs"].items() if key != "Encrypted"}
+        optional = {
+            key: self._image[key]
+            for key in ("BootMode", "ImdsSupport", "SriovNetSupport")
+            if key in self._image
+        }
+        name = f"{self._image['Name']}-again-{uuid4().hex[:8]}"
+        self._image_id = self._ec2_client.register_image(
+            Name=name,
+            Description=f"{self._image['ImageId']} under another ID, for one run of test_runnerd_mode",
+            Architecture=self._image["Architecture"],
+            VirtualizationType=self._image["VirtualizationType"],
+            EnaSupport=self._image["EnaSupport"],
+            RootDeviceName=self._image["RootDeviceName"],
+            BlockDeviceMappings=[{"DeviceName": root["DeviceName"], "Ebs": ebs}],
+            TagSpecifications=[
+                {
+                    "ResourceType": "image",
+                    "Tags": [
+                        {"Key": "Name", "Value": name},
+                        {
+                            "Key": "created_by",
+                            "Value": "infrahouse/terraform-aws-actions-runner",
+                        },
+                        {"Key": "purpose", "Value": "one run of test_runnerd_mode"},
+                    ],
+                }
+            ],
+            **optional,
+        )["ImageId"]
+        LOG.info("%s is %s again", self._image_id, self._image["ImageId"])
+        return self._image_id
+
+    def deregister(self) -> None:
+        """Deregister the ID, if there is one. The snapshot stays."""
+        if self._image_id is None:
+            return
+        self._ec2_client.deregister_image(ImageId=self._image_id)
+        LOG.info("Deregistered %s", self._image_id)
+        self._image_id = None
+
+
+def github_time(value: str) -> datetime:
+    """
+    :param value: A time in GitHub's form, ``2026-12-22T18:00:00Z``.
+    :return: The time.
+    """
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def runner_state(runner: GitHubActionsRunner) -> str:
+    """
+    :param runner: A runner.
+    :return: ``idle``, online with no job, ``busy`` or ``offline``.
+    """
+    if runner.status != "online":
+        return "offline"
+    return "busy" if runner.busy else "idle"

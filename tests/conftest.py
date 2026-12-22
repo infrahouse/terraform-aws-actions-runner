@@ -938,17 +938,18 @@ class NestedVirtualizationTypes:
     """
 
     FEATURE = "nested-virtualization"
-    # The types a runnerd test may launch, smallest first, from the families SEC-95 found with nested virtualization
-    # in us-west-1 on 2026-12-11. Each has at least 2 vCPUs and 8 GiB, enough for one slot of 2 vCPUs and 4 GB.
+    # The types a runnerd test may launch, smallest first. Each has at least 4 vCPUs and 16 GiB, enough for the test
+    # pool's 3 slots of 2 vCPUs and 4 GiB and the host's own 2 GiB. us-west-2 and us-east-1 had them all, with nested
+    # virtualization, on 2026-12-22.
     CANDIDATES = [
-        "m7i-flex.large",
-        "m7i.large",
-        "c7i.xlarge",
-        "r7i.large",
-        "m8i.large",
-        "c8i.xlarge",
         "m7i-flex.xlarge",
         "m7i.xlarge",
+        "m8i-flex.xlarge",
+        "m8i.xlarge",
+        "c7i-flex.2xlarge",
+        "c7i.2xlarge",
+        "c8i-flex.2xlarge",
+        "c8i.2xlarge",
     ]
     # A type without it: SEC-95 names the pools' t3a.large.
     WITHOUT_FEATURE = "t3a.large"
@@ -979,7 +980,7 @@ class NestedVirtualizationTypes:
 
     def has_feature(self, instance_type: str) -> bool:
         """
-        :param instance_type: An instance type, e.g. ``m7i-flex.large``.
+        :param instance_type: An instance type, e.g. ``m7i-flex.xlarge``.
         :return: Whether EC2 reports nested virtualization for it in the region.
         :raises AssertionError: If the region has no such type.
         """
@@ -989,7 +990,7 @@ class NestedVirtualizationTypes:
 
     def describe(self, instance_type: str) -> Dict:
         """
-        :param instance_type: An instance type, e.g. ``m7i-flex.large``.
+        :param instance_type: An instance type, e.g. ``m7i-flex.xlarge``.
         :return: The type as ``DescribeInstanceTypes`` reports it in the region.
         :raises AssertionError: If the region has no such type.
         """

@@ -1,10 +1,10 @@
 """
-Integration checks of a runnerd pool (SEC-95, slice 1): a host without a job, read from AWS.
+Integration checks of a runnerd pool (SEC-95), read from AWS.
 
-A slice-1 host boots an image that has no slots yet, and its Puppet role doesn't exist in puppet-code yet, so it never
-converges and registers no runner. The checks look at what Terraform and Auto Scaling made: the host and how it was
-launched, its launch template, its security group, what the mode doesn't create, the termination hook, the alarms,
-the user data that SEC-94's Puppet role reads, and the host's role.
+They look at what Terraform and Auto Scaling made: the host and how it was launched, its launch template, its security
+group, what the mode doesn't create, the hooks, the alarms, the user data that SEC-94's Puppet role reads, and the
+host's role. And they follow the group: a host that goes into service, and one that takes another's place. What a host
+says itself is in tests/runnerd_host.py, and what GitHub says in tests/runnerd_job.py.
 """
 
 import base64
@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import subprocess
+from datetime import datetime, timezone
 from time import monotonic, sleep
 from typing import Dict, Iterable, List, Optional, Tuple, Union
 from urllib.parse import unquote
@@ -22,10 +23,13 @@ import boto3
 import yaml
 
 from tests.conftest import KMS_SIGNING_ALGORITHM, _simulate
+from tests.runnerd_host import RunnerdHost
 
 LOG = logging.getLogger(__name__)
 
 POLL_SECONDS = 15
+#: How often to look at the group while a host's state changes: the test acts on the first sight of a new one.
+STATE_POLL_SECONDS = 5
 
 #: Text of a scaling activity's status message when Spot had no capacity for the group's request.
 SPOT_CAPACITY_MARKS = (
@@ -45,7 +49,7 @@ class RunnerdInputs:
     :param aws_region: The test's region.
     """
 
-    #: Canonical's Ubuntu 24.04 (noble) images. The runnerd test's host boots one by its ID, as a pool boots SEC-93's.
+    #: Canonical's Ubuntu 24.04 (noble) images. The runnerd test's image is made from one (tests/runnerd_image).
     UBUNTU_OWNER = "099720109477"
     UBUNTU_NOBLE_IMAGE_NAME = (
         "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"
@@ -108,6 +112,10 @@ class RunnerdPoolChecks:
     #: The contract with SEC-94's Puppet role: the role's name, the termination hook's, and the facts it reads.
     PUPPET_ROLE = "runnerd_host"
     TERMINATION_HOOK_NAME = "drain"
+    #: The hook a new host completes once its runners listen.
+    LAUNCH_HOOK_NAME = "ready"
+    #: EC2's limit for user data, before base64.
+    USER_DATA_LIMIT = 16384
     FACT_NAMES = {
         "github_org_name",
         "github_app_id",
@@ -120,13 +128,13 @@ class RunnerdPoolChecks:
         "asg_name",
         "aws_region",
     }
-    #: A host holds its end by heartbeats. A dead host's action times out after this many seconds, and the host ends.
+    #: Both hooks' time. A host holds its launch and its end by heartbeats; a dead one's action times out after this.
     HEARTBEAT_TIMEOUT = 1800
     #: AWS's limit for one lifecycle action: 100 heartbeat timeouts, but at most 48 hours.
     GLOBAL_TIMEOUT = 48 * 3600
-    #: How long the group's launch activity may take to be Successful once the host is in service: the mode's
-    #: 300-second default instance warmup, and as long again.
-    LAUNCH_ACTIVITY_TIMEOUT = 600
+    #: How long the group's launch activity may take to be Successful once the host is in service. The group has no
+    #: warmup, so it is about at once.
+    LAUNCH_ACTIVITY_TIMEOUT = 120
     NO_LISTENING_RUNNER_ALARM = "RunnerdNoListeningRunner-{asg_name}"
     HOSTS_BELOW_SIZE_ALARM = "RunnerdHostsBelowSize-{asg_name}"
     #: The mode-off alarms on the group, none of which a runnerd pool has.
@@ -146,10 +154,13 @@ class RunnerdPoolChecks:
         "tls_private_key",
         "aws_key_pair",
         "aws_vpc_security_group_ingress_rule",
+        "aws_autoscaling_lifecycle_hook",
     )
 
     def __init__(self, boto3_session: boto3.Session, aws_region: str, asg_name: str):
         self._asg_name = asg_name
+        self._aws_region = aws_region
+        self._boto3_session = boto3_session
         self._autoscaling = boto3_session.client("autoscaling", region_name=aws_region)
         self._cloudwatch = boto3_session.client("cloudwatch", region_name=aws_region)
         self._ec2 = boto3_session.client("ec2", region_name=aws_region)
@@ -183,6 +194,16 @@ class RunnerdPoolChecks:
             LaunchTemplateId=specification["LaunchTemplateId"],
             Versions=[specification["Version"]],
         )["LaunchTemplateVersions"][0]["LaunchTemplateData"]
+
+    @property
+    def states(self) -> Dict[str, str]:
+        """
+        :return: The lifecycle state of each of the group's instances, by its ID.
+        """
+        return {
+            instance["InstanceId"]: instance["LifecycleState"]
+            for instance in self.group["Instances"]
+        }
 
     # --- Public methods ---
 
@@ -293,11 +314,29 @@ class RunnerdPoolChecks:
         assert volume["VolumeType"] == "gp3", volume
         assert volume["Encrypted"] is True, volume
 
+    def assert_launch_hook(self) -> None:
+        """
+        Fail unless the group has one launch hook, which gives up a host that doesn't complete it.
+
+        :raises AssertionError: If the hook is missing or has other settings.
+        """
+        hooks = [
+            hook
+            for hook in self._lifecycle_hooks()
+            if hook["LifecycleTransition"] == "autoscaling:EC2_INSTANCE_LAUNCHING"
+        ]
+        LOG.info("Launch hooks of %s: %s", self._asg_name, hooks)
+        assert len(hooks) == 1, f"{self._asg_name} has launch hooks {hooks}"
+        hook = hooks[0]
+        assert hook["LifecycleHookName"] == self.LAUNCH_HOOK_NAME, hook
+        assert hook["HeartbeatTimeout"] == self.HEARTBEAT_TIMEOUT, hook
+        assert hook["DefaultResult"] == "ABANDON", hook
+
     def assert_mode_off_resources_absent(self, state_addresses: Iterable[str]) -> None:
         """
         Fail if the pool has anything only a pool with the mode off has: the registration and deregistration
         Lambdas with their EventBridge rules, log groups and alarms; the warm pool; the idle-runner alarms and
-        scaling policies; the launch hooks; the generated key pair; an inbound rule; the gha_runner user data.
+        scaling policies; its launch hooks; the generated key pair; an inbound rule; the gha_runner user data.
 
         :param state_addresses: Every resource address in the test's Terraform state.
         :raises AssertionError: If any of them exists.
@@ -378,14 +417,11 @@ class RunnerdPoolChecks:
         assert (
             not policies
         ), f"{self._asg_name} has scaling policies: {[p['PolicyName'] for p in policies]}"
-        launching_hooks = [
-            hook["LifecycleHookName"]
-            for hook in self._lifecycle_hooks()
-            if hook["LifecycleTransition"] == "autoscaling:EC2_INSTANCE_LAUNCHING"
-        ]
-        assert (
-            not launching_hooks
-        ), f"{self._asg_name} has launch hooks {launching_hooks}"
+        hooks = {hook["LifecycleHookName"] for hook in self._lifecycle_hooks()}
+        assert hooks == {
+            self.LAUNCH_HOOK_NAME,
+            self.TERMINATION_HOOK_NAME,
+        }, f"{self._asg_name} has the hooks {hooks}"
 
         launch_template = self.launch_template_data
         assert (
@@ -614,6 +650,25 @@ class RunnerdPoolChecks:
         # The group launched it: a scaling activity of the group, not a run-instances call, made it.
         self._wait_for_launch_activity(instance_id)
 
+    def assert_no_warmup(self) -> None:
+        """
+        Fail if the group waits after a host is in service before it counts it healthy: such a host listens already.
+
+        A group without a default instance warmup, or with 0, takes its health check grace period instead, which is 0.
+
+        :raises AssertionError: If it waits.
+        """
+        group = self.group
+        warmup = group.get("DefaultInstanceWarmup")
+        LOG.info(
+            "%s: DefaultInstanceWarmup %s, HealthCheckGracePeriod %s",
+            self._asg_name,
+            warmup,
+            group["HealthCheckGracePeriod"],
+        )
+        assert not warmup, group
+        assert group["HealthCheckGracePeriod"] == 0, group
+
     def assert_termination_hook(self) -> None:
         """
         Fail unless the group's one termination hook lets a host hold its end by heartbeats for up to 48 hours, and
@@ -637,6 +692,16 @@ class RunnerdPoolChecks:
         assert hook["HeartbeatTimeout"] == self.HEARTBEAT_TIMEOUT, hook
         assert hook["GlobalTimeout"] == self.GLOBAL_TIMEOUT, hook
         assert hook["DefaultResult"] == "CONTINUE", hook
+
+    def assert_user_data_fits(self) -> None:
+        """
+        Fail unless the user data is within EC2's limit.
+
+        :raises AssertionError: If it is over the limit.
+        """
+        size = len(base64.b64decode(self.launch_template_data["UserData"]))
+        LOG.info("User data: %d bytes of %d", size, self.USER_DATA_LIMIT)
+        assert size <= self.USER_DATA_LIMIT, size
 
     def facts(self) -> Dict:
         """
@@ -675,44 +740,114 @@ class RunnerdPoolChecks:
             modules.extend(module.get("child_modules", []))
         return addresses
 
-    def wait_for_host(self, timeout: int = 900) -> str:
+    def image_id(self, instance_id: str) -> str:
         """
-        Wait until the group has a host in service.
+        :param instance_id: A host.
+        :return: The image it booted.
+        """
+        return self._instance(instance_id)["ImageId"]
 
+    def log_hosts(self) -> None:
+        """
+        Log what each of the group's hosts says about itself, for a test that is about to fail.
+        """
+        for instance_id, state in self.states.items():
+            LOG.error(
+                "%s is %s. %s", instance_id, state, self._host(instance_id).diagnostics
+            )
+
+    def wait_for_end(self, instance_id: str, timeout: int = 600) -> datetime:
+        """
+        Wait until EC2 is ending a host, and then until it has left the group.
+
+        :param instance_id: The host.
         :param timeout: How long to wait, in seconds.
-        :return: The host's instance ID.
-        :raises AssertionError: If no host is in service after ``timeout`` seconds. When the group's scaling
-            activities show that Spot had no capacity, the message says so: the test never falls back to On-Demand.
+        :return: When EC2 was first seen ending it.
+        :raises AssertionError: If it is still there after ``timeout`` seconds.
         """
         deadline = monotonic() + timeout
-        while monotonic() < deadline:
-            in_service = [
-                instance["InstanceId"]
-                for instance in self.group["Instances"]
-                if instance["LifecycleState"] == "InService"
-            ]
-            if in_service:
-                LOG.info("Host %s of %s is in service", in_service[0], self._asg_name)
-                return in_service[0]
-            LOG.info("Waiting for a host of %s to be in service", self._asg_name)
-            sleep(POLL_SECONDS)
+        ended: Optional[datetime] = None
+        while True:
+            state = self.state(instance_id)
+            if ended is None and state in ("shutting-down", "terminated"):
+                ended = datetime.now(timezone.utc)
+                LOG.info("%s is %s", instance_id, state)
+            if ended is not None and instance_id not in self.states:
+                LOG.info("%s has left %s", instance_id, self._asg_name)
+                return ended
+            assert (
+                monotonic() < deadline
+            ), f"{instance_id} is {state} after {timeout} seconds: {self.states}"
+            sleep(STATE_POLL_SECONDS)
 
-        failures = [
-            f"{activity['StatusCode']}: {activity.get('StatusMessage', activity['Description'])}"
-            for activity in self._autoscaling.describe_scaling_activities(
-                AutoScalingGroupName=self._asg_name
-            )["Activities"]
-            if activity["StatusCode"] in ("Failed", "Cancelled")
-        ]
-        if any(mark in failure for failure in failures for mark in SPOT_CAPACITY_MARKS):
+    def wait_for_host(self, old: Optional[str] = None, timeout: int = 1200) -> str:
+        """
+        Wait until a new host of the group is in service. On the way there it must be seen held by the launch hook, and
+        the host it replaces, if any, must stay in service.
+
+        The wait is shorter than the host's own, so a host whose runners don't listen is still there to say why.
+
+        :param old: The host it replaces.
+        :param timeout: How long to wait, in seconds.
+        :return: The host's instance ID, at the first sight of it in service.
+        :raises AssertionError: If no host is in service after ``timeout`` seconds, the group gave one up, it wasn't
+            held, or the old host went first. When the group's scaling activities show that Spot had no capacity, the
+            message says so: the test never falls back to On-Demand.
+        """
+        started = monotonic()
+        seen: Dict[str, List[str]] = {}
+        while monotonic() - started < timeout:
+            states = self.states
+            for instance_id, state in states.items():
+                if seen.setdefault(instance_id, [])[-1:] != [state]:
+                    seen[instance_id].append(state)
+                    LOG.info(
+                        "%s: %s after %d s", instance_id, state, monotonic() - started
+                    )
+            new = {
+                instance_id: state
+                for instance_id, state in states.items()
+                if instance_id != old
+            }
+            in_service = [i for i, state in new.items() if state == "InService"]
+            if in_service:
+                assert (
+                    "Pending:Wait" in seen[in_service[0]]
+                ), f"The launch hook didn't hold {in_service[0]}: {seen}"
+                return in_service[0]
+            assert (
+                old is None or states.get(old) == "InService"
+            ), f"{old} went before another host was in service: {seen}"
+            if any(state.startswith("Terminating") for state in new.values()):
+                break
+            sleep(STATE_POLL_SECONDS)
+
+        failures = self._failed_activities()
+        waited = f"{monotonic() - started:.0f} seconds"
+        hosts = "\n".join(
+            self._host(instance_id).diagnostics
+            for instance_id in seen
+            if instance_id != old
+        )
+        if not hosts and any(
+            mark in failure for failure in failures for mark in SPOT_CAPACITY_MARKS
+        ):
             raise AssertionError(
-                f"No Spot capacity: {self._asg_name} launched no host on Spot in {timeout} seconds. The test proves "
+                f"No Spot capacity: {self._asg_name} launched no host on Spot in {waited}. The test proves "
                 f"Spot through the group's mixed instances policy, so it doesn't fall back to On-Demand. "
                 f"The group's failed activities: {failures}"
             )
         raise AssertionError(
-            f"No host of {self._asg_name} is in service after {timeout} seconds. Failed activities: {failures}"
+            f"No new host of {self._asg_name} is in service after {waited}: {seen}. Failed activities: {failures}. "
+            f"{hosts or 'It launched none.'}"
         )
+
+    def state(self, instance_id: str) -> str:
+        """
+        :param instance_id: A host.
+        :return: EC2's state of it, e.g. ``running``.
+        """
+        return self._instance(instance_id)["State"]["Name"]
 
     # --- Private methods ---
 
@@ -800,6 +935,25 @@ class RunnerdPoolChecks:
         except self._lambda.exceptions.ResourceNotFoundException:
             return False
         return True
+
+    def _failed_activities(self) -> List[str]:
+        """
+        :return: The group's failed and cancelled scaling activities, each with what it says.
+        """
+        return [
+            f"{activity['StatusCode']}: {activity['Description']}: {activity.get('StatusMessage', '')}"
+            for activity in self._autoscaling.describe_scaling_activities(
+                AutoScalingGroupName=self._asg_name
+            )["Activities"]
+            if activity["StatusCode"] in ("Failed", "Cancelled")
+        ]
+
+    def _host(self, instance_id: str) -> RunnerdHost:
+        """
+        :param instance_id: A host.
+        :return: The host, over SSM.
+        """
+        return RunnerdHost(self._boto3_session, self._aws_region, instance_id)
 
     def _instance(self, instance_id: str) -> Dict:
         """
@@ -909,9 +1063,6 @@ class RunnerdPoolChecks:
     def _wait_for_launch_activity(self, instance_id: str) -> None:
         """
         Wait until the group's activity that launched the host is ``Successful``.
-
-        The activity stays ``WaitingForInstanceWarmup`` for the group's default instance warmup after the host is in
-        service, 300 seconds in runnerd mode, so the wait outlasts it.
 
         :param instance_id: The host.
         :raises AssertionError: If the activity is ``Failed`` or ``Cancelled``, or isn't ``Successful`` after
