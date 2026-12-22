@@ -2,6 +2,36 @@
 
 All notable changes to this project will be documented in this file.
 
+## [8.0.1] - 2026-12-22
+
+### Bug Fixes
+
+- Bound runner deregistration while jobs are active
+- Use infrahouse-core 1.12 to refresh busy runners during teardown
+- Retry runner removal on infrahouse-core 1.13 busy errors
+- Allow only module_version tag value updates on mode-off upgrades
+
+### Documentation
+
+- The key-import runbook moves to infrahouse-core; the README links it (SEC-46 slice 4)
+- The key policy section says create-key is the runbook's
+
+### Miscellaneous Tasks
+
+- Merge main to keep both upgrade and runner teardown tests in CI
+
+### Refactor
+
+- Separate runner polling from deletion retries
+
+### Testing
+
+- The fixture runs infrahouse-core's runbook scripts (SEC-46 slice 4)
+
+### Build
+
+- Make bootstrap upgrades the requirements to the newest each specifier allows
+
 ## [8.0.0] - 2026-12-12
 
 ### Bug Fixes
