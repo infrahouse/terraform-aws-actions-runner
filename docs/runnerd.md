@@ -8,12 +8,6 @@ the VPC or another slot ([SEC-91](https://linear.app/infrahouse/issue/SEC-91)).
 The mode is off by default. With it off, the module creates what it always has: see
 [Upgrading to 8.0.0](upgrading.md#upgrading-to-800-hashicorpaws-633-or-later).
 
-!!! note "What 8.0.0 has, and what follows"
-    8.0.0 launches the hosts, gives them their role, their termination hook, their alarms and the facts their Puppet
-    role reads ([SEC-95](https://linear.app/infrahouse/issue/SEC-95), slice 1). The Puppet role itself,
-    `runnerd_host`, is [SEC-94](https://linear.app/infrahouse/issue/SEC-94)'s, and the image with the slots built in is
-    [SEC-93](https://linear.app/infrahouse/issue/SEC-93)'s. Until both exist, a host boots but runs no runner.
-
 ## Quick start
 
 ```hcl
@@ -54,7 +48,7 @@ complete root module.
 | Instances | One runner each | One runnerd host each, with `runnerd.slots` runners |
 | Group size | `asg_min_size` to `asg_max_size`, scaled on idle runners | `runnerd.hosts`, fixed; max twice that, for replacements |
 | Capacity | On-Demand and a warm pool, or Spot above `on_demand_base_capacity` | Spot only, through the mixed instances policy |
-| Launch hooks | Registration and bootstrap | None: the host registers its own runners |
+| Launch hooks | `registration`, for the registration Lambda, and `bootstrap` | `ready`, for the host: its runners listen |
 | Termination hook | `deregistration`, for the deregistration Lambda | `drain`, for the host |
 | Lambdas | Registration, deregistration, record_metric | record_metric, for the no-listening-runner alarm |
 | Key pair | Generated, or `keypair_name` | None |
@@ -70,7 +64,9 @@ complete root module.
     - `slots` (default 3), `slot_vcpus` (default 2), `slot_memory_gb` (default 4): how many slots a host runs, and each
       slot's vCPUs and memory in GiB. The image must have that many slots built in.
     - `extra_instance_types` (default none): more instance types for the group's Spot requests.
-- **`ami_id`**: required. The host boots the image by its ID, never one the module looks up.
+- **`ami_id`**: required. The host boots the image by its ID, never one the module looks up. The image has Multipass,
+  runnerd, its firewall rules and the built slots: [SEC-93](https://linear.app/infrahouse/issue/SEC-93) has its
+  contract.
 - **`instance_type`**: the first of the group's instance types.
 - **`github_app_kms_key_arn`** and **`github_app_id`**: required, and no other GitHub credential. The host signs the
   App's JWT in KMS and gets an installation token with it; its role reads no secret.
@@ -85,9 +81,10 @@ anything but its default: `asg_min_size`, `asg_max_size`, `on_demand_base_capaci
 
 The inputs both modes read keep their meaning: `environment`, `subnet_ids`, `extra_labels`,
 `max_instance_lifetime_days`, `root_volume_size`, the `puppet_*` inputs, `packages`, `extra_files`, `extra_repos`,
-`post_runcmd`, `gzip_userdata`, `alarm_emails`, `alarm_topic_arns`, `tags`, and `python_version`, `architecture`,
+`post_runcmd`, `alarm_emails`, `alarm_topic_arns`, `tags`, and `python_version`, `architecture`,
 `cloudwatch_log_group_retention` and `error_rate_threshold` for record_metric. `ubuntu_codename` goes to cloud-init
-only: no image is looked up.
+only: no image is looked up. `gzip_userdata` changes nothing: a host's user data is always compressed, because it
+carries the script of [the launch hook](#the-launch-hook) and would be over EC2's 16 KB.
 
 ## Instance types
 
@@ -121,10 +118,43 @@ allocation strategy.
   the group.
 - **Launch before terminating.** The instance maintenance policy (minimum 100 percent, maximum 200) and the instance
   refresh's preferences launch a replacement before the host it replaces ends, at the maximum lifetime and in a
-  refresh for a new `ami_id`. The group's maximum is twice its size, which leaves room for that. A new host counts as
-  healthy, so the old one starts to drain, 300 seconds after it is in service (`default_instance_warmup`): SEC-91's
-  host had runners listening 162 seconds after boot. A signal from the host that its runners listen is to come.
+  refresh for a new `ami_id`. The group's maximum is twice its size, which leaves room for that. A new host is in
+  service only once its runners listen ([the launch hook](#the-launch-hook)), and the old one starts to drain only
+  then. So the group has no default instance warmup: there is nothing left to wait for.
 - **Spot interruptions don't wait.** AWS gives two minutes, and jobs running then end, as they do on a mode-off pool.
+
+## The launch hook
+
+`ready`, on `autoscaling:EC2_INSTANCE_LAUNCHING`, with a heartbeat timeout of 1800 seconds and the default result
+`ABANDON`. It holds a new host in `Pending:Wait` until every slot's runner has listened for a job.
+
+What a host does before it is in service:
+
+1. cloud-init runs the bootstrap: `packages`, then Puppet with the role `runnerd_host`, which writes runnerd's config,
+   starts runnerd and installs the AWS CLI.
+2. runnerd restores each slot from its snapshot, registers a runner for it and starts it.
+3. The bootstrap runs your `post_runcmd`, and then the module's own last command, `/usr/local/sbin/runnerd-ready`. It
+   records a heartbeat, since the hook's time counts from the launch, and looks at runnerd's journal every 5 seconds
+   until each slot has a line that ends `Listening for Jobs`.
+4. It completes the hook with `CONTINUE`, and the host goes into service.
+
+On 2026-12-22, an m8i.xlarge host with 3 slots of 2 vCPUs and 4 GiB was ready 313 seconds after its boot, and in
+service 5 minutes 22 seconds after its launch. About half of that was the bootstrap, and half the wait for the slots'
+first restore, which is slower than later ones. An m7i-flex.xlarge host took 5 minutes 28 seconds.
+
+When something goes wrong, the host never takes the place of one that works:
+
+- **A slot's runner doesn't listen in 1200 seconds.** The script logs what each slot did, completes the hook with
+  `ABANDON`, and exits 1. The group ends the host and launches another.
+- **The bootstrap fails earlier**, in a package, Puppet or your `post_runcmd`. The script never runs, the hook times
+  out 1800 seconds after the launch, with `ABANDON`, and the group ends the host.
+
+Until then the host answers over SSM. `/var/log/cloud-init-output.log` has the bootstrap's output, the script's lines
+starting with `runnerd-ready:`, and `journalctl -u runnerd` has the slots'.
+
+Both hooks are part of the group (`initial_lifecycle_hook`), so they hold its first host too, and a destroy ends them
+only with the group. Terraform gives such hooks to a new group only: see
+[Upgrading a runnerd pool from 8.0.x](upgrading.md#upgrading-a-runnerd-pool-from-80x).
 
 ## The termination hook
 
@@ -137,8 +167,11 @@ allocation strategy.
 - A host that dies without completing the action misses its next heartbeat, and the group ends it 1800 seconds after
   the last one. For a termination, either result ends the instance.
 - The host learns of its end from the instance metadata (`autoscaling/target-lifecycle-state` turns `Terminated`), and
-  completes the action with its group's name and the hook's from its facts. What the host does is SEC-94's: SIGTERM to
-  runnerd, heartbeats, then completing the action.
+  completes the action with its group's name and the hook's from its facts. What the host does is its Puppet role's
+  (`profile::runnerd_host::drain`): SIGTERM to runnerd, whose idle runners go and whose busy ones finish their job, a
+  heartbeat at once and then every 5 minutes, and at the end completing the action.
+- **A destroy waits for the jobs.** `terraform destroy` ends the last hosts the same way, and gives them 30 minutes.
+  If a job runs longer, the destroy fails, and a second one, once the job is over, finishes it.
 
 ## The host's role
 
@@ -148,7 +181,7 @@ no Inspector CIS scans. It may:
 
 - **sign the GitHub App's JWT:** `kms:Sign` on `github_app_kms_key_arn`, only with `kms:SigningAlgorithm`
   `RSASSA_PKCS1_V1_5_SHA_256` (RS256), the condition the Lambdas' roles have;
-- **end its own lifecycle actions:** `autoscaling:CompleteLifecycleAction` and
+- **complete its own lifecycle actions**, its launch and its end: `autoscaling:CompleteLifecycleAction` and
   `autoscaling:RecordLifecycleActionHeartbeat` on its own group only;
 - **use SSM:** AWS's managed policy `AmazonSSMManagedInstanceCore`, as in a mode-off pool.
 
@@ -208,5 +241,5 @@ user data, so the hosts roll.
 
 What a mode-off pool's instances get and a host doesn't: the `registration_token_delivery`, `bootstrap_hookname` and
 `deregistration_hookname` facts, the `aws_region:` and `aws_account:` labels, and the `gh`, `make` and
-`python-is-python3` packages, which are for jobs, and jobs run in the slots. A host has no bootstrap hook, and no
-Amazon Inspector exclusion tag, which its role couldn't remove.
+`python-is-python3` packages, which are for jobs, and jobs run in the slots. No fact names the `ready` hook: the user
+data's own script completes it. A host has no Amazon Inspector exclusion tag, which its role couldn't remove.
