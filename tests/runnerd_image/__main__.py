@@ -134,6 +134,16 @@ class RunnerdTestImageBuilder:
             self._clean_up(image_id)
         return image_id
 
+    @staticmethod
+    def end_on_signal(number: int, _: Optional[FrameType]) -> None:
+        """
+        End the tool on a signal the way Ctrl-C does, so that it cleans up.
+
+        :param number: The signal.
+        :raises SystemExit: Always.
+        """
+        sys.exit(128 + number)
+
     # --- Private properties ---
 
     @property
@@ -589,16 +599,6 @@ class RunnerdTestImageBuilder:
         raise RuntimeError(f"Image {image_id} isn't available: {state}")
 
 
-def _stop(number: int, _: Optional[FrameType]) -> None:
-    """
-    End the tool on a signal the way Ctrl-C does, so that it cleans up.
-
-    :param number: The signal.
-    :raises SystemExit: Always.
-    """
-    sys.exit(128 + number)
-
-
 def main() -> None:
     """Make the image, or copy it, and print its ID."""
     parser = argparse.ArgumentParser(
@@ -615,7 +615,7 @@ def main() -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s"
     )
-    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGTERM, RunnerdTestImageBuilder.end_on_signal)
     builder = RunnerdTestImageBuilder(args.role_arn, args.region)
     image_id = builder.copy(args.copy_from) if args.copy_from else builder.build()
     print(f"{args.region}: {image_id}")
