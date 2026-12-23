@@ -39,6 +39,8 @@ SPOT_CAPACITY_MARKS = (
     "MaxSpotInstanceCountExceeded",
     "Spot",
 )
+#: EC2's reason code for an instance it ended to take its Spot capacity back.
+SPOT_RECLAIM_CODE = "Server.SpotInstanceTermination"
 
 
 class RunnerdInputs:
@@ -711,6 +713,43 @@ class RunnerdPoolChecks:
             self._user_data_file(
                 self.launch_template_data, "/etc/puppetlabs/facter/facts.d/custom.json"
             )
+        )
+
+    def spot_reclaim(self) -> Optional[str]:
+        """
+        Say whether EC2 took Spot capacity back from a host of the group, for a test that is about to fail: the group
+        didn't end that host, and nothing in the test did.
+
+        :return: A sentence that names each such host, with its type, its zone and EC2's words for when; None if EC2
+            took none back. EC2 forgets a terminated instance after about an hour.
+        """
+        instance_ids = sorted(
+            {
+                instance_id
+                for activity in self._autoscaling.describe_scaling_activities(
+                    AutoScalingGroupName=self._asg_name
+                )["Activities"]
+                for instance_id in re.findall(
+                    r"\bi-[0-9a-f]+\b", activity["Description"]
+                )
+            }
+        )
+        if not instance_ids:
+            return None
+        reclaimed = [
+            f"{instance['InstanceId']} ({instance['InstanceType']} in {instance['Placement']['AvailabilityZone']}): "
+            f"{instance.get('StateTransitionReason', '')}"
+            for reservation in self._ec2.describe_instances(
+                Filters=[{"Name": "instance-id", "Values": instance_ids}]
+            )["Reservations"]
+            for instance in reservation["Instances"]
+            if instance.get("StateReason", {}).get("Code") == SPOT_RECLAIM_CODE
+        ]
+        if not reclaimed:
+            return None
+        return (
+            f"EC2 took Spot capacity back from a host of {self._asg_name} while the test ran: {'; '.join(reclaimed)}. "
+            "The test proves Spot through the group's mixed instances policy, so it doesn't fall back to On-Demand."
         )
 
     @staticmethod

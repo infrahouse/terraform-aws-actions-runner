@@ -602,8 +602,11 @@ def test_runnerd_mode(
                 watch.assert_registered(old_runners, until=in_service)
                 new_host.assert_leaves_runners_alone(old_id)
                 LOG.info("11i: neither host took the other's runners")
-            except BaseException:
+            except BaseException as error:
                 checks.log_hosts()
+                reclaim = checks.spot_reclaim()
+                if reclaim and isinstance(error, Exception):
+                    raise AssertionError(f"{reclaim} What failed: {error}") from error
                 raise
 
         if not keep_after:

@@ -3,13 +3,15 @@ The runnerd test's own judgement, without AWS or GitHub (SEC-95, slice 2): what 
 its reading of the drain's journal let through, and what they refuse.
 """
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Tuple
+from typing import Dict, Iterator, List, Tuple
 from unittest import mock
 
 import boto3
 import pytest
 from botocore.awsrequest import AWSRequest, AWSResponse
+from botocore.stub import Stubber
 from requests.exceptions import ConnectionError as RequestsConnectionError
 
 from tests.conftest import _simulate, assert_lambda_roles_sign_only
@@ -342,3 +344,134 @@ def test_a_throttled_simulation_is_tried_again(simulate) -> None:
     with mock.patch("botocore.endpoint.time.sleep"):
         simulate(iam.session)
     assert iam.calls == 4
+
+
+class SpotGroup:
+    """
+    A group whose scaling activities and instances are what a test gives it: AWS as the Spot check reads it.
+
+    :param activities: The description of each of the group's scaling activities.
+    :param instances: Each instance EC2 still knows, by ID: its reason code and its words for when it ended.
+    """
+
+    def __init__(self, activities: List[str], instances: Dict[str, Tuple[str, str]]):
+        self._activities = activities
+        self._instances = instances
+
+    @contextmanager
+    def checks(self) -> Iterator[RunnerdPoolChecks]:
+        """
+        :return: The group's checks. They may ask for the activities once, and for the instances once if the test
+            gave any: every other call fails, and so does a call that wasn't made.
+        """
+        checks = RunnerdPoolChecks(
+            boto3.Session("access-key", "secret-key", region_name=REGION),
+            REGION,
+            "group",
+        )
+        with Stubber(checks._autoscaling) as autoscaling, Stubber(checks._ec2) as ec2:
+            autoscaling.add_response(
+                "describe_scaling_activities",
+                {
+                    "Activities": [
+                        {
+                            "ActivityId": str(number),
+                            "AutoScalingGroupName": "group",
+                            "Cause": "A cause.",
+                            "Description": description,
+                            "StartTime": START,
+                            "StatusCode": "Successful",
+                        }
+                        for number, description in enumerate(self._activities)
+                    ]
+                },
+                {"AutoScalingGroupName": "group"},
+            )
+            if self._instances:
+                ec2.add_response(
+                    "describe_instances",
+                    {
+                        "Reservations": [
+                            {
+                                "Instances": [
+                                    {
+                                        "InstanceId": instance_id,
+                                        "InstanceType": "m7i.xlarge",
+                                        "Placement": {"AvailabilityZone": f"{REGION}a"},
+                                        "StateReason": {"Code": code, "Message": code},
+                                        "StateTransitionReason": ended,
+                                    }
+                                ]
+                            }
+                            for instance_id, (code, ended) in self._instances.items()
+                        ]
+                    },
+                    {
+                        "Filters": [
+                            {
+                                "Name": "instance-id",
+                                "Values": sorted(self._instances),
+                            }
+                        ]
+                    },
+                )
+            yield checks
+            autoscaling.assert_no_pending_responses()
+            ec2.assert_no_pending_responses()
+
+
+def test_spot_took_a_host_back() -> None:
+    """
+    EC2 ended the new host for its Spot capacity, and the group the old one: the sentence names the new one, and when.
+    """
+    group = SpotGroup(
+        [
+            f"Terminating EC2 instance: {NEW}",
+            f"Terminating EC2 instance: {OLD}",
+            f"Launching a new EC2 instance: {NEW}",
+            f"Launching a new EC2 instance: {OLD}",
+        ],
+        {
+            OLD: (
+                "Client.UserInitiatedShutdown",
+                "User initiated (2026-12-23 20:14:45 GMT)",
+            ),
+            NEW: (
+                "Server.SpotInstanceTermination",
+                "Service initiated (2026-12-23 20:04:29 GMT)",
+            ),
+        },
+    )
+    with group.checks() as checks:
+        reclaim = checks.spot_reclaim()
+    assert reclaim is not None
+    assert (
+        f"{NEW} (m7i.xlarge in {REGION}a): Service initiated (2026-12-23 20:04:29 GMT)"
+        in reclaim
+    )
+    assert OLD not in reclaim
+    assert "doesn't fall back to On-Demand" in reclaim
+
+
+def test_spot_took_no_host_back() -> None:
+    """A host that the group ended is no host that Spot took back."""
+    group = SpotGroup(
+        [
+            f"Terminating EC2 instance: {OLD}",
+            f"Launching a new EC2 instance: {OLD}",
+        ],
+        {
+            OLD: (
+                "Client.UserInitiatedShutdown",
+                "User initiated (2026-12-23 20:14:45 GMT)",
+            )
+        },
+    )
+    with group.checks() as checks:
+        assert checks.spot_reclaim() is None
+
+
+def test_a_group_that_launched_no_host_lost_none() -> None:
+    """With no host in the group's activities, EC2 isn't asked."""
+    with SpotGroup([], {}).checks() as checks:
+        assert checks.spot_reclaim() is None
