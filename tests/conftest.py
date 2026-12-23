@@ -18,6 +18,7 @@ import pytest
 
 
 from botocore.client import BaseClient
+from botocore.config import Config
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from github import GithubIntegration
 from github.Consts import MAX_JWT_EXPIRY
@@ -58,6 +59,9 @@ RUNBOOK_SCRIPTS_PACKAGE = "infrahouse_core.github_app_kms"
 RUNBOOK_IMPORT_KEY_SCRIPT = "import-key-material.sh"
 RUNBOOK_CHECK_KEY_SCRIPT = "check-key.sh"
 KMS_SIGNING_ALGORITHM = "RSASSA_PKCS1_V1_5_SHA_256"
+# IAM takes only a few SimulatePrincipalPolicy calls a second, and each role check sends a burst of 14 to 27. boto3's
+# default of three attempts doesn't always outlast the throttling; adaptive mode also slows the client down after it.
+IAM_SIMULATION_CONFIG = Config(retries={"mode": "adaptive", "max_attempts": 10})
 # The minimum: a key left over from a run that couldn't clean up goes away in a week.
 KMS_KEY_PENDING_WINDOW_DAYS = 7
 KMS_KEY_FIXTURE_TAG = "infrahouse/terraform-aws-actions-runner/github_app_kms_key_arn"
@@ -1072,7 +1076,7 @@ def assert_lambda_roles_sign_only(
     :param pem_secret_arn: The secret with the App's PEM key, which a kms pool must not read.
     :raises AssertionError: If a role may do less or more than that.
     """
-    iam_client = boto3_session.client("iam")
+    iam_client = boto3_session.client("iam", config=IAM_SIMULATION_CONFIG)
     # Another key in the same account and region: the grant must be on exactly the pool's key.
     other_key_arn = re.sub(
         r"key/.*$", "key/00000000-0000-0000-0000-000000000000", key_arn

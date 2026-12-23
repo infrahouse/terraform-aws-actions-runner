@@ -22,7 +22,7 @@ from urllib.parse import unquote
 import boto3
 import yaml
 
-from tests.conftest import KMS_SIGNING_ALGORITHM, _simulate
+from tests.conftest import IAM_SIMULATION_CONFIG, KMS_SIGNING_ALGORITHM, _simulate
 from tests.runnerd_host import RunnerdHost
 
 LOG = logging.getLogger(__name__)
@@ -165,7 +165,7 @@ class RunnerdPoolChecks:
         self._cloudwatch = boto3_session.client("cloudwatch", region_name=aws_region)
         self._ec2 = boto3_session.client("ec2", region_name=aws_region)
         self._events = boto3_session.client("events", region_name=aws_region)
-        self._iam = boto3_session.client("iam")
+        self._iam = boto3_session.client("iam", config=IAM_SIMULATION_CONFIG)
         self._lambda = boto3_session.client("lambda", region_name=aws_region)
         self._logs = boto3_session.client("logs", region_name=aws_region)
 

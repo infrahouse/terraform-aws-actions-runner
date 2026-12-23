@@ -7,15 +7,64 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Tuple
 from unittest import mock
 
+import boto3
 import pytest
+from botocore.awsrequest import AWSRequest, AWSResponse
 from requests.exceptions import ConnectionError as RequestsConnectionError
 
+from tests.conftest import _simulate, assert_lambda_roles_sign_only
+from tests.registration_delivery import PoolRegistrationChecks
+from tests.runnerd_checks import RunnerdPoolChecks
 from tests.runnerd_host import RunnerdHost
 from tests.runnerd_job import ListeningAnswer, ListeningWatch
 
 OLD, NEW = "i-0aaaaaaaaaaaaaaaa", "i-0bbbbbbbbbbbbbbbb"
 JOB = f"{OLD}-1-00000001"
 START = datetime(2026, 12, 22, 18, 0, tzinfo=timezone.utc)
+REGION = "us-east-1"
+ROLE = "arn:aws:iam::123456789012:role/test"
+
+
+class ThrottlingIAM:
+    """
+    An IAM that throttles the first policy simulations it gets, then denies everything.
+
+    :param throttles: How many calls it throttles.
+    """
+
+    THROTTLED = (
+        400,
+        "<ErrorResponse><Error><Code>Throttling</Code><Message>Rate exceeded</Message></Error></ErrorResponse>",
+    )
+    DENIED = (
+        200,
+        "<SimulatePrincipalPolicyResponse><SimulatePrincipalPolicyResult><EvaluationResults><member>"
+        "<EvalDecision>implicitDeny</EvalDecision></member></EvaluationResults>"
+        "</SimulatePrincipalPolicyResult></SimulatePrincipalPolicyResponse>",
+    )
+
+    def __init__(self, throttles: int):
+        self._throttles = throttles
+        self.calls = 0
+
+    @property
+    def session(self) -> boto3.Session:
+        """
+        :return: A session whose clients send their policy simulations here.
+        """
+        session = boto3.Session("access-key", "secret-key", region_name=REGION)
+        session.events.register("before-send.iam.SimulatePrincipalPolicy", self._answer)
+        return session
+
+    def _answer(self, request: AWSRequest, **_: object) -> AWSResponse:
+        """
+        :param request: The request a client was about to send.
+        :return: The answer to it.
+        """
+        self.calls += 1
+        status, body = self.THROTTLED if self.calls <= self._throttles else self.DENIED
+        raw = mock.Mock(stream=lambda: iter([body.encode()]))
+        return AWSResponse(request.url, status, {}, raw)
 
 
 def _host(host: str, *states: str) -> Dict[str, str]:
@@ -180,3 +229,42 @@ def test_diagnostics_have_no_secret(host: RunnerdHost) -> None:
     assert text.endswith(
         "token [redacted] jwt [redacted] key [redacted] end"
     ), text.replace(log, "")
+
+
+def _simulate_as_the_lambda_roles_check(session: boto3.Session) -> None:
+    """The kms pool's check of its Lambdas' roles: its first simulation expects ``allowed``."""
+    with pytest.raises(AssertionError, match="is implicitDeny, expected allowed"):
+        assert_lambda_roles_sign_only(
+            session, {"registration": ROLE}, f"arn:aws:kms:{REGION}:1:key/k", "arn:pem"
+        )
+
+
+def _simulate_as_the_instance_role_check(session: boto3.Session) -> None:
+    """The check of a mode-off pool's instance role."""
+    PoolRegistrationChecks(
+        session, REGION, "group", "prefix", mock.Mock()
+    )._assert_decisions(ROLE, [("s3:GetObject", "*", "implicitDeny")])
+
+
+def _simulate_as_the_host_role_check(session: boto3.Session) -> None:
+    """The check of a runnerd host's role."""
+    checks = RunnerdPoolChecks(session, REGION, "group")
+    assert _simulate(checks._iam, ROLE, "s3:GetObject", "*") == "implicitDeny"
+
+
+@pytest.mark.parametrize(
+    "simulate",
+    [
+        _simulate_as_the_lambda_roles_check,
+        _simulate_as_the_instance_role_check,
+        _simulate_as_the_host_role_check,
+    ],
+)
+def test_a_throttled_simulation_is_tried_again(simulate) -> None:
+    """
+    IAM takes only a few simulations a second, and each role check sends a burst of them: they outlast its throttling.
+    """
+    iam = ThrottlingIAM(throttles=3)
+    with mock.patch("botocore.endpoint.time.sleep"):
+        simulate(iam.session)
+    assert iam.calls == 4

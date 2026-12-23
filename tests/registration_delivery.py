@@ -15,7 +15,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 from infrahouse_core.aws.ec2_instance import EC2Instance
 
-from tests.conftest import PoolRunners
+from tests.conftest import IAM_SIMULATION_CONFIG, PoolRunners
 
 LOG = logging.getLogger(__name__)
 
@@ -268,7 +268,7 @@ class PoolRegistrationChecks:
         :param policy_inputs: Policies to evaluate along with the role's own.
         :raises AssertionError: If a decision differs.
         """
-        iam_client = self._session.client("iam")
+        iam_client = self._session.client("iam", config=IAM_SIMULATION_CONFIG)
         for action, resource_arn, decision in expected:
             actual = iam_client.simulate_principal_policy(
                 PolicySourceArn=role_arn,
