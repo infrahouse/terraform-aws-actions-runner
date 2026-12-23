@@ -50,11 +50,17 @@ journal() { # this boot's only: the image carries the journal of the instance it
     journalctl --boot --unit runnerd.service --output cat --no-pager
 }
 
+# A line counts for the slot that runnerd names at its start, when the rest is that runner's own: its time and its
+# words. runnerd logs <date> <time> INFO [runnerd-<n>] and then what the slot's runner printed, and a job decides part
+# of that: its name, and whatever it appends to its runner's log. So no such text may stand in for another slot.
+logged='[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} INFO'
+listening='[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}Z: Listening for Jobs'
+
 slots_to_wait_for() { # the slots, not the lines: one that has a job already has listened, and twice is one slot
     local lines n
     lines=$(journal) || say "reading runnerd's journal failed" >&2
     for n in $(seq "$slots"); do
-        grep -q "\[runnerd-$n\] .*: Listening for Jobs$" <<< "$lines" || echo "$n"
+        grep -Eq "^$logged \[runnerd-$n\] $listening\$" <<< "$lines" || echo "$n"
     done
 }
 

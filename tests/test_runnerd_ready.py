@@ -52,34 +52,6 @@ echo {INSTANCE_ID}
 """
 
 
-def _line(slot: int, text: str) -> str:
-    """
-    :param slot: The slot's number.
-    :param text: What runnerd, or the slot's runner, says.
-    :return: The line as runnerd logs it.
-    """
-    return f"2026-12-22 18:00:00,123 INFO [runnerd-{slot}] {text}"
-
-
-def _registered(slot: int) -> str:
-    """
-    :param slot: The slot's number.
-    :return: runnerd's line about a runner it has registered.
-    """
-    return _line(
-        slot,
-        f"registered {INSTANCE_ID}-{slot}-0a1b2c3d (runner 4{slot}): waiting for a job",
-    )
-
-
-def _listening(slot: int) -> str:
-    """
-    :param slot: The slot's number.
-    :return: The slot's runner's line once it listens.
-    """
-    return _line(slot, "2026-12-22 18:00:01Z: Listening for Jobs")
-
-
 class ReadyScript:
     """
     The rendered script, and the stand-ins it runs with.
@@ -173,6 +145,34 @@ class ReadyScript:
                 "".join(f"{line}\n" for line in lines)
             )
 
+    @staticmethod
+    def line(slot: int, text: str) -> str:
+        """
+        :param slot: The slot's number.
+        :param text: What runnerd, or the slot's runner, says.
+        :return: The line as runnerd logs it.
+        """
+        return f"2026-12-22 18:00:00,123 INFO [runnerd-{slot}] {text}"
+
+    @staticmethod
+    def listening(slot: int) -> str:
+        """
+        :param slot: The slot's number.
+        :return: The slot's runner's line once it listens.
+        """
+        return ReadyScript.line(slot, "2026-12-22 18:00:01Z: Listening for Jobs")
+
+    @staticmethod
+    def registered(slot: int) -> str:
+        """
+        :param slot: The slot's number.
+        :return: runnerd's line about a runner it has registered.
+        """
+        return ReadyScript.line(
+            slot,
+            f"registered {INSTANCE_ID}-{slot}-0a1b2c3d (runner 4{slot}): waiting for a job",
+        )
+
     def run(self) -> subprocess.CompletedProcess:
         """
         :return: The script's run, with everything it printed in ``stdout``.
@@ -236,9 +236,24 @@ def test_every_slot_listens(ready: ReadyScript) -> None:
     """
     ready.journal(
         [],
-        [_registered(1), _registered(2), _listening(1)],
-        [_registered(1), _registered(2), _listening(1), _listening(2), _registered(3)],
-        [_listening(1), _listening(2), _registered(3), _listening(3)],
+        [
+            ReadyScript.registered(1),
+            ReadyScript.registered(2),
+            ReadyScript.listening(1),
+        ],
+        [
+            ReadyScript.registered(1),
+            ReadyScript.registered(2),
+            ReadyScript.listening(1),
+            ReadyScript.listening(2),
+            ReadyScript.registered(3),
+        ],
+        [
+            ReadyScript.listening(1),
+            ReadyScript.listening(2),
+            ReadyScript.registered(3),
+            ReadyScript.listening(3),
+        ],
     )
     run = ready.run()
     assert run.returncode == 0, run.stdout
@@ -253,7 +268,9 @@ def test_calls_name_the_region_the_group_the_hook_and_the_instance(
     """
     The host's role can't look its group up: every call names all four.
     """
-    ready.journal([_listening(1), _listening(2), _listening(3)])
+    ready.journal(
+        [ReadyScript.listening(1), ReadyScript.listening(2), ReadyScript.listening(3)]
+    )
     run = ready.run()
     assert run.returncode == 0, run.stdout
     for call in ready.aws_calls:
@@ -270,7 +287,9 @@ def test_only_runnerds_journal_of_this_boot_counts(ready: ReadyScript) -> None:
     """
     The image carries the journal of the instance it was made on, so the script asks for this boot's lines only.
     """
-    ready.journal([_listening(1), _listening(2), _listening(3)])
+    ready.journal(
+        [ReadyScript.listening(1), ReadyScript.listening(2), ReadyScript.listening(3)]
+    )
     run = ready.run()
     assert run.returncode == 0, run.stdout
     for call in ready.journal_calls:
@@ -285,10 +304,10 @@ def test_a_slot_that_never_listens_abandons(tmp_path: Path) -> None:
     ready = ReadyScript(tmp_path, wait_seconds=1)
     ready.journal(
         [
-            _listening(1),
-            _line(2, "restoring the clean snapshot"),
-            _line(2, "failed; retrying in 60 s"),
-            _listening(3),
+            ReadyScript.listening(1),
+            ReadyScript.line(2, "restoring the clean snapshot"),
+            ReadyScript.line(2, "failed; retrying in 60 s"),
+            ReadyScript.listening(3),
         ]
     )
     run = ready.run()
@@ -317,7 +336,14 @@ def test_a_slot_that_listens_twice_is_one_slot(tmp_path: Path) -> None:
     Three lines from two slots aren't three slots.
     """
     ready = ReadyScript(tmp_path, wait_seconds=1)
-    ready.journal([_listening(1), _listening(2), _registered(1), _listening(1)])
+    ready.journal(
+        [
+            ReadyScript.listening(1),
+            ReadyScript.listening(2),
+            ReadyScript.registered(1),
+            ReadyScript.listening(1),
+        ]
+    )
     run = ready.run()
     assert run.returncode == 1, run.stdout
     assert ready.operations[-1] == f"{COMPLETE} ABANDON", run.stdout
@@ -329,15 +355,15 @@ def test_a_slot_that_took_a_job_has_listened(ready: ReadyScript) -> None:
     """
     ready.journal(
         [
-            _listening(1),
-            _line(1, "2026-12-22 18:00:05Z: Running job: build"),
-            _listening(2),
+            ReadyScript.listening(1),
+            ReadyScript.line(1, "2026-12-22 18:00:05Z: Running job: build"),
+            ReadyScript.listening(2),
         ],
         [
-            _listening(1),
-            _line(1, "2026-12-22 18:00:05Z: Running job: build"),
-            _listening(2),
-            _listening(3),
+            ReadyScript.listening(1),
+            ReadyScript.line(1, "2026-12-22 18:00:05Z: Running job: build"),
+            ReadyScript.listening(2),
+            ReadyScript.listening(3),
         ],
     )
     run = ready.run()
@@ -349,13 +375,24 @@ def test_a_slot_that_took_a_job_has_listened(ready: ReadyScript) -> None:
     "line",
     [
         # Registered, and not listening yet.
-        _registered(3),
+        ReadyScript.registered(3),
         # Another slot's, whose number starts with the same digit.
-        _listening(33),
+        ReadyScript.listening(33),
         # Not a slot's line.
         "2026-12-22 18:00:00,123 INFO Listening for Jobs",
         # A line that goes on after the words.
-        _line(3, "2026-12-22 18:00:01Z: Listening for Jobs failed"),
+        ReadyScript.line(3, "2026-12-22 18:00:01Z: Listening for Jobs failed"),
+        # Another slot's job, whose name has this slot and the words in it.
+        ReadyScript.line(
+            1,
+            "2026-12-22 18:00:05Z: Running job: x [runnerd-3] y: Listening for Jobs",
+        ),
+        # A line that another slot's job appended to its runner's log.
+        ReadyScript.line(1, "[runnerd-3] 2026-12-22 18:00:05Z: Listening for Jobs"),
+        # The slot and the words, and not runnerd's line from its start.
+        "[runnerd-3] 2026-12-22 18:00:01Z: Listening for Jobs",
+        # Something other than the runner's time before the words.
+        ReadyScript.line(3, "Running job: x: Listening for Jobs"),
     ],
 )
 def test_other_lines_are_not_a_slot_that_listens(tmp_path: Path, line: str) -> None:
@@ -363,7 +400,7 @@ def test_other_lines_are_not_a_slot_that_listens(tmp_path: Path, line: str) -> N
     Only the slot's own runner, saying that it listens, counts.
     """
     ready = ReadyScript(tmp_path, wait_seconds=1)
-    ready.journal([_listening(1), _listening(2), line])
+    ready.journal([ReadyScript.listening(1), ReadyScript.listening(2), line])
     run = ready.run()
     assert run.returncode == 1, run.stdout
     assert ready.operations[-1] == f"{COMPLETE} ABANDON", run.stdout
@@ -377,7 +414,9 @@ def test_a_failed_call_is_logged_and_tried_again(
     A call that fails twice and then works: the third try counts, and the log has both failures.
     """
     ready.fail(operation, times=2)
-    ready.journal([_listening(1), _listening(2), _listening(3)])
+    ready.journal(
+        [ReadyScript.listening(1), ReadyScript.listening(2), ReadyScript.listening(3)]
+    )
     run = ready.run()
     assert run.returncode == 0, run.stdout
     tries = [call for call in ready.operations if call.startswith(operation)]
@@ -390,7 +429,10 @@ def test_a_failed_journal_read_is_tried_again(ready: ReadyScript) -> None:
     """
     A journalctl that fails is no answer: neither a listening slot nor the end of the wait.
     """
-    ready.journal([], [_listening(1), _listening(2), _listening(3)])
+    ready.journal(
+        [],
+        [ReadyScript.listening(1), ReadyScript.listening(2), ReadyScript.listening(3)],
+    )
     ready.fail_journal(1)
     run = ready.run()
     assert run.returncode == 0, run.stdout
@@ -402,7 +444,9 @@ def test_a_heartbeat_that_never_works_doesnt_end_the_host(ready: ReadyScript) ->
     Without its heartbeat the hook has less time left, and may still have enough: the script goes on.
     """
     ready.fail(HEARTBEAT, times=1000)
-    ready.journal([_listening(1), _listening(2), _listening(3)])
+    ready.journal(
+        [ReadyScript.listening(1), ReadyScript.listening(2), ReadyScript.listening(3)]
+    )
     run = ready.run()
     assert run.returncode == 0, run.stdout
     assert ready.operations[-1] == f"{COMPLETE} CONTINUE", run.stdout
@@ -415,7 +459,9 @@ def test_an_action_that_cant_be_completed_fails_the_bootstrap(
     The group is already ending the host, say, and has no launch action any more: the script gives up, and exits 1.
     """
     ready.fail(COMPLETE, times=1000)
-    ready.journal([_listening(1), _listening(2), _listening(3)])
+    ready.journal(
+        [ReadyScript.listening(1), ReadyScript.listening(2), ReadyScript.listening(3)]
+    )
     run = ready.run()
     assert run.returncode == 1, run.stdout
     assert set(ready.operations) == {HEARTBEAT, f"{COMPLETE} CONTINUE"}, run.stdout

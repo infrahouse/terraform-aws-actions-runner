@@ -135,7 +135,8 @@ What a host does before it is in service:
 2. runnerd restores each slot from its snapshot, registers a runner for it and starts it.
 3. The bootstrap runs your `post_runcmd`, and then the module's own last command, `/usr/local/sbin/runnerd-ready`. It
    records a heartbeat, since the hook's time counts from the launch, and looks at runnerd's journal every 5 seconds
-   until each slot has a line that ends `Listening for Jobs`.
+   until each slot has its runner's own line, `<time>: Listening for Jobs`. A line counts for the slot that runnerd
+   names at its start and for no other, whatever a job puts into its runner's output.
 4. It completes the hook with `CONTINUE`, and the host goes into service.
 
 On 2026-12-22, an m8i.xlarge host with 3 slots of 2 vCPUs and 4 GiB was ready 313 seconds after its boot, and in
