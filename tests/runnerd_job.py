@@ -108,6 +108,16 @@ class SlotJob:
             response.raise_for_status()
         LOG.info("Branch %s: deleted (HTTP %s)", self._branch, response.status_code)
 
+    @staticmethod
+    def github_time(value: str) -> datetime:
+        """
+        :param value: A time in GitHub's form, ``2026-12-22T18:00:00Z``.
+        :return: The time.
+        """
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc
+        )
+
     def push(self) -> None:
         """
         Make the branch, on the commit the tests run from, which starts the job.
@@ -214,19 +224,35 @@ class ListeningAnswer:
             or "no runner"
         )
 
+    @staticmethod
+    def state(runner: GitHubActionsRunner) -> str:
+        """
+        :param runner: A runner.
+        :return: ``idle``, online with no job, ``busy`` or ``offline``.
+        """
+        if runner.status != "online":
+            return "offline"
+        return "busy" if runner.busy else "idle"
+
 
 class ListeningWatch(Thread):
     """
-    Asks GitHub about the pool's runners every 10 seconds, in a thread of its own, until it is stopped.
+    Asks GitHub about the pool's runners every 3 seconds, in a thread of its own, until it is stopped.
 
     A request that fails is logged and made again at once. It is no answer: the time between the answers around it is
-    longer, and the log says so.
+    longer, and two answers more than 15 seconds apart fail the test, because nothing says whether a runner listened in
+    between. Hence every 3 seconds: a request that GitHub leaves unanswered takes infrahouse-core 10 seconds before it
+    asks again, and one of those must not cost the run.
 
     :param runners: The pool's runners.
     :param slots: A host's slots.
     """
 
-    INTERVAL = 10
+    INTERVAL = 3
+    #: The longest time between two answers, in seconds, that still proves something.
+    LONGEST_GAP = 15
+    #: How long the first answer may take, in seconds.
+    FIRST_ANSWER_TIMEOUT = 120
 
     def __init__(self, runners: PoolRunners, slots: int):
         super().__init__(name="listening-watch", daemon=True)
@@ -234,6 +260,7 @@ class ListeningWatch(Thread):
         self._slots = slots
         self._answers: List[ListeningAnswer] = []
         self._error: Optional[BaseException] = None
+        self._answered = Event()
         self._stopped = Event()
 
     # --- Public properties ---
@@ -267,10 +294,15 @@ class ListeningWatch(Thread):
         host that they fill did listen.
 
         :param job_runner: The runner of the test's own job.
-        :raises AssertionError: If an answer had none otherwise, or there are too few answers.
+        :raises AssertionError: If an answer had none otherwise, there are too few answers, or two of them are more
+            than ``LONGEST_GAP`` seconds apart.
         """
         answers = self.answers
         assert len(answers) > 1, f"GitHub gave {len(answers)} answers"
+        assert self.longest_gap <= self.LONGEST_GAP, (
+            f"Two of GitHub's answers are {self.longest_gap:.1f} s apart, more than {self.LONGEST_GAP} s: "
+            "nothing says whether a runner listened in between"
+        )
         for answer in answers:
             if answer.idle:
                 continue
@@ -325,6 +357,8 @@ class ListeningWatch(Thread):
                     self._stopped.wait(1)
         except BaseException as error:  # pylint: disable=broad-exception-caught
             self._error = error
+            # Whoever waits for the first answer gets the error at once.
+            self._answered.set()
             raise
 
     def stop(self) -> None:
@@ -339,6 +373,18 @@ class ListeningWatch(Thread):
             raise self._error
         assert not self.is_alive(), "The watch of the runners didn't stop"
 
+    def wait_for_first_answer(self) -> None:
+        """
+        Wait until GitHub has answered once: the watch has to begin before what it watches does.
+
+        :raises AssertionError: If GitHub hasn't answered after ``FIRST_ANSWER_TIMEOUT`` seconds.
+        :raises Exception: What ended the watch, if something did.
+        """
+        answered = self._answered.wait(self.FIRST_ANSWER_TIMEOUT)
+        if self._error is not None:
+            raise self._error
+        assert answered, f"GitHub gave no answer in {self.FIRST_ANSWER_TIMEOUT} s"
+
     # --- Private methods ---
 
     def _ask(self) -> bool:
@@ -352,9 +398,11 @@ class ListeningWatch(Thread):
             LOG.warning("GitHub didn't answer, asking again: %s", type(error).__name__)
             return False
         answer = ListeningAnswer(
-            monotonic(), {runner.name: runner_state(runner) for runner in runners}
+            monotonic(),
+            {runner.name: ListeningAnswer.state(runner) for runner in runners},
         )
         self._answers.append(answer)
+        self._answered.set()
         LOG.info("Listening: %d idle. %s", answer.idle, answer.summary)
         return True
 
@@ -440,21 +488,3 @@ class SecondImage:
         self._ec2_client.deregister_image(ImageId=self._image_id)
         LOG.info("Deregistered %s", self._image_id)
         self._image_id = None
-
-
-def github_time(value: str) -> datetime:
-    """
-    :param value: A time in GitHub's form, ``2026-12-22T18:00:00Z``.
-    :return: The time.
-    """
-    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-
-
-def runner_state(runner: GitHubActionsRunner) -> str:
-    """
-    :param runner: A runner.
-    :return: ``idle``, online with no job, ``busy`` or ``offline``.
-    """
-    if runner.status != "online":
-        return "offline"
-    return "busy" if runner.busy else "idle"

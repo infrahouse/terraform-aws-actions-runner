@@ -48,11 +48,10 @@ from tests.runnerd_host import RunnerdHost
 from tests.runnerd_image import RunnerdTestImage
 from tests.runnerd_job import (
     RUNNER_NAME_RE,
+    ListeningAnswer,
     ListeningWatch,
     SecondImage,
     SlotJob,
-    github_time,
-    runner_state,
 )
 
 
@@ -550,6 +549,8 @@ def test_runnerd_mode(
                 watch = ListeningWatch(runners, slots)
                 watch.start()
                 try:
+                    # From before the apply: GitHub has answered once when the new image ID is written.
+                    watch.wait_for_first_answer()
                     tfvars_path.write_text(
                         tfvars.replace(image["ImageId"], second_image_id)
                     )
@@ -584,7 +585,7 @@ def test_runnerd_mode(
                 assert job["conclusion"] == "success", job
                 assert job["runner_name"] == job_runner, job
                 old_host.assert_drained_by_heartbeats(journal)
-                completed = github_time(job["completed_at"])
+                completed = SlotJob.github_time(job["completed_at"])
                 drained = completed - journal_start(journal)
                 assert drained >= timedelta(
                     minutes=5
@@ -643,7 +644,7 @@ def assert_slots_listen(
         assert match, f"A runner of the pool is named {runner.name}"
         if match["host"] != host.instance_id:
             continue
-        assert runner_state(runner) != "offline", f"{runner.name} is offline"
+        assert ListeningAnswer.state(runner) != "offline", f"{runner.name} is offline"
         assert set(runner.labels) == set(labels), f"{runner.name}: {runner.labels}"
         names.setdefault(int(match["slot"]), []).append(runner.name)
     assert all(len(of_slot) == 1 for of_slot in names.values()), names

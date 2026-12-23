@@ -67,40 +67,48 @@ class ThrottlingIAM:
         return AWSResponse(request.url, status, {}, raw)
 
 
-def _host(host: str, *states: str) -> Dict[str, str]:
-    """
-    :param host: A host's instance ID.
-    :param states: Its runners' states, slot by slot.
-    :return: The runners by name.
-    """
-    return {
-        f"{host}-{slot}-0000000{slot}": state
-        for slot, state in enumerate(states, start=1)
-    }
+class Watched:
+    """What a watch of the listening runners got from GitHub, as a test says it."""
 
+    @staticmethod
+    def host(host: str, *states: str) -> Dict[str, str]:
+        """
+        :param host: A host's instance ID.
+        :param states: Its runners' states, slot by slot.
+        :return: The runners by name.
+        """
+        return {
+            f"{host}-{slot}-0000000{slot}": state
+            for slot, state in enumerate(states, start=1)
+        }
 
-def _watch(*answers: Dict[str, str]) -> ListeningWatch:
-    """
-    :param answers: GitHub's answers, 10 seconds apart.
-    :return: A watch that got them.
-    """
-    watch = ListeningWatch(mock.Mock(), slots=3)
-    watch._answers = [
-        ListeningAnswer(10.0 * number, runners)
-        for number, runners in enumerate(answers)
-    ]
-    return watch
+    @staticmethod
+    def watch(*answers: Dict[str, str], apart: float = 10.0) -> ListeningWatch:
+        """
+        :param answers: GitHub's answers.
+        :param apart: The seconds between two of them.
+        :return: A watch that got them.
+        """
+        watch = ListeningWatch(mock.Mock(), slots=3)
+        watch._answers = [
+            ListeningAnswer(apart * number, runners)
+            for number, runners in enumerate(answers)
+        ]
+        return watch
 
 
 def test_a_listening_runner_in_every_answer() -> None:
     """The replacement as it should be: the old host's slots listen, then the new one's."""
-    watch = _watch(
-        _host(OLD, "busy", "idle", "idle"),
-        {**_host(OLD, "busy", "idle", "idle"), **_host(NEW, "idle", "idle", "idle")},
-        {JOB: "busy", **_host(NEW, "idle", "idle", "idle")},
+    watch = Watched.watch(
+        Watched.host(OLD, "busy", "idle", "idle"),
+        {
+            **Watched.host(OLD, "busy", "idle", "idle"),
+            **Watched.host(NEW, "idle", "idle", "idle"),
+        },
+        {JOB: "busy", **Watched.host(NEW, "idle", "idle", "idle")},
     )
     watch.assert_always_listening(JOB)
-    watch.assert_registered(set(_host(OLD, "", "", "")), until=10.0)
+    watch.assert_registered(set(Watched.host(OLD, "", "", "")), until=10.0)
     assert watch.longest_gap == 10.0
 
 
@@ -112,43 +120,88 @@ def test_a_listening_runner_in_every_answer() -> None:
         # Only the test's own job.
         {JOB: "busy"},
         # The other slots' runners are offline.
-        _host(OLD, "busy", "offline", "offline"),
+        Watched.host(OLD, "busy", "offline", "offline"),
         # Two of three slots have jobs, and the third has no runner.
-        _host(OLD, "busy", "busy"),
+        Watched.host(OLD, "busy", "busy"),
     ],
 )
 def test_an_answer_without_a_listening_runner(gap: Dict[str, str]) -> None:
     """One such answer fails the test."""
-    idle = _host(OLD, "idle", "idle", "idle")
+    idle = Watched.host(OLD, "idle", "idle", "idle")
     with pytest.raises(AssertionError, match="No runner of the pool listened"):
-        _watch(idle, gap, idle).assert_always_listening(JOB)
+        Watched.watch(idle, gap, idle).assert_always_listening(JOB)
 
 
 def test_other_repositories_jobs_may_fill_a_host() -> None:
     """A host with a job in every slot did listen: the jobs came from somewhere (SEC-100)."""
-    _watch(
-        _host(OLD, "busy", "idle", "idle"), _host(OLD, "busy", "busy", "busy")
+    Watched.watch(
+        Watched.host(OLD, "busy", "idle", "idle"),
+        Watched.host(OLD, "busy", "busy", "busy"),
     ).assert_always_listening(JOB)
+
+
+def test_answers_more_than_15_seconds_apart() -> None:
+    """A watch that didn't hear from GitHub for longer can't say that a runner listened then: the test fails."""
+    idle = Watched.host(OLD, "idle", "idle", "idle")
+    Watched.watch(idle, idle, idle, apart=15.0).assert_always_listening(JOB)
+    with pytest.raises(AssertionError, match="15.1 s apart, more than 15 s"):
+        Watched.watch(idle, idle, idle, apart=15.1).assert_always_listening(JOB)
+
+
+def test_one_timed_out_request_fits_between_two_answers() -> None:
+    """infrahouse-core waits 10 seconds for GitHub before it asks again: one such wait must not fail the test."""
+    assert ListeningWatch.INTERVAL + 10 < ListeningWatch.LONGEST_GAP
+
+
+def test_the_first_answer_is_waited_for() -> None:
+    """What the watch watches begins only after GitHub has answered once."""
+    runners = mock.Mock()
+    runners.snapshot.return_value = []
+    watch = ListeningWatch(runners, slots=3)
+    watch.start()
+    try:
+        watch.wait_for_first_answer()
+        assert len(watch.answers) >= 1
+    finally:
+        watch.stop()
+
+
+def test_no_first_answer() -> None:
+    """GitHub never answers: the wait for the first answer ends, and fails the test."""
+    runners = mock.Mock()
+    runners.snapshot.side_effect = RequestsConnectionError()
+    watch = ListeningWatch(runners, slots=3)
+    with mock.patch.object(ListeningWatch, "FIRST_ANSWER_TIMEOUT", 0.2):
+        watch.start()
+        try:
+            with pytest.raises(AssertionError, match="gave no answer in 0.2 s"):
+                watch.wait_for_first_answer()
+        finally:
+            watch.stop()
 
 
 def test_one_answer_proves_nothing() -> None:
     """A watch that hardly asked fails."""
     with pytest.raises(AssertionError, match="gave 1 answers"):
-        _watch(_host(OLD, "idle", "idle", "idle")).assert_always_listening(JOB)
+        Watched.watch(
+            Watched.host(OLD, "idle", "idle", "idle")
+        ).assert_always_listening(JOB)
 
 
 def test_a_runner_taken_for_a_leftover() -> None:
     """An idle runner that goes away while its host is in service was removed by someone else."""
-    watch = _watch(_host(OLD, "busy", "idle", "idle"), _host(OLD, "busy", "idle"))
+    watch = Watched.watch(
+        Watched.host(OLD, "busy", "idle", "idle"), Watched.host(OLD, "busy", "idle")
+    )
     with pytest.raises(AssertionError, match=f"{OLD}-3-00000003 was gone"):
-        watch.assert_registered(set(_host(OLD, "", "", "")), until=10.0)
+        watch.assert_registered(set(Watched.host(OLD, "", "", "")), until=10.0)
 
 
 def test_a_runner_that_took_a_job_may_go() -> None:
     """A runner is for one job."""
-    _watch(
-        _host(OLD, "busy", "idle", "busy"), _host(OLD, "busy", "idle")
-    ).assert_registered(set(_host(OLD, "", "", "")), until=10.0)
+    Watched.watch(
+        Watched.host(OLD, "busy", "idle", "busy"), Watched.host(OLD, "busy", "idle")
+    ).assert_registered(set(Watched.host(OLD, "", "", "")), until=10.0)
 
 
 def test_a_failed_request_is_no_answer() -> None:
@@ -161,31 +214,37 @@ def test_a_failed_request_is_no_answer() -> None:
 
 
 def test_an_unexpected_error_reaches_the_test() -> None:
-    """An error in the watch's thread isn't lost: stop raises it."""
+    """An error in the watch's thread isn't lost: the wait for the first answer raises it, and so does stop."""
     runners = mock.Mock()
     runners.snapshot.side_effect = ValueError("no runners key")
     watch = ListeningWatch(runners, slots=3)
     with mock.patch("threading.excepthook"):
         watch.start()
         with pytest.raises(ValueError, match="no runners key"):
+            watch.wait_for_first_answer()
+        with pytest.raises(ValueError, match="no runners key"):
             watch.stop()
 
 
-def _drain(*heartbeats: float) -> List[Tuple[datetime, str]]:
-    """
-    :param heartbeats: The minutes, from the termination on, at which the drain recorded one.
-    :return: The drain's journal.
-    """
-    return [
-        (START, RunnerdHost.DRAINING),
-        (START, "stopping runnerd: idle runners go, busy ones finish their job"),
-    ] + [
-        (
-            START + timedelta(minutes=minutes),
-            f"{RunnerdHost.HEARTBEAT} drain",
-        )
-        for minutes in heartbeats
-    ]
+class DrainJournal:
+    """The journal of a host's drain, as a test says it."""
+
+    @staticmethod
+    def of(*heartbeats: float) -> List[Tuple[datetime, str]]:
+        """
+        :param heartbeats: The minutes, from the termination on, at which the drain recorded one.
+        :return: The drain's journal.
+        """
+        return [
+            (START, RunnerdHost.DRAINING),
+            (START, "stopping runnerd: idle runners go, busy ones finish their job"),
+        ] + [
+            (
+                START + timedelta(minutes=minutes),
+                f"{RunnerdHost.HEARTBEAT} drain",
+            )
+            for minutes in heartbeats
+        ]
 
 
 @pytest.fixture()
@@ -198,7 +257,7 @@ def host() -> RunnerdHost:
 
 def test_heartbeats_at_once_and_every_five_minutes(host: RunnerdHost) -> None:
     """The drain as it should be. A poll takes a little longer than its sleep."""
-    host.assert_drained_by_heartbeats(_drain(0.1, 5.3, 10.5))
+    host.assert_drained_by_heartbeats(DrainJournal.of(0.1, 5.3, 10.5))
 
 
 @pytest.mark.parametrize(
@@ -206,9 +265,9 @@ def test_heartbeats_at_once_and_every_five_minutes(host: RunnerdHost) -> None:
     [
         ([], "never saw the termination"),
         ([(START, RunnerdHost.DRAINING)], "didn't stop runnerd"),
-        (_drain(0.1), "Fewer than two heartbeats"),
-        (_drain(2, 7), "wasn't at once"),
-        (_drain(0.1, 12), "apart"),
+        (DrainJournal.of(0.1), "Fewer than two heartbeats"),
+        (DrainJournal.of(2, 7), "wasn't at once"),
+        (DrainJournal.of(0.1, 12), "apart"),
     ],
 )
 def test_a_drain_that_isnt_one(
@@ -231,34 +290,49 @@ def test_diagnostics_have_no_secret(host: RunnerdHost) -> None:
     ), text.replace(log, "")
 
 
-def _simulate_as_the_lambda_roles_check(session: boto3.Session) -> None:
-    """The kms pool's check of its Lambdas' roles: its first simulation expects ``allowed``."""
-    with pytest.raises(AssertionError, match="is implicitDeny, expected allowed"):
-        assert_lambda_roles_sign_only(
-            session, {"registration": ROLE}, f"arn:aws:kms:{REGION}:1:key/k", "arn:pem"
-        )
+class RoleChecks:
+    """One policy simulation of each of the tests' role checks, through the client that the check makes."""
 
+    @staticmethod
+    def host_role(session: boto3.Session) -> None:
+        """
+        The check of a runnerd host's role.
 
-def _simulate_as_the_instance_role_check(session: boto3.Session) -> None:
-    """The check of a mode-off pool's instance role."""
-    PoolRegistrationChecks(
-        session, REGION, "group", "prefix", mock.Mock()
-    )._assert_decisions(ROLE, [("s3:GetObject", "*", "implicitDeny")])
+        :param session: The session the check gets.
+        """
+        checks = RunnerdPoolChecks(session, REGION, "group")
+        assert _simulate(checks._iam, ROLE, "s3:GetObject", "*") == "implicitDeny"
 
+    @staticmethod
+    def instance_role(session: boto3.Session) -> None:
+        """
+        The check of a mode-off pool's instance role.
 
-def _simulate_as_the_host_role_check(session: boto3.Session) -> None:
-    """The check of a runnerd host's role."""
-    checks = RunnerdPoolChecks(session, REGION, "group")
-    assert _simulate(checks._iam, ROLE, "s3:GetObject", "*") == "implicitDeny"
+        :param session: The session the check gets.
+        """
+        PoolRegistrationChecks(
+            session, REGION, "group", "prefix", mock.Mock()
+        )._assert_decisions(ROLE, [("s3:GetObject", "*", "implicitDeny")])
+
+    @staticmethod
+    def lambda_roles(session: boto3.Session) -> None:
+        """
+        The kms pool's check of its Lambdas' roles: its first simulation expects ``allowed``.
+
+        :param session: The session the check gets.
+        """
+        with pytest.raises(AssertionError, match="is implicitDeny, expected allowed"):
+            assert_lambda_roles_sign_only(
+                session,
+                {"registration": ROLE},
+                f"arn:aws:kms:{REGION}:1:key/k",
+                "arn:pem",
+            )
 
 
 @pytest.mark.parametrize(
     "simulate",
-    [
-        _simulate_as_the_lambda_roles_check,
-        _simulate_as_the_instance_role_check,
-        _simulate_as_the_host_role_check,
-    ],
+    [RoleChecks.lambda_roles, RoleChecks.instance_role, RoleChecks.host_role],
 )
 def test_a_throttled_simulation_is_tried_again(simulate) -> None:
     """
