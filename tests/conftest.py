@@ -18,6 +18,7 @@ import pytest
 
 
 from botocore.client import BaseClient
+from botocore.config import Config
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from github import GithubIntegration
 from github.Consts import MAX_JWT_EXPIRY
@@ -86,7 +87,8 @@ DEREGISTRATION_ERROR_RATE_PERIOD = 1800  # one period per 30-minute sweep
 RECORD_METRIC_ERROR_RATE_PERIOD = 60  # record_metric runs every minute
 
 
-setup_logging(LOG, debug=True, debug_botocore=False)
+# "tests" and not this module's own logger: the runnerd test's helpers log what they see, too.
+setup_logging(logging.getLogger("tests"), debug=True, debug_botocore=False)
 setup_logging(logging.getLogger("pytest_infrahouse"), debug=True, debug_botocore=False)
 
 
@@ -938,17 +940,18 @@ class NestedVirtualizationTypes:
     """
 
     FEATURE = "nested-virtualization"
-    # The types a runnerd test may launch, smallest first, from the families SEC-95 found with nested virtualization
-    # in us-west-1 on 2026-12-11. Each has at least 2 vCPUs and 8 GiB, enough for one slot of 2 vCPUs and 4 GB.
+    # The types a runnerd test may launch, smallest first. Each has at least 4 vCPUs and 16 GiB, enough for the test
+    # pool's 3 slots of 2 vCPUs and 4 GiB and the host's own 2 GiB. us-west-2 and us-east-1 had them all, with nested
+    # virtualization, on 2026-12-22.
     CANDIDATES = [
-        "m7i-flex.large",
-        "m7i.large",
-        "c7i.xlarge",
-        "r7i.large",
-        "m8i.large",
-        "c8i.xlarge",
         "m7i-flex.xlarge",
         "m7i.xlarge",
+        "m8i-flex.xlarge",
+        "m8i.xlarge",
+        "c7i-flex.2xlarge",
+        "c7i.2xlarge",
+        "c8i-flex.2xlarge",
+        "c8i.2xlarge",
     ]
     # A type without it: SEC-95 names the pools' t3a.large.
     WITHOUT_FEATURE = "t3a.large"
@@ -979,7 +982,7 @@ class NestedVirtualizationTypes:
 
     def has_feature(self, instance_type: str) -> bool:
         """
-        :param instance_type: An instance type, e.g. ``m7i-flex.large``.
+        :param instance_type: An instance type, e.g. ``m7i-flex.xlarge``.
         :return: Whether EC2 reports nested virtualization for it in the region.
         :raises AssertionError: If the region has no such type.
         """
@@ -989,7 +992,7 @@ class NestedVirtualizationTypes:
 
     def describe(self, instance_type: str) -> Dict:
         """
-        :param instance_type: An instance type, e.g. ``m7i-flex.large``.
+        :param instance_type: An instance type, e.g. ``m7i-flex.xlarge``.
         :return: The type as ``DescribeInstanceTypes`` reports it in the region.
         :raises AssertionError: If the region has no such type.
         """
@@ -1014,6 +1017,22 @@ class NestedVirtualizationTypes:
         ):
             for instance_type in page["InstanceTypes"]:
                 self._described[instance_type["InstanceType"]] = instance_type
+
+
+def iam_simulation_client(boto3_session) -> BaseClient:
+    """
+    Create the IAM client for a check that simulates a role's policies.
+
+    IAM takes only a few ``SimulatePrincipalPolicy`` calls a second, and each role check sends a burst of 14 to 27.
+    boto3's default of three attempts doesn't always outlast the throttling. Adaptive mode also slows the client down
+    after it.
+
+    :param boto3_session: Boto3 session for the test account.
+    :return: Boto3 IAM client.
+    """
+    return boto3_session.client(
+        "iam", config=Config(retries={"mode": "adaptive", "max_attempts": 10})
+    )
 
 
 def _simulate(
@@ -1070,7 +1089,7 @@ def assert_lambda_roles_sign_only(
     :param pem_secret_arn: The secret with the App's PEM key, which a kms pool must not read.
     :raises AssertionError: If a role may do less or more than that.
     """
-    iam_client = boto3_session.client("iam")
+    iam_client = iam_simulation_client(boto3_session)
     # Another key in the same account and region: the grant must be on exactly the pool's key.
     other_key_arn = re.sub(
         r"key/.*$", "key/00000000-0000-0000-0000-000000000000", key_arn

@@ -88,6 +88,9 @@ its snapshot after the job, and registers each slot's just-in-time runner itself
 - **A group of `runnerd.hosts` hosts, all Spot**, through the mixed instances policy, from `instance_type` and
   `runnerd.extra_instance_types`, each with nested virtualization and room for the slots. A replacement launches
   before the host it replaces ends.
+- **The launch hook `ready`**, with the default result `ABANDON`. It holds a new host in `Pending:Wait` until the
+  host completes it, which it does once every slot's runner has listened for a job. A host whose runners don't listen
+  in time is ended and replaced, and never takes the place of one that works.
 - **The termination hook `drain`**, which a host holds by heartbeats while its slots finish their jobs, up to 48 hours.
 - **The host's role**: `kms:Sign` on the GitHub App's key with RS256's algorithm, the lifecycle actions on its own
   group, SSM. Nothing else. A job can't reach it: the host's rules drop a slot's packets to the instance metadata,
@@ -95,9 +98,9 @@ its snapshot after the job, and registers each slot's just-in-time runner itself
 - **record_metric**, which counts the pool's listening runners on GitHub for the no-listening-runner alarm, and the
   alarm on hosts in service.
 
-It doesn't create the registration and deregistration Lambdas, the launch hooks, the warm pool, the scaling on idle
-runners, a key pair or an inbound rule. [runnerd mode](runnerd.md) has the details, and the facts the host's Puppet
-role reads.
+It doesn't create the registration and deregistration Lambdas or a mode-off pool's three hooks, the warm pool, the
+scaling on idle runners, a key pair or an inbound rule. [runnerd mode](runnerd.md) has the details, and the facts the
+host's Puppet role reads.
 
 ```
 1. The group launches a host on Spot from the launch template
@@ -110,13 +113,20 @@ role reads.
    installation token of the GitHub App, whose JWT the host signs in KMS
          │
          ▼
-4. A job runs in a slot's VM; after it, runnerd restores the slot and
+4. The bootstrap's last command waits until every slot's runner listens,
+   then completes the ready hook: only now is the host in service. If
+   they don't listen in time, it abandons the hook and the group
+   replaces the host
+         │
+         ▼
+5. A job runs in a slot's VM; after it, runnerd restores the slot and
    registers a new runner
          │
          ▼
-5. At the maximum lifetime or in a refresh, a new host launches first;
-   the old one gets the drain hook, stops its idle runners, records
-   heartbeats while busy slots finish, then completes the action
+6. At the maximum lifetime or in a refresh, a new host launches first
+   and goes through steps 1 to 4; then the old one gets the drain hook,
+   stops its idle runners, records heartbeats while busy slots finish,
+   and completes the action
 ```
 
 ## Instance Lifecycle

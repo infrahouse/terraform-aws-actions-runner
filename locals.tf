@@ -84,7 +84,16 @@ locals {
   runnerd_asg_name             = "actions-runner-runnerd-${random_string.asg_name.result}"
   runnerd_instance_types       = distinct(concat([var.instance_type], var.runnerd.extra_instance_types))
   runnerd_puppet_role          = "runnerd_host"
+  runnerd_launch_hookname      = "ready"
   runnerd_termination_hookname = "drain"
+  # The launch hook's time, in seconds, from the launch or from the ready script's heartbeat. From that heartbeat, the
+  # longest wait and every try to complete the hook fit in it (tests/test_runnerd_ready.py). Runners listened 162 s
+  # after boot in SEC-91's test; the wait allows for a slot whose first restore fails and is tried again.
+  runnerd_launch_hook_timeout = 1800
+  runnerd_ready_wait_seconds  = 1200
+  runnerd_ready_poll_seconds  = 5
+  runnerd_ready_retry_seconds = 10
+  runnerd_ready_script        = "/usr/local/sbin/runnerd-ready"
   # Memory an instance type keeps for the host itself, besides the slots': the OS, multipassd and each VM's overhead.
   # SEC-91's host ran 3 slots of 4 GB on 16 GB.
   runnerd_host_memory_reserve_mib = 2048

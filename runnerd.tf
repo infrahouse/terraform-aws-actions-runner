@@ -248,11 +248,40 @@ module "runnerd_userdata" {
   puppet_root_directory    = var.puppet_root_directory
   puppet_manifest          = var.puppet_manifest
   ubuntu_codename          = var.ubuntu_codename
-  gzip_userdata            = var.gzip_userdata
-  packages                 = var.packages
-  extra_files              = var.extra_files
-  extra_repos              = var.extra_repos
-  post_runcmd              = var.post_runcmd
+  # Always: with the ready script, plain user data is over EC2's 16 KB. Compressed, it is about 8 KB, which leaves
+  # room for the caller's files and commands.
+  gzip_userdata = true
+  packages      = var.packages
+  extra_repos   = var.extra_repos
+  # The ready script completes the group's launch hook once every slot's runner has listened. It is the bootstrap's
+  # last command, so whatever fails before it, the caller's commands included, leaves the hook to time out: the host
+  # is abandoned. Not the cloud-init module's lifecycle_hook_name: ih-aws, which that runs, looks the group up, and the
+  # host's role can't.
+  extra_files = concat(
+    var.extra_files,
+    [
+      {
+        path        = local.runnerd_ready_script
+        permissions = "0755"
+        content = templatefile(
+          "${path.module}/files/runnerd-ready.sh.tftpl",
+          {
+            REGION        = data.aws_region.current.region
+            ASG_NAME      = local.runnerd_asg_name
+            HOOK_NAME     = local.runnerd_launch_hookname
+            SLOTS         = var.runnerd.slots
+            WAIT_SECONDS  = local.runnerd_ready_wait_seconds
+            POLL_SECONDS  = local.runnerd_ready_poll_seconds
+            RETRY_SECONDS = local.runnerd_ready_retry_seconds
+          }
+        )
+      },
+    ],
+  )
+  post_runcmd = concat(
+    var.post_runcmd,
+    [local.runnerd_ready_script],
+  )
   custom_facts = {
     runnerd = {
       github_org_name        = var.github_org_name

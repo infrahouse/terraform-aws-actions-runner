@@ -13,7 +13,8 @@ module's 8.0.0 or later. See [runnerd mode](https://infrahouse.github.io/terrafo
   booting `ami_id`.
 - The host's role: `kms:Sign` on the App's key with RS256's algorithm, the lifecycle actions on its own group, and
   SSM. Nothing else.
-- The termination hook `drain`, which the host holds by heartbeats while its slots finish their jobs.
+- The launch hook `ready`, which the host completes once every slot's runner listens, and the termination hook
+  `drain`, which it holds by heartbeats while its slots finish their jobs.
 - The record_metric Lambda, which counts the pool's listening runners, alarms on no listening runner and on fewer
   hosts in service than one, an SNS topic subscribed to `alarm_emails`, and a CloudWatch dashboard.
 

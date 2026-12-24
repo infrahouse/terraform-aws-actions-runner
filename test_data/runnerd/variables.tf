@@ -54,3 +54,8 @@ variable "python_version" {
   description = "The record_metric Lambda's Python runtime."
   type        = string
 }
+
+variable "job_label" {
+  description = "Label of the pool's runners that the test's own job asks for: its branch's name."
+  type        = string
+}

@@ -4,6 +4,21 @@ What each release that needs your attention changes, and what to do about it, ne
 [Changelog](changelog.md) lists every change from 3.1.0 on; [Earlier releases](#earlier-releases) covers the notes from
 before it.
 
+## Upgrading a runnerd pool from 8.0.x
+
+This concerns pools with `enable_runnerd = true` only. With the mode off, the next release changes only the value of
+the Auto Scaling group's `module_version` tag.
+
+A new host now goes into service once its runners listen, through a launch hook, `ready`
+([the launch hook](runnerd.md#the-launch-hook)). In 8.0.x it counted as healthy 300 seconds after it was in service,
+whatever it was doing. The hook, and `drain` with it, are the group's own `initial_lifecycle_hook`s, which hold its
+first host too, and AWS takes those only when it creates a group.
+
+**So a runnerd pool made with 8.0.x needs a new group.** The plan shows that the Auto Scaling group must be replaced.
+Its name stays, so Terraform destroys the group first: its hosts end, and until the new group's first host is ready,
+the pool has no runner. In 8.0.x, Terraform also deletes the hook `drain` before the group, so jobs that still run on
+those hosts are lost. Let them finish before you apply.
+
 ## Upgrading to 8.0.0 (hashicorp/aws 6.33 or later)
 
 8.0.0 adds runnerd mode ([SEC-95](https://linear.app/infrahouse/issue/SEC-95)): `enable_runnerd = true` launches
