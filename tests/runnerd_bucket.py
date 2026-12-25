@@ -7,11 +7,11 @@ the test tries it with its own role, an administrator's: what the policy refuses
 """
 
 import logging
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Tuple
 from uuid import uuid4
 
 from botocore.client import BaseClient
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 LOG = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ class SlotImageBucket:
     #: A multipart upload's one part. S3 takes a last part of any size.
     PART = b"slot image, part 1\n" * 64
 
-    def __init__(self, s3_client: BaseClient, bucket: str):
+    def __init__(self, s3_client: BaseClient, bucket: str) -> None:
         self._s3 = s3_client
         self._bucket = bucket
         # Keys no other run of the test wrote: a kept pool's bucket has the earlier runs' objects.
@@ -279,6 +279,27 @@ class SlotImageBucket:
 
     # --- Private methods ---
 
+    def _abort(self, key: str, upload_id: str) -> str:
+        """
+        Abort a multipart upload that wasn't completed. A failure to is returned, not raised: the caller has an
+        earlier error to report, which this one must not replace.
+
+        :param key: The upload's object.
+        :param upload_id: The upload.
+        :return: Nothing, or that the upload is still open and why, to add to the caller's error.
+        """
+        try:
+            self._s3.abort_multipart_upload(
+                Bucket=self._bucket, Key=key, UploadId=upload_id
+            )
+        except ClientError as error:
+            # S3 completed the upload although its answer to that got lost: none is open.
+            if error.response["Error"]["Code"] != "NoSuchUpload":
+                return f", and its upload is still open: {error}"
+        except BotoCoreError as error:
+            return f", and its upload is still open: {error}"
+        return ""
+
     @staticmethod
     def _code(call: Callable, **arguments: object) -> str:
         """
@@ -321,17 +342,19 @@ class SlotImageBucket:
     def _multipart(self, key: str, **condition: str) -> str:
         """
         Upload an object in one part, as a host uploads an image: the parts carry no condition, the completion may.
-        An upload that isn't completed is aborted.
+        An upload that has started and isn't completed is aborted, whatever went wrong.
 
         :param key: The object.
         :param condition: The completion's condition, e.g. ``IfNoneMatch="*"``.
-        :return: ``OK``, or the code of S3's error for a step: the parts must pass, whatever the condition.
+        :return: ``OK``, or the code of S3's error for a step: the parts must pass, whatever the condition. It also
+            says so when the upload could not be aborted.
+        :raises ClientError: If S3 refuses to start the upload.
         """
-        upload_id: Optional[str] = None
+        upload_id = self._s3.create_multipart_upload(Bucket=self._bucket, Key=key)[
+            "UploadId"
+        ]
+        where = " before the completion"
         try:
-            upload_id = self._s3.create_multipart_upload(Bucket=self._bucket, Key=key)[
-                "UploadId"
-            ]
             part = self._s3.upload_part(
                 Bucket=self._bucket,
                 Key=key,
@@ -339,22 +362,24 @@ class SlotImageBucket:
                 PartNumber=1,
                 Body=self.PART,
             )
+            where = ""
+            self._s3.complete_multipart_upload(
+                Bucket=self._bucket,
+                Key=key,
+                UploadId=upload_id,
+                MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]},
+                **condition,
+            )
         except ClientError as error:
             code = error.response["Error"]["Code"]
-            return f"{code} before the completion"
-        answer = self._code(
-            self._s3.complete_multipart_upload,
-            Bucket=self._bucket,
-            Key=key,
-            UploadId=upload_id,
-            MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]},
-            **condition,
-        )
-        if answer != self.OK:
-            self._s3.abort_multipart_upload(
-                Bucket=self._bucket, Key=key, UploadId=upload_id
-            )
-        return answer
+            return f"{code}{where}{self._abort(key, upload_id)}"
+        except BaseException as error:
+            # No answer from S3, or the test was stopped.
+            still_open = self._abort(key, upload_id)
+            if still_open:
+                error.add_note(f"{key}{still_open}")
+            raise
+        return self.OK
 
     def _put(
         self, key: str, body: bytes = b"written by the test", **condition: str
