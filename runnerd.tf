@@ -65,6 +65,106 @@ locals {
     local.runnerd_image_volume_gb,
   )
 
+  # The forms of what a job finds in its VM, as runnerd checks them when it reads its config: CONTENTS_* in its
+  # runnerd.py, and "Slot contents" in its README. A value that runnerd would refuse fails the plan here: on a host it
+  # would only show as a host that never gets ready. No form lets in whitespace, a quote, ;, $, a backtick, a
+  # parenthesis or a leading -. Terraform's $ is the end of the text, never the place before a last line feed.
+  runnerd_content_forms = {
+    # Not ending in -, which apt-get install reads as a package to remove.
+    package = {
+      pattern = "^[a-z0-9][a-z0-9+.-]*[a-z0-9+.]$"
+      what    = "a Debian package name: two or more of a-z, 0-9, + - and ., a letter or digit first, no - last"
+    }
+    # [registry[:port]/]path[:tag][@sha256:digest], as Docker's reference grammar has it.
+    image = {
+      pattern = join("", [
+        "^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::[0-9]+)?/)?",
+        "[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*",
+        "(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-f]{64})?$",
+      ])
+      what = "an image as docker pull takes it: a name, with a registry, a tag or a sha256 digest if need be"
+    }
+    # It names the repository's keyring and its source in the VM.
+    name = {
+      pattern = "^[a-z0-9][a-z0-9-]{0,62}$"
+      what    = "a repository's name: a-z, 0-9 and -, 63 at most, a letter or digit first"
+    }
+    # No user, query or fragment.
+    url = {
+      pattern = "^https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~+/-]*)?$"
+      what    = "an https URL: a host, a port if need be, and a path of letters, digits and ._~+/-"
+    }
+    word = {
+      pattern = "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+      what    = "a suite or a component: letters, digits and ._-, a letter or digit first"
+    }
+    # runnerd reads it in either case, and writes it in uppercase.
+    fingerprint = {
+      pattern = "^(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$"
+      what    = "a key's full fingerprint: 40 hex digits, or 64 for the newer keys, without spaces"
+    }
+  }
+  # runnerd's longest image.
+  runnerd_image_length = 255
+  # The repositories that are objects: a null among them is refused below, and has no keys to check.
+  runnerd_repositories = [for repository in var.runnerd.runner_apt_repositories : repository if repository != null]
+  # Every value of the contents, with the input it is in and the form it must have.
+  runnerd_contents = concat(
+    [for value in var.runnerd.runner_packages : { input = "runner_packages", value = value, form = "package" }],
+    [
+      for value in var.runnerd.runner_prepull_images :
+      { input = "runner_prepull_images", value = value, form = "image" }
+    ],
+    flatten([
+      for repository in local.runnerd_repositories : concat(
+        [
+          { input = "runner_apt_repositories: name", value = repository.name, form = "name" },
+          { input = "runner_apt_repositories: url", value = repository.url, form = "url" },
+          { input = "runner_apt_repositories: suite", value = repository.suite, form = "word" },
+          { input = "runner_apt_repositories: key_url", value = repository.key_url, form = "url" },
+          {
+            input = "runner_apt_repositories: key_fingerprint"
+            value = repository.key_fingerprint
+            form  = "fingerprint"
+          },
+        ],
+        [
+          for value in coalesce(repository.components, []) :
+          { input = "runner_apt_repositories: components", value = value, form = "word" }
+        ],
+      )
+    ]),
+  )
+  runnerd_repository_names = [for repository in local.runnerd_repositories : repository.name]
+  # What the plan refuses of the contents, each with the rule it breaks. can() is false for a null too.
+  runnerd_contents_refused = concat(
+    [
+      for item in local.runnerd_contents :
+      "runnerd.${item.input}: ${jsonencode(item.value)} isn't ${local.runnerd_content_forms[item.form].what}."
+      if !can(regex(local.runnerd_content_forms[item.form].pattern, item.value))
+    ],
+    [
+      for image in var.runnerd.runner_prepull_images :
+      "runnerd.runner_prepull_images: ${jsonencode(image)} is over ${local.runnerd_image_length} characters."
+      if try(length(image) > local.runnerd_image_length, false)
+    ],
+    [
+      for name in distinct(local.runnerd_repository_names) :
+      "runnerd.runner_apt_repositories: two repositories are named ${jsonencode(name)}."
+      if length([for other in local.runnerd_repository_names : other if other == name]) > 1
+    ],
+    [
+      for repository in local.runnerd_repositories :
+      "runnerd.runner_apt_repositories: components of ${jsonencode(repository.name)} must name one or more."
+      if try(length(repository.components) == 0, true)
+    ],
+    [
+      for repository in var.runnerd.runner_apt_repositories :
+      "runnerd.runner_apt_repositories: null isn't a repository."
+      if repository == null
+    ],
+  )
+
   # The instances' role and profile: instance-profile's with the mode off, runnerd.tf's in runnerd mode. The mode-off
   # side names instance [0], not module.instance-profile[*]: a splat depends on the whole module, its policy too, which
   # depends on the group's name, and so on the launch template that reads this: a cycle. Terraform reports only the
@@ -95,6 +195,14 @@ resource "terraform_data" "runnerd" {
         ${join("\n", local.runnerd_old_inputs_set)}
         You say what a runner is and how many there are (runners, runner_vcpus, runner_memory_gb, runner_disk_gb), and
         the module works out the hosts: see "Upgrading to 9.0.0" in docs/upgrading.md.
+      EOT
+    }
+    precondition {
+      condition     = length(local.runnerd_contents_refused) == 0
+      error_message = <<-EOT
+        runnerd would refuse these contents of a runner's VM, and a host would never get ready:
+        ${join("\n", local.runnerd_contents_refused)}
+        See "Slot contents" in runnerd's README: https://github.com/infrahouse/runnerd#slot-contents
       EOT
     }
     precondition {
@@ -342,6 +450,10 @@ module "runnerd_userdata" {
       slot_vcpus     = var.runnerd.runner_vcpus
       slot_memory_gb = var.runnerd.runner_memory_gb
       slot_disk_gb   = var.runnerd.runner_disk_gb
+      # What goes into that image besides runnerd's base.yaml, under runnerd's own config keys.
+      packages         = var.runnerd.runner_packages
+      apt_repositories = var.runnerd.runner_apt_repositories
+      prepull_images   = var.runnerd.runner_prepull_images
       # The host completes this hook's action for itself, in this group, in this region.
       termination_hook_name = local.runnerd_termination_hookname
       asg_name              = local.runnerd_asg_name

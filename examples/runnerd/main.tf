@@ -30,11 +30,15 @@ module "actions_runner" {
   # many a host has: each of these three has 16 GiB, which fits 3 runners of 4 GiB beside the host's own 2 GiB.
   instance_type = "m7i-flex.xlarge"
   runnerd = {
-    runners              = 6
-    runner_vcpus         = 2
-    runner_memory_gb     = 4
-    runner_disk_gb       = 30
-    extra_instance_types = ["m7i.xlarge", "c7i.2xlarge"]
+    runners          = 6
+    runner_vcpus     = 2
+    runner_memory_gb = 4
+    runner_disk_gb   = 30
+    # What a job finds in its VM, besides what runnerd's base.yaml sets up.
+    runner_packages         = var.runner_packages
+    runner_apt_repositories = var.runner_apt_repositories
+    runner_prepull_images   = var.runner_prepull_images
+    extra_instance_types    = ["m7i.xlarge", "c7i.2xlarge"]
   }
   # null boots Canonical's newest Ubuntu image. See the variable for when to set it.
   ami_id                     = var.ami_id
@@ -48,5 +52,6 @@ module "actions_runner" {
 
   # Puppet's runnerd_host role configures the host from the module's facts and your Hiera data.
   puppet_hiera_config_path = var.puppet_hiera_config_path
-  packages                 = var.packages
+  # The host's own packages. The runners' are runnerd.runner_packages.
+  packages = var.packages
 }

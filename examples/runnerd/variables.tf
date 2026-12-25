@@ -35,6 +35,34 @@ variable "ami_id" {
   default     = null
 }
 
+variable "runner_packages" {
+  description = "Debian packages a job finds in its VM, from Ubuntu's archive or one of runner_apt_repositories."
+  type        = list(string)
+  default     = []
+}
+
+variable "runner_apt_repositories" {
+  description = <<-EOT
+    apt repositories to add to the jobs' VMs, each with the full fingerprint of the key that signs it, in the form of
+    runnerd's apt_repositories.
+  EOT
+  type = list(object({
+    name            = string
+    url             = string
+    suite           = string
+    components      = list(string)
+    key_url         = string
+    key_fingerprint = string
+  }))
+  default = []
+}
+
+variable "runner_prepull_images" {
+  description = "Images that docker pulls into the jobs' VMs ahead of the jobs, such as postgres:18."
+  type        = list(string)
+  default     = []
+}
+
 variable "github_app_kms_key_arn" {
   description = <<-EOT
     ARN of the KMS key that holds the GitHub App's private key: an RSA_2048 SIGN_VERIFY key in the hosts' region,

@@ -105,17 +105,32 @@ variable "runnerd" {
     - runner_vcpus, runner_memory_gb, runner_disk_gb: the VM a job runs in: its vCPUs, its memory in GiB and its disk
       in GB. A host keeps 2 GiB of memory for itself and shares its vCPUs: at most two runner vCPUs for each of its
       own. Every instance type must have runner_vcpus vCPUs or more, and memory for one runner beside those 2 GiB.
+    - runner_packages, runner_apt_repositories, runner_prepull_images: what a job finds in its VM besides what
+      runnerd's base.yaml sets up: Debian packages, the apt repositories they come from, each with the full
+      fingerprint of its key, and images that docker pulls ahead of the jobs. They have the form of runnerd's config
+      keys packages, apt_repositories and prepull_images (its README, "Slot contents"), and the plan refuses a value
+      that runnerd would. The module's packages and extra_repos stay the host's own.
     - extra_instance_types: instance types besides instance_type that the group may launch on Spot, for more Spot
       capacity. Each must have nested virtualization. Every host gets the same runners, so the type that fits the
       fewest decides how many.
     hosts, slots, slot_vcpus and slot_memory_gb, which 8.0.x took, are refused: see docs/upgrading.md.
   EOT
   type = object({
-    runners              = optional(number, 3)
-    runner_vcpus         = optional(number, 2)
-    runner_memory_gb     = optional(number, 4)
-    runner_disk_gb       = optional(number, 30)
-    extra_instance_types = optional(list(string), [])
+    runners          = optional(number, 3)
+    runner_vcpus     = optional(number, 2)
+    runner_memory_gb = optional(number, 4)
+    runner_disk_gb   = optional(number, 30)
+    runner_packages  = optional(list(string), [])
+    runner_apt_repositories = optional(list(object({
+      name            = string
+      url             = string
+      suite           = string
+      components      = list(string)
+      key_url         = string
+      key_fingerprint = string
+    })), [])
+    runner_prepull_images = optional(list(string), [])
+    extra_instance_types  = optional(list(string), [])
     # 8.0.x's names. They are here only to be refused (runnerd.tf): Terraform drops an attribute that an object type
     # doesn't name, without an error, and a caller that still set slots = 3 would get the defaults.
     hosts          = optional(any)

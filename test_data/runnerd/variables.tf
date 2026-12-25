@@ -45,6 +45,28 @@ variable "extra_instance_types" {
   default     = []
 }
 
+variable "runner_packages" {
+  description = "Debian packages for the runners' VMs."
+  type        = list(string)
+}
+
+variable "runner_apt_repositories" {
+  description = "apt repositories for the runners' VMs, in the form of runnerd's apt_repositories."
+  type = list(object({
+    name            = string
+    url             = string
+    suite           = string
+    components      = list(string)
+    key_url         = string
+    key_fingerprint = string
+  }))
+}
+
+variable "runner_prepull_images" {
+  description = "Images to pull into the runners' VMs ahead of the jobs."
+  type        = list(string)
+}
+
 variable "architecture" {
   description = "The CPU architecture of the record_metric Lambda: x86_64 or arm64."
   type        = string
