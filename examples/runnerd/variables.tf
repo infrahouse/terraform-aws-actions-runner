@@ -51,7 +51,7 @@ variable "puppet_hiera_config_path" {
 }
 
 variable "packages" {
-  description = "APT packages to install before Puppet runs, e.g. the package that ships your Puppet data."
+  description = "APT packages to install on the host before Puppet runs, e.g. the package with your Puppet data."
   type        = list(string)
   default     = []
 }

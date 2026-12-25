@@ -8,6 +8,11 @@ output "runner_role_arn" {
   value       = module.actions_runner.runner_role_arn
 }
 
+output "runnerd_pool" {
+  description = "What the module worked out: the hosts, the runners of each and in all, and a host's root volume."
+  value       = module.actions_runner.runnerd_pool
+}
+
 output "installation_id" {
   description = "The pool's id. Its runners carry the label installation_id:<id>."
   value       = module.actions_runner.installation_id

@@ -121,7 +121,7 @@ resource "aws_launch_template" "actions-runner" {
   block_device_mappings {
     device_name = data.aws_ami.selected.root_device_name
     ebs {
-      volume_size           = var.root_volume_size
+      volume_size           = var.enable_runnerd ? local.runnerd_root_volume_gb : var.root_volume_size
       volume_type           = var.enable_runnerd ? "gp3" : null
       delete_on_termination = true
       encrypted             = true
@@ -187,12 +187,12 @@ resource "aws_autoscaling_group" "actions-runner" {
   # maintenance policy below).
   min_size                  = local.asg_min
   max_size                  = local.asg_max
-  desired_capacity          = var.enable_runnerd ? var.runnerd.hosts : null
+  desired_capacity          = var.enable_runnerd ? local.runnerd_hosts : null
   vpc_zone_identifier       = var.subnet_ids
   max_instance_lifetime     = var.max_instance_lifetime_days * 24 * 3600
   health_check_grace_period = 0
   # A runnerd pool doesn't wait: a Spot shortage at apply would fail it and taint the group. The alarm on hosts in
-  # service tells when the group has fewer than runnerd.hosts.
+  # service tells when the group has fewer than its size.
   wait_for_capacity_timeout = var.enable_runnerd ? "0" : "15m"
   # No default_instance_warmup: without one, the group's warmup is the grace period above, 0. A runnerd host is in
   # service only once its runners listen (the launch hook below), so a replacement ends the old host right then.
@@ -227,7 +227,7 @@ resource "aws_autoscaling_group" "actions-runner" {
   }
 
   # A runnerd pool is all Spot: no On-Demand base, none above it, and never an On-Demand fallback. Its types, each
-  # with nested virtualization and room for the slots, give Spot more pools to launch from.
+  # with nested virtualization and room for a host's runners, give Spot more pools to launch from.
   dynamic "mixed_instances_policy" {
     for_each = local.mixed_instances_policy_enabled ? [1] : []
     content {

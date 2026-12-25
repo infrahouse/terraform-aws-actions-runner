@@ -37,3 +37,8 @@ output "alarm_topic_arn" {
   description = "ARN of the pool's alarm topic."
   value       = module.actions-runner.alarm_topic_arn
 }
+
+output "runnerd_pool" {
+  description = "What the module worked out: the hosts, the runners of each and in all, and a host's root volume."
+  value       = module.actions-runner.runnerd_pool
+}

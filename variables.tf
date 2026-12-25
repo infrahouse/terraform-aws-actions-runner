@@ -87,9 +87,9 @@ variable "enable_runnerd" {
   description = <<-EOT
     Launch runnerd hosts instead of one runner per instance (SEC-95). A host runs infrahouse/runnerd, which gives
     every job its own VM, restored from a snapshot, in one of the host's slots, and registers the slots' runners
-    itself. The group is a fixed number of hosts on Spot, with nested virtualization, booting ami_id, and the host's
-    role may sign the GitHub App's JWT with github_app_kms_key_arn. Off by default: the module then creates what it
-    always has. See docs/runnerd.md.
+    itself. You say in runnerd what a runner is and how many there are, and pick instance_type; the module works out
+    the hosts: a fixed number of them on Spot, with nested virtualization. The host's role may sign the GitHub App's
+    JWT with github_app_kms_key_arn. Off by default: the module then creates what it always has. See docs/runnerd.md.
   EOT
   type        = bool
   default     = false
@@ -98,33 +98,44 @@ variable "enable_runnerd" {
 
 variable "runnerd" {
   description = <<-EOT
-    The runnerd hosts, when enable_runnerd is true; ignored otherwise.
-    - hosts: how many hosts the group keeps in service, a fixed size.
-    - slots, slot_vcpus, slot_memory_gb: how many slots a host runs, and each slot's vCPUs and memory in GiB. The
-      host's image must have that many slots built in (SEC-93). Every instance type must have slot_vcpus vCPUs or
-      more, and memory for all the slots plus 2 GiB for the host itself: slots may share vCPUs, not memory.
+    The runners of a runnerd pool, when enable_runnerd is true; ignored otherwise. You say what a runner is and how
+    many there are, and the module works out the hosts from instance_type: the runnerd_pool output shows them.
+    - runners: how many jobs can run at once. Every host gets the same number of runners, so the pool can have a few
+      more than this, never fewer.
+    - runner_vcpus, runner_memory_gb, runner_disk_gb: the VM a job runs in: its vCPUs, its memory in GiB and its disk
+      in GB. A host keeps 2 GiB of memory for itself and shares its vCPUs: at most two runner vCPUs for each of its
+      own. Every instance type must have runner_vcpus vCPUs or more, and memory for one runner beside those 2 GiB.
     - extra_instance_types: instance types besides instance_type that the group may launch on Spot, for more Spot
-      capacity. Each must have nested virtualization and fit the slots, as instance_type must.
+      capacity. Each must have nested virtualization. Every host gets the same runners, so the type that fits the
+      fewest decides how many.
+    hosts, slots, slot_vcpus and slot_memory_gb, which 8.0.x took, are refused: see docs/upgrading.md.
   EOT
   type = object({
-    hosts                = optional(number, 1)
-    slots                = optional(number, 3)
-    slot_vcpus           = optional(number, 2)
-    slot_memory_gb       = optional(number, 4)
+    runners              = optional(number, 3)
+    runner_vcpus         = optional(number, 2)
+    runner_memory_gb     = optional(number, 4)
+    runner_disk_gb       = optional(number, 30)
     extra_instance_types = optional(list(string), [])
+    # 8.0.x's names. They are here only to be refused (runnerd.tf): Terraform drops an attribute that an object type
+    # doesn't name, without an error, and a caller that still set slots = 3 would get the defaults.
+    hosts          = optional(any)
+    slots          = optional(any)
+    slot_vcpus     = optional(any)
+    slot_memory_gb = optional(any)
   })
   default  = {}
   nullable = false
 
   validation {
     condition = alltrue([
-      for value in [var.runnerd.hosts, var.runnerd.slots, var.runnerd.slot_vcpus, var.runnerd.slot_memory_gb] :
-      value >= 1 && floor(value) == value
+      for value in [
+        var.runnerd.runners, var.runnerd.runner_vcpus, var.runnerd.runner_memory_gb, var.runnerd.runner_disk_gb,
+      ] : value >= 1 && floor(value) == value
     ])
     error_message = <<-EOT
-      runnerd's hosts, slots, slot_vcpus and slot_memory_gb must be whole numbers of 1 or more.
-      Got: hosts ${var.runnerd.hosts}, slots ${var.runnerd.slots}, slot_vcpus ${var.runnerd.slot_vcpus},
-      slot_memory_gb ${var.runnerd.slot_memory_gb}.
+      runnerd's runners, runner_vcpus, runner_memory_gb and runner_disk_gb must be whole numbers of 1 or more.
+      Got: runners ${var.runnerd.runners}, runner_vcpus ${var.runnerd.runner_vcpus},
+      runner_memory_gb ${var.runnerd.runner_memory_gb}, runner_disk_gb ${var.runnerd.runner_disk_gb}.
     EOT
   }
 }
@@ -361,7 +372,10 @@ variable "python_version" {
 }
 
 variable "root_volume_size" {
-  description = "Root volume size in EC2 instance in Gigabytes"
+  description = <<-EOT
+    Root volume size in EC2 instance in Gigabytes. Not with enable_runnerd: the module works out a host's volume from
+    its runners and runnerd.runner_disk_gb.
+  EOT
   type        = number
   default     = 30
 }
