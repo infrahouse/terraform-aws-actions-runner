@@ -338,16 +338,16 @@ def test_module(
 
 @pytest.mark.parametrize("aws_provider_version", ["~> 6.0"], ids=["aws-6"])
 def test_runnerd_mode(
-    service_network,
-    test_role_arn,
-    keep_after,
-    github_token,
-    github_app_kms_key_arn,
-    github_app_pem_secret_arn,
-    aws_region,
-    boto3_session,
-    aws_provider_version,
-):
+    service_network: Dict[str, Any],
+    test_role_arn: Optional[str],
+    keep_after: bool,
+    github_token: Optional[str],
+    github_app_kms_key_arn: str,
+    github_app_pem_secret_arn: str,
+    aws_region: str,
+    boto3_session: boto3.Session,
+    aws_provider_version: str,
+) -> None:
     """
     SEC-95, slices 2 and 4: a runnerd host takes jobs, and the group replaces it without a gap and without losing one.
     The pool is the one the module works out for 3 runners of 2 vCPUs, 4 GiB and 30 GB: one host, with 125 GB.
@@ -371,6 +371,16 @@ def test_runnerd_mode(
     i. The two hosts, of one image, leave each other's runners alone.
     j. After the destroy, no runner of the pool is left.
     k. The destroy took the bucket, with an image and a lock that the test left in it.
+
+    :param service_network: The outputs of pytest-infrahouse's network, with the pool's subnets.
+    :param test_role_arn: The role the test's AWS provider assumes, if any.
+    :param keep_after: Whether to keep the pool after the test.
+    :param github_token: A token that lists the organization's runners and pushes the job's branch.
+    :param github_app_kms_key_arn: The KMS key with the private key of the tests' GitHub App.
+    :param github_app_pem_secret_arn: The secret with that key, which no role of the pool may read.
+    :param aws_region: The test's region.
+    :param boto3_session: Session with the test role's credentials.
+    :param aws_provider_version: The AWS provider's version constraint.
     """
     assert github_token, "Set GitHub token value with --github-token CLI argument."
     slots = 3
@@ -1565,9 +1575,19 @@ RUNNERD_REFUSALS = [
 
 @pytest.mark.parametrize("arguments, credentials, expected_errors", RUNNERD_REFUSALS)
 def test_runnerd_invalid_input_fails_at_plan(
-    validation_root, arguments, credentials, expected_errors
-):
-    """A runnerd pool's input that the mode rejects fails at plan, with the mode's own error, and reads no AWS."""
+    validation_root: str,
+    arguments: Dict[str, Any],
+    credentials: Dict[str, Any],
+    expected_errors: List[str],
+) -> None:
+    """
+    A runnerd pool's input that the mode rejects fails at plan, with the mode's own error, and reads no AWS.
+
+    :param validation_root: Directory with the initialized validation root.
+    :param arguments: The module's arguments.
+    :param credentials: Its GitHub credential inputs.
+    :param expected_errors: What the plan must say. It may say no other rule's error.
+    """
     _write_validation_root(validation_root, arguments, credentials)
     flat_output = _plan_validation_root(validation_root)
 
@@ -1609,8 +1629,8 @@ def aws_validation_root(tmp_path_factory, aws_region) -> str:
     ],
 )
 def test_runnerd_instance_type_checked_at_plan(
-    aws_validation_root, boto3_session, aws_region, case
-):
+    aws_validation_root: str, boto3_session: boto3.Session, aws_region: str, case: str
+) -> None:
     """
     SEC-95: a runnerd pool's plan refuses an instance type without nested virtualization, one without the memory for
     one runner beside the host's own 2 GiB, and one with fewer vCPUs than one runner, whether it is instance_type or
@@ -1618,6 +1638,11 @@ def test_runnerd_instance_type_checked_at_plan(
 
     EC2 tells which types have the feature, so Terraform can, and the plan reads it in the test account.
     The plan creates nothing.
+
+    :param aws_validation_root: Directory with the initialized validation root, with an AWS provider.
+    :param boto3_session: Session with the test role's credentials.
+    :param aws_region: The test's region.
+    :param case: What is wrong with the instance types, or ``fits``.
     """
     types = NestedVirtualizationTypes(
         boto3_session.client("ec2", region_name=aws_region)
@@ -1890,11 +1915,13 @@ RUNNERD_POOLS = [
 
 
 @pytest.fixture(scope="module")
-def runnerd_pool_root(tmp_path_factory, aws_region) -> str:
+def runnerd_pool_root(tmp_path_factory: pytest.TempPathFactory, aws_region: str) -> str:
     """
     Initialize a root module that calls this module with an AWS provider for the test's region, and passes its
     ``runnerd_pool`` output on.
 
+    :param tmp_path_factory: Pytest's temporary directories.
+    :param aws_region: The test's region.
     :return: Path to the initialized root module directory.
     """
     root_dir = str(tmp_path_factory.mktemp("runnerd-pool"))
@@ -1912,14 +1939,22 @@ def runnerd_pool_root(tmp_path_factory, aws_region) -> str:
 
 @pytest.mark.parametrize("pool", RUNNERD_POOLS)
 def test_runnerd_pool_worked_out_at_plan(
-    runnerd_pool_root, boto3_session, aws_region, pool: RunnerdPool
-):
+    runnerd_pool_root: str,
+    boto3_session: boto3.Session,
+    aws_region: str,
+    pool: RunnerdPool,
+) -> None:
     """
     SEC-95, slice 4: the user says what a runner is and how many there are, and the module works out the hosts, the
     runners of each and a host's root volume, from what EC2 reports of the instance types.
 
     The pool boots Canonical's image, which the module looks up: no ``ami_id``. The plan reads EC2 in the test account
     and creates nothing.
+
+    :param runnerd_pool_root: Directory with the initialized root module, which passes the output on.
+    :param boto3_session: Session with the test role's credentials.
+    :param aws_region: The test's region.
+    :param pool: The pool, and what the module must work out for it.
     """
     _write_validation_root(
         runnerd_pool_root,
@@ -1935,13 +1970,17 @@ def test_runnerd_pool_worked_out_at_plan(
 
 
 def test_runnerd_root_volume_is_no_smaller_than_the_images(
-    runnerd_pool_root, boto3_session, aws_region
-):
+    runnerd_pool_root: str, boto3_session: boto3.Session, aws_region: str
+) -> None:
     """
     SEC-95, slice 4: with ``ami_id`` set, a host boots that image, and its root volume is never smaller than the
     image's own, which a launch template can't ask for.
 
     The image is the runnerd test's own, whose volume is larger than what one small runner asks for.
+
+    :param runnerd_pool_root: Directory with the initialized root module, which passes the output on.
+    :param boto3_session: Session with the test role's credentials.
+    :param aws_region: The test's region.
     """
     image = RunnerdTestImage(boto3_session.client("ec2", region_name=aws_region)).latest
     image_volume = next(
@@ -2061,8 +2100,18 @@ def test_runnerd_root_volume_is_no_smaller_than_the_images(
         "runnerd-mode-off-defaults",
     ],
 )
-def test_valid_input_passes_validation(validation_root, arguments, credentials):
-    """The defaults, every runtime and every credential combination this module supports are not rejected."""
+def test_valid_input_passes_validation(
+    validation_root: str,
+    arguments: Dict[str, Any],
+    credentials: Optional[Dict[str, Any]],
+) -> None:
+    """
+    The defaults, every runtime and every credential combination this module supports are not rejected.
+
+    :param validation_root: Directory with the initialized validation root.
+    :param arguments: The module's arguments.
+    :param credentials: Its GitHub credential inputs, ``None`` for the validation root's own.
+    """
     _write_validation_root(validation_root, arguments, credentials)
     result = _terraform(["validate", "-no-color"], validation_root)
     assert result.returncode == 0, result.stdout + result.stderr
