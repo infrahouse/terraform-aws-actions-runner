@@ -15,6 +15,12 @@ terraform {
       source  = "hashicorp/random"
       version = ">= 3.5"
     }
+    # For the wait between a runnerd pool's bucket policy and its bucket at a destroy (runnerd_bucket.tf). Every pool
+    # has the provider already: lambda-monitored requires it.
+    time = {
+      source  = "hashicorp/time"
+      version = ">= 0.9"
+    }
     tls = {
       source  = "hashicorp/tls"
       version = ">= 4.0"

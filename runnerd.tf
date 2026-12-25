@@ -233,8 +233,9 @@ resource "terraform_data" "runnerd" {
       )
       error_message = <<-EOT
         enable_runnerd takes no extra_policies or extra_instance_profile_permissions. The host's role may sign as the
-        GitHub App that controls the organization's runners; it has that, its own group's lifecycle actions and SSM,
-        and nothing else, so a grant can't widen what a host that runs every repository's jobs holds.
+        GitHub App that controls the organization's runners; it has that, its own group's lifecycle actions, the
+        pool's slot image bucket and SSM, and nothing else, so a grant can't widen what a host that runs every
+        repository's jobs holds.
         Remove both inputs.
       EOT
     }
@@ -288,9 +289,10 @@ data "aws_ec2_instance_type" "runnerd" {
   }
 }
 
-# The host's role: sign the GitHub App's JWT, end its own lifecycle actions, and SSM (AmazonSSMManagedInstanceCore).
-# Nothing else. Its own resources, not instance-profile's: that module adds ec2:DescribeTags and Amazon Inspector's
-# CIS session actions to every role it makes. Named as the mode-off pool's instance role is.
+# The host's role: sign the GitHub App's JWT, end its own lifecycle actions, share the slot image through the pool's
+# bucket, and SSM (AmazonSSMManagedInstanceCore). Nothing else. Its own resources, not instance-profile's: that module
+# adds ec2:DescribeTags and Amazon Inspector's CIS session actions to every role it makes. Named as the mode-off
+# pool's instance role is.
 data "aws_iam_policy_document" "runnerd" {
   count = var.enable_runnerd ? 1 : 0
 
@@ -324,6 +326,34 @@ data "aws_iam_policy_document" "runnerd" {
       )
     ]
   }
+  # The slot image, which one host builds and the others download, and the lock that picks that host, both in the
+  # pool's own bucket (runnerd_bucket.tf). ListBucket: without it S3 answers 403, not 404, for an object that isn't
+  # there, and a host couldn't tell a missing image or lock from a missing grant.
+  statement {
+    sid       = "ListSlotImageBucket"
+    actions   = ["s3:ListBucket"]
+    resources = [local.runnerd_bucket_arn]
+  }
+  # No DeleteObject: an image stays until the bucket's lifecycle rule expires it. AbortMultipartUpload: an upload that
+  # fails half-way leaves its parts otherwise.
+  statement {
+    sid = "SlotImages"
+    actions = [
+      "s3:AbortMultipartUpload",
+      "s3:GetObject",
+      "s3:PutObject",
+    ]
+    resources = ["${local.runnerd_bucket_arn}/${local.runnerd_images_prefix}*"]
+  }
+  statement {
+    sid = "SlotImageLocks"
+    actions = [
+      "s3:DeleteObject",
+      "s3:GetObject",
+      "s3:PutObject",
+    ]
+    resources = ["${local.runnerd_bucket_arn}/${local.runnerd_locks_prefix}*"]
+  }
   # As in the mode-off role (data_sources.tf): no grant can give the role the pool's registration-token secrets.
   statement {
     sid       = "DenyRegistrationTokenSecrets"
@@ -348,7 +378,7 @@ data "aws_iam_policy_document" "runnerd_assume" {
 resource "aws_iam_role" "runnerd" {
   count              = var.enable_runnerd ? 1 : 0
   name               = local.instance_role_name
-  description        = "A runnerd host's role: signs the GitHub App's JWT, ends its own lifecycle actions, uses SSM"
+  description        = "A runnerd host's role: the GitHub App's JWT, its lifecycle actions, the slot image bucket, SSM"
   assume_role_policy = data.aws_iam_policy_document.runnerd_assume[0].json
   tags = merge(
     { module_version = local.module_version },
@@ -359,7 +389,7 @@ resource "aws_iam_role" "runnerd" {
 resource "aws_iam_policy" "runnerd" {
   count       = var.enable_runnerd ? 1 : 0
   name_prefix = "${local.instance_role_name}-"
-  description = "A runnerd host's grants (SEC-95): kms:Sign on the GitHub App's key, its own group's lifecycle actions"
+  description = "A runnerd host's grants (SEC-95): kms:Sign with the App's key, its group's hooks, its pool's bucket"
   policy      = data.aws_iam_policy_document.runnerd[0].json
   tags        = local.default_module_tags
 }
@@ -450,6 +480,8 @@ module "runnerd_userdata" {
       slot_vcpus     = var.runnerd.runner_vcpus
       slot_memory_gb = var.runnerd.runner_memory_gb
       slot_disk_gb   = var.runnerd.runner_disk_gb
+      # Where the pool's hosts share the image their slots are made from, once its policy is attached.
+      slot_image_bucket = one(module.runnerd_bucket[*].bucket_name_with_policy)
       # What goes into that image besides runnerd's base.yaml, under runnerd's own config keys.
       packages         = var.runnerd.runner_packages
       apt_repositories = var.runnerd.runner_apt_repositories

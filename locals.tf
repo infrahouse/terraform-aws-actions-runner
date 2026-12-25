@@ -104,6 +104,9 @@ locals {
   # A host's root volume, in GB: this much for the host itself, and for each runner its disk and this much beside it.
   runnerd_host_disk_gb          = 20
   runnerd_runner_disk_beside_gb = 5
+  # Where the hosts keep the slot image and its lock in the pool's bucket (runnerd_bucket.tf).
+  runnerd_images_prefix = "images/"
+  runnerd_locks_prefix  = "locks/"
   # The GitHub App's JWT is RS256: the signing algorithm the Lambdas' roles, and a runnerd host's, may use.
   github_app_jwt_signing_algorithm = "RSASSA_PKCS1_V1_5_SHA_256"
 
