@@ -518,16 +518,20 @@ resource "aws_cloudwatch_metric_alarm" "runnerd_no_listening_runner" {
   alarm_actions      = local.all_alarm_topic_arns
 }
 
-# Fewer hosts in service than the group's size for ten minutes: Spot had no capacity, or hosts fail their checks.
+# Fewer hosts in service than the group's size for twenty minutes: Spot had no capacity, or hosts fail their checks.
+# Twenty, because a new pool's first host isn't late before that: it builds the slot image first (locals.tf).
 resource "aws_cloudwatch_metric_alarm" "runnerd_hosts_below_size" {
   count = var.enable_runnerd ? 1 : 0
 
-  alarm_name          = "RunnerdHostsBelowSize-${aws_autoscaling_group.actions-runner.name}"
-  alarm_description   = "${aws_autoscaling_group.actions-runner.name}: hosts in service below its size for 10 minutes"
+  alarm_name = "RunnerdHostsBelowSize-${aws_autoscaling_group.actions-runner.name}"
+  alarm_description = join("", [
+    "${aws_autoscaling_group.actions-runner.name}: hosts in service below its size for ",
+    "${local.runnerd_hosts_below_size_minutes} minutes",
+  ])
   comparison_operator = "GreaterThanOrEqualToThreshold"
   threshold           = 1
-  evaluation_periods  = 10
-  datapoints_to_alarm = 10
+  evaluation_periods  = local.runnerd_hosts_below_size_minutes
+  datapoints_to_alarm = local.runnerd_hosts_below_size_minutes
   treat_missing_data  = "breaching"
   alarm_actions       = local.all_alarm_topic_arns
 
