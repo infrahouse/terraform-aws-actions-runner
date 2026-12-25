@@ -82,8 +82,9 @@ trade-offs.
 - **Predictable IAM role names**: `actions-runner-instance-<pool>` and `actions-runner-lambda-<pool>-…`, with
   outputs for writing policies against them.
 - **runnerd mode** (`enable_runnerd`): a fixed group of Spot hosts with nested virtualization, each running
-  [runnerd](https://github.com/infrahouse/runnerd), which gives every job its own VM. The host signs the GitHub App's
-  JWT in KMS; it has no inbound rule, no SSH key and no registration Lambdas. See
+  [runnerd](https://github.com/infrahouse/runnerd), which gives every job its own VM. You say what a runner is and how
+  many there are, and the module works out the hosts. The host signs the GitHub App's JWT in KMS; it has no inbound
+  rule, no SSH key and no registration Lambdas. See
   [runnerd mode](https://infrahouse.github.io/terraform-aws-actions-runner/runnerd/).
 - **AWS provider 6.33 or later** (`>= 6.33, < 7.0`).
 
