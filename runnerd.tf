@@ -36,23 +36,30 @@ locals {
   # APT repositories whose credentials cloud-init reads from a secret: the host's role can't read one.
   runnerd_apt_auth_repos = [for name, repo in var.extra_repos : name if repo.authFrom != null]
 
+  # The numbers of runnerd, for the arithmetic below. Terraform works that out with the mode off too, and beside the
+  # check that refuses a number under 1 (terraform_data.runnerd), so here such a number is 1, not a division by zero.
+  runnerd_numbers = {
+    for name in ["runners", "runner_vcpus", "runner_memory_gb", "runner_disk_gb"] : name => max(1, var.runnerd[name])
+  }
   # The memory one runner needs, in MiB.
-  runnerd_runner_memory_mib = var.runnerd.runner_memory_gb * 1024
+  runnerd_runner_memory_mib = local.runnerd_numbers.runner_memory_gb * 1024
   # How many runners fit on a host of each type the group may launch, from what EC2 reports of the type. The memory
   # isn't shared, and the host keeps its own. The vCPUs are shared.
   runnerd_runners_fit = {
     for name, type in data.aws_ec2_instance_type.runnerd : name => min(
       floor((type.memory_size - local.runnerd_host_memory_reserve_mib) / local.runnerd_runner_memory_mib),
-      floor(local.runnerd_runner_vcpus_per_host_vcpu * type.default_vcpus / var.runnerd.runner_vcpus),
+      floor(local.runnerd_runner_vcpus_per_host_vcpu * type.default_vcpus / local.runnerd_numbers.runner_vcpus),
     )
   }
   # Every host of the group gets the same configuration, so the type that fits the fewest counts. A host never has
   # more than the pool's runners, which also gives min() a number with the mode off, when no type is read. At least 1:
   # a type that fits none fails the plan at its own check below, not here at a division by zero.
-  runnerd_runners_fit_on_a_host = max(1, min(concat(values(local.runnerd_runners_fit), [var.runnerd.runners])...))
-  runnerd_hosts                 = ceil(var.runnerd.runners / local.runnerd_runners_fit_on_a_host)
+  runnerd_runners_fit_on_a_host = max(
+    1, min(concat(values(local.runnerd_runners_fit), [local.runnerd_numbers.runners])...)
+  )
+  runnerd_hosts = ceil(local.runnerd_numbers.runners / local.runnerd_runners_fit_on_a_host)
   # The runners are spread evenly, so the pool can have a few more than runnerd.runners, never fewer.
-  runnerd_runners_per_host = ceil(var.runnerd.runners / local.runnerd_hosts)
+  runnerd_runners_per_host = ceil(local.runnerd_numbers.runners / local.runnerd_hosts)
   # The image's own root volume, in GB: a launch template can't ask for a smaller one.
   runnerd_image_volume_gb = max(concat([0], [
     for mapping in data.aws_ami.selected.block_device_mappings : try(tonumber(mapping.ebs.volume_size), 0)
@@ -60,7 +67,7 @@ locals {
   ])...)
   runnerd_root_volume_gb = max(
     local.runnerd_host_disk_gb + local.runnerd_runners_per_host * (
-      var.runnerd.runner_disk_gb + local.runnerd_runner_disk_beside_gb
+      local.runnerd_numbers.runner_disk_gb + local.runnerd_runner_disk_beside_gb
     ),
     local.runnerd_image_volume_gb,
   )
@@ -106,62 +113,122 @@ locals {
   }
   # runnerd's longest image.
   runnerd_image_length = 255
-  # The repositories that are objects: a null among them is refused below, and has no keys to check.
-  runnerd_repositories = [for repository in var.runnerd.runner_apt_repositories : repository if repository != null]
-  # Every value of the contents, with the input it is in and the form it must have.
+  # A repository's strings, by key, with the form of each. With components, a list of words, they are its keys: runnerd
+  # needs them all, and takes no other.
+  runnerd_repository_strings = {
+    name            = "name"
+    url             = "url"
+    suite           = "word"
+    key_url         = "url"
+    key_fingerprint = "fingerprint"
+  }
+  runnerd_repository_keys = concat(keys(local.runnerd_repository_strings), ["components"])
+
+  # The contents as the caller wrote them. Their type is any (variables.tf), so that the plan sees what runnerd would:
+  # for a list(string) Terraform turns a number into a string, and for a list(object) it drops a key that the object
+  # type doesn't name, both without a word. Every value is carried here as its JSON, whose first character is its
+  # type: values of different types in one expression would be turned into one type again.
+  runnerd_contents_inputs = ["runner_packages", "runner_apt_repositories", "runner_prepull_images"]
+  runnerd_contents_not_lists = [
+    for input in local.runnerd_contents_inputs : input if !startswith(jsonencode(var.runnerd[input]), "[")
+  ]
+  # Nothing of an input that isn't a list, which is refused below for that.
+  runnerd_contents_items = {
+    for input in local.runnerd_contents_inputs : input => try(
+      [
+        for value in var.runnerd[input] : jsonencode(value) if !contains(local.runnerd_contents_not_lists, input)
+      ],
+      [],
+    )
+  }
+  # Each repository that is an object: what the errors call it, its values by key, and its components, none if they
+  # aren't a list. What isn't an object is refused below.
+  runnerd_repositories = [
+    for repository in local.runnerd_contents_items.runner_apt_repositories : {
+      label  = try("repository ${jsonencode(jsondecode(repository).name)}", "repository without a name")
+      values = { for key, value in jsondecode(repository) : key => jsonencode(value) }
+      components = try(
+        [
+          for component in jsondecode(repository).components : jsonencode(component)
+          if startswith(jsonencode(jsondecode(repository).components), "[")
+        ],
+        [],
+      )
+      missing = sort(setsubtract(local.runnerd_repository_keys, keys(jsondecode(repository))))
+      unknown = sort(setsubtract(keys(jsondecode(repository)), local.runnerd_repository_keys))
+    } if startswith(repository, "{")
+  ]
+  # Every value of the contents that must be a string of a form, with where it is.
   runnerd_contents = concat(
-    [for value in var.runnerd.runner_packages : { input = "runner_packages", value = value, form = "package" }],
     [
-      for value in var.runnerd.runner_prepull_images :
-      { input = "runner_prepull_images", value = value, form = "image" }
+      for value in local.runnerd_contents_items.runner_packages :
+      { where = "runner_packages", value = value, form = "package" }
+    ],
+    [
+      for value in local.runnerd_contents_items.runner_prepull_images :
+      { where = "runner_prepull_images", value = value, form = "image" }
     ],
     flatten([
-      for repository in local.runnerd_repositories : concat(
-        [
-          { input = "runner_apt_repositories: name", value = repository.name, form = "name" },
-          { input = "runner_apt_repositories: url", value = repository.url, form = "url" },
-          { input = "runner_apt_repositories: suite", value = repository.suite, form = "word" },
-          { input = "runner_apt_repositories: key_url", value = repository.key_url, form = "url" },
-          {
-            input = "runner_apt_repositories: key_fingerprint"
-            value = repository.key_fingerprint
-            form  = "fingerprint"
-          },
-        ],
-        [
-          for value in coalesce(repository.components, []) :
-          { input = "runner_apt_repositories: components", value = value, form = "word" }
-        ],
-      )
+      for repository in local.runnerd_repositories : [
+        for key, form in local.runnerd_repository_strings :
+        { where = "runner_apt_repositories: ${key}", value = repository.values[key], form = form }
+        if !contains(repository.missing, key)
+      ]
+    ]),
+    flatten([
+      for repository in local.runnerd_repositories : [
+        for component in repository.components :
+        { where = "runner_apt_repositories: components", value = component, form = "word" }
+      ]
     ]),
   )
-  runnerd_repository_names = [for repository in local.runnerd_repositories : repository.name]
-  # What the plan refuses of the contents, each with the rule it breaks. can() is false for a null too.
+  runnerd_repository_names = [
+    for repository in local.runnerd_repositories : repository.values.name if !contains(repository.missing, "name")
+  ]
+  # What the plan refuses of the contents, each with the rule it breaks.
   runnerd_contents_refused = concat(
+    [for input in local.runnerd_contents_not_lists : "runnerd.${input} must be a list."],
+    [
+      for item in local.runnerd_contents : "runnerd.${item.where}: ${item.value} isn't a string."
+      if !startswith(item.value, "\"")
+    ],
     [
       for item in local.runnerd_contents :
-      "runnerd.${item.input}: ${jsonencode(item.value)} isn't ${local.runnerd_content_forms[item.form].what}."
-      if !can(regex(local.runnerd_content_forms[item.form].pattern, item.value))
+      "runnerd.${item.where}: ${item.value} isn't ${local.runnerd_content_forms[item.form].what}."
+      if startswith(item.value, "\"")
+      && !can(regex(local.runnerd_content_forms[item.form].pattern, jsondecode(item.value)))
     ],
     [
-      for image in var.runnerd.runner_prepull_images :
-      "runnerd.runner_prepull_images: ${jsonencode(image)} is over ${local.runnerd_image_length} characters."
-      if try(length(image) > local.runnerd_image_length, false)
+      for item in local.runnerd_contents :
+      "runnerd.${item.where}: ${item.value} is over ${local.runnerd_image_length} characters."
+      if item.form == "image" && startswith(item.value, "\"")
+      && try(length(jsondecode(item.value)) > local.runnerd_image_length, false)
     ],
     [
-      for name in distinct(local.runnerd_repository_names) :
-      "runnerd.runner_apt_repositories: two repositories are named ${jsonencode(name)}."
-      if length([for other in local.runnerd_repository_names : other if other == name]) > 1
+      for repository in local.runnerd_contents_items.runner_apt_repositories :
+      "runnerd.runner_apt_repositories: ${repository} isn't a repository."
+      if !startswith(repository, "{")
     ],
     [
       for repository in local.runnerd_repositories :
-      "runnerd.runner_apt_repositories: components of ${jsonencode(repository.name)} must name one or more."
-      if try(length(repository.components) == 0, true)
+      "runnerd.runner_apt_repositories: ${repository.label} lacks ${join(", ", repository.missing)}."
+      if length(repository.missing) > 0
     ],
     [
-      for repository in var.runnerd.runner_apt_repositories :
-      "runnerd.runner_apt_repositories: null isn't a repository."
-      if repository == null
+      for repository in local.runnerd_repositories : join("", [
+        "runnerd.runner_apt_repositories: ${repository.label} has ${join(", ", repository.unknown)}, ",
+        "which runnerd doesn't take.",
+      ]) if length(repository.unknown) > 0
+    ],
+    [
+      for repository in local.runnerd_repositories :
+      "runnerd.runner_apt_repositories: ${repository.label}: components must be a list of one or more."
+      if length(repository.components) == 0 && !contains(repository.missing, "components")
+    ],
+    [
+      for name in distinct(local.runnerd_repository_names) :
+      "runnerd.runner_apt_repositories: two repositories are named ${name}."
+      if length([for other in local.runnerd_repository_names : other if other == name]) > 1
     ],
   )
 
@@ -183,7 +250,8 @@ locals {
 }
 
 # The rules of the mode's inputs, checked at plan. Like terraform_data.github_credentials, preconditions: a variable
-# validation that reads another variable needs Terraform 1.9.
+# validation that reads another variable needs Terraform 1.9, and one that doesn't would refuse the input of a pool
+# with the mode off, which ignores it.
 resource "terraform_data" "runnerd" {
   count = var.enable_runnerd ? 1 : 0
 
@@ -195,6 +263,17 @@ resource "terraform_data" "runnerd" {
         ${join("\n", local.runnerd_old_inputs_set)}
         You say what a runner is and how many there are (runners, runner_vcpus, runner_memory_gb, runner_disk_gb), and
         the module works out the hosts: see "Upgrading to 9.0.0" in docs/upgrading.md.
+      EOT
+    }
+    precondition {
+      # The arithmetic's number is another one where the caller's is under 1.
+      condition = alltrue([
+        for name, number in local.runnerd_numbers : var.runnerd[name] == number && floor(number) == number
+      ])
+      error_message = <<-EOT
+        runnerd's runners, runner_vcpus, runner_memory_gb and runner_disk_gb must be whole numbers of 1 or more.
+        Got: runners ${var.runnerd.runners}, runner_vcpus ${var.runnerd.runner_vcpus},
+        runner_memory_gb ${var.runnerd.runner_memory_gb}, runner_disk_gb ${var.runnerd.runner_disk_gb}.
       EOT
     }
     precondition {

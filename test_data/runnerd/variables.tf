@@ -45,26 +45,20 @@ variable "extra_instance_types" {
   default     = []
 }
 
+# any, as in the module: a narrower type here would change the values before the module sees them.
 variable "runner_packages" {
   description = "Debian packages for the runners' VMs."
-  type        = list(string)
+  type        = any
 }
 
 variable "runner_apt_repositories" {
   description = "apt repositories for the runners' VMs, in the form of runnerd's apt_repositories."
-  type = list(object({
-    name            = string
-    url             = string
-    suite           = string
-    components      = list(string)
-    key_url         = string
-    key_fingerprint = string
-  }))
+  type        = any
 }
 
 variable "runner_prepull_images" {
   description = "Images to pull into the runners' VMs ahead of the jobs."
-  type        = list(string)
+  type        = any
 }
 
 variable "architecture" {

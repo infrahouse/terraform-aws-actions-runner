@@ -132,10 +132,14 @@ runnerd = {
 - **`runner_prepull_images`**: images as `docker pull` takes them, pulled ahead of the jobs.
 
 They have the form and the rules of runnerd's own config keys `packages`, `apt_repositories` and `prepull_images`:
-see [Slot contents](https://github.com/infrahouse/runnerd#slot-contents) in its README. The plan refuses a value that
-runnerd would refuse, with the input's name and the value. On a host it would only show as a host that never gets
-ready. Terraform drops a key that a repository doesn't have, such as a misspelled seventh one, before the module sees
-it.
+see [Slot contents](https://github.com/infrahouse/runnerd#slot-contents) in its README. The plan refuses what runnerd
+would refuse, with the input's name and the value: also a repository's missing key, a key that runnerd doesn't know,
+such as a misspelled one, and a number where a string belongs. On a host it would only show as a host that never gets
+ready.
+
+If your own module passes these three on through variables, give those the type `any`. With `list(string)` or a
+`list(object({…}))`, Terraform turns a number into a string, and drops a key that the object type doesn't name, before
+this module sees them.
 
 The contents go into the image of the slots. A change of them is a new image, which the first host that needs it
 builds: see [The slot image bucket](#the-slot-image-bucket).

@@ -108,8 +108,10 @@ variable "runnerd" {
     - runner_packages, runner_apt_repositories, runner_prepull_images: what a job finds in its VM besides what
       runnerd's base.yaml sets up: Debian packages, the apt repositories they come from, each with the full
       fingerprint of its key, and images that docker pulls ahead of the jobs. They have the form of runnerd's config
-      keys packages, apt_repositories and prepull_images (its README, "Slot contents"), and the plan refuses a value
-      that runnerd would. The module's packages and extra_repos stay the host's own.
+      keys packages, apt_repositories and prepull_images (its README, "Slot contents"): a list of strings, a list of
+      objects with name, url, suite, components (a list of strings), key_url and key_fingerprint, and a list of
+      strings. The plan refuses what runnerd would, a key it doesn't know or a number for a string too. The module's
+      packages and extra_repos stay the host's own.
     - extra_instance_types: instance types besides instance_type that the group may launch on Spot, for more Spot
       capacity. Each must have nested virtualization. Every host gets the same runners, so the type that fits the
       fewest decides how many.
@@ -120,17 +122,12 @@ variable "runnerd" {
     runner_vcpus     = optional(number, 2)
     runner_memory_gb = optional(number, 4)
     runner_disk_gb   = optional(number, 30)
-    runner_packages  = optional(list(string), [])
-    runner_apt_repositories = optional(list(object({
-      name            = string
-      url             = string
-      suite           = string
-      components      = list(string)
-      key_url         = string
-      key_fingerprint = string
-    })), [])
-    runner_prepull_images = optional(list(string), [])
-    extra_instance_types  = optional(list(string), [])
+    # any, not list(string) and list(object): Terraform would turn a number into a string and drop a repository's
+    # unknown key before the plan could refuse them (runnerd.tf).
+    runner_packages         = optional(any, [])
+    runner_apt_repositories = optional(any, [])
+    runner_prepull_images   = optional(any, [])
+    extra_instance_types    = optional(list(string), [])
     # 8.0.x's names. They are here only to be refused (runnerd.tf): Terraform drops an attribute that an object type
     # doesn't name, without an error, and a caller that still set slots = 3 would get the defaults.
     hosts          = optional(any)
@@ -138,21 +135,10 @@ variable "runnerd" {
     slot_vcpus     = optional(any)
     slot_memory_gb = optional(any)
   })
+  # No validation block: it would also refuse the runnerd of a pool with the mode off, which ignores it. The rules are
+  # preconditions, in runnerd.tf.
   default  = {}
   nullable = false
-
-  validation {
-    condition = alltrue([
-      for value in [
-        var.runnerd.runners, var.runnerd.runner_vcpus, var.runnerd.runner_memory_gb, var.runnerd.runner_disk_gb,
-      ] : value >= 1 && floor(value) == value
-    ])
-    error_message = <<-EOT
-      runnerd's runners, runner_vcpus, runner_memory_gb and runner_disk_gb must be whole numbers of 1 or more.
-      Got: runners ${var.runnerd.runners}, runner_vcpus ${var.runnerd.runner_vcpus},
-      runner_memory_gb ${var.runnerd.runner_memory_gb}, runner_disk_gb ${var.runnerd.runner_disk_gb}.
-    EOT
-  }
 }
 
 variable "environment" {

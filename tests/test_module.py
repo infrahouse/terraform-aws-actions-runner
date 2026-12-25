@@ -787,8 +787,8 @@ CREDENTIALS_NONE_ERROR = "No GitHub credential is set."
 CREDENTIALS_KMS_COMBINED_ERROR = "github_app_kms_key_arn can't be combined with"
 CREDENTIALS_APP_ID_ERROR = "github_app_id is required"
 KMS_KEY_ARN_ERROR = "github_app_kms_key_arn must be a KMS key ARN"
-# SEC-95: text only the runnerd mode's checks produce. RUNNERD_INPUT_ERROR is a variable validation, the others are
-# preconditions. The instance type checks are postconditions of a data source, so they need an AWS account.
+# SEC-95: text only the runnerd mode's checks produce. They are preconditions, which a pool with the mode off doesn't
+# have. The instance type checks are postconditions of a data source, so they need an AWS account.
 RUNNERD_INPUT_ERROR = "runnerd's runners, runner_vcpus, runner_memory_gb and runner_disk_gb must be whole numbers"
 RUNNERD_OLD_INPUTS_ERROR = "runnerd has inputs that 8.0.x took and this version doesn't"
 RUNNERD_CONTENTS_ERROR = "runnerd would refuse these contents of a runner's VM"
@@ -896,7 +896,10 @@ RUNNERD_REFUSED_CONTENTS = {
         ("$(id)", '"$(id)" isn\'t a Debian package name'),
         # The end of the name is the end of the text, not the place before a last line feed.
         ("golang\n", '"golang\\n" isn\'t a Debian package name'),
-        (None, "null isn't a Debian package name"),
+        # runnerd takes strings only. Terraform would turn these into strings, and hide them, for a list(string).
+        (12, "12 isn't a string"),
+        (True, "true isn't a string"),
+        (None, "null isn't a string"),
     ],
     "runner_prepull_images": [
         ("postgres 18", '"postgres 18" isn\'t an image'),
@@ -905,6 +908,8 @@ RUNNERD_REFUSED_CONTENTS = {
         ("postgres@sha256:abc", '"postgres@sha256:abc" isn\'t an image'),
         ("-postgres", '"-postgres" isn\'t an image'),
         ("ghcr.io/" + "a" * 250, "is over 255 characters"),
+        (18, "18 isn't a string"),
+        (["postgres:18"], '["postgres:18"] isn\'t a string'),
     ],
     "runner_apt_repositories": [
         ({"name": "Example_1"}, "name: \"Example_1\" isn't a repository's name"),
@@ -928,7 +933,15 @@ RUNNERD_REFUSED_CONTENTS = {
         ({"name": "suite", "suite": "no ble"}, 'suite: "no ble" isn\'t a suite'),
         (
             {"name": "no-components", "components": []},
-            'components of "no-components" must name one or more',
+            'repository "no-components": components must be a list of one or more',
+        ),
+        (
+            {"name": "components-a-string", "components": "main"},
+            'repository "components-a-string": components must be a list of one or more',
+        ),
+        (
+            {"name": "component-a-number", "components": ["main", 1.5]},
+            "components: 1.5 isn't a string",
         ),
         (
             {"name": "component", "components": ["main", "non free"]},
@@ -945,11 +958,34 @@ RUNNERD_REFUSED_CONTENTS = {
             },
             "isn't a key's full fingerprint",
         ),
+        ({"name": "suite-a-number", "suite": 24.04}, "suite: 24.04 isn't a string"),
+        # A key that runnerd doesn't take. An object type would drop it without a word.
+        (
+            {"name": "unknown-key", "unexpected": True},
+            'repository "unknown-key" has unexpected, which runnerd doesn\'t take',
+        ),
+        (
+            {"name": "unknown-keys", "arch": "amd64", "Suite": None},
+            'repository "unknown-keys" has Suite, arch, which runnerd doesn\'t take',
+        ),
         # Two of one name: the second would take the first's keyring and source.
         ({"name": "twice"}, 'two repositories are named "twice"'),
         ({"name": "twice"}, 'two repositories are named "twice"'),
         (None, "null isn't a repository"),
     ],
+}
+# The numbers of runnerd, each one that the mode refuses. The module divides by three of them.
+RUNNERD_REFUSED_NUMBERS = {
+    "runners": 0,
+    "runner_vcpus": 0,
+    "runner_memory_gb": 0,
+    "runner_disk_gb": -1,
+}
+# What isn't a list at all, by input: runnerd takes each only as a list.
+RUNNERD_CONTENTS_NOT_LISTS = {
+    "runner_packages": "golang",
+    "runner_prepull_images": {"postgres": "postgres:18"},
+    "runner_apt_repositories": RUNNER_APT_REPOSITORY,
 }
 # Contents that runnerd takes: every form at its edges.
 RUNNERD_CONTENTS = {
@@ -1366,7 +1402,11 @@ RUNNERD_REFUSALS = [
         pytest.param(
             {**RUNNERD_ARGUMENTS, "runnerd": {setting: value}},
             RUNNERD_CREDENTIALS,
-            ["Invalid value for variable", RUNNERD_INPUT_ERROR],
+            [
+                "Resource precondition failed",
+                RUNNERD_INPUT_ERROR,
+                f"{setting} {value}",
+            ],
             id=f"runnerd-{setting}-{value}",
         )
         for setting, value in [
@@ -1480,7 +1520,7 @@ RUNNERD_REFUSALS = [
         ],
         id="runnerd-runner-apt-repositories",
     ),
-    # A repository without one of its six keys never reaches the module: Terraform refuses the type.
+    # A repository without some of its six keys.
     pytest.param(
         {
             **RUNNERD_ARGUMENTS,
@@ -1489,14 +1529,34 @@ RUNNERD_REFUSALS = [
                     {
                         key: value
                         for key, value in RUNNER_APT_REPOSITORY.items()
-                        if key != "key_fingerprint"
-                    }
+                        if key not in ("key_url", "key_fingerprint")
+                    },
+                    {
+                        key: value
+                        for key, value in RUNNER_APT_REPOSITORY.items()
+                        if key != "name"
+                    },
                 ]
             },
         },
         RUNNERD_CREDENTIALS,
-        ["Invalid value for input variable", 'attribute "key_fingerprint" is required'],
-        id="runnerd-runner-apt-repository-without-a-key",
+        [
+            "Resource precondition failed",
+            RUNNERD_CONTENTS_ERROR,
+            'runnerd.runner_apt_repositories: repository "example" lacks key_fingerprint, key_url.',
+            "runnerd.runner_apt_repositories: repository without a name lacks name.",
+        ],
+        id="runnerd-runner-apt-repositories-without-a-key",
+    ),
+    pytest.param(
+        {**RUNNERD_ARGUMENTS, "runnerd": RUNNERD_CONTENTS_NOT_LISTS},
+        RUNNERD_CREDENTIALS,
+        [
+            "Resource precondition failed",
+            RUNNERD_CONTENTS_ERROR,
+            *[f"runnerd.{name} must be a list" for name in RUNNERD_CONTENTS_NOT_LISTS],
+        ],
+        id="runnerd-contents-not-lists",
     ),
 ]
 
@@ -1966,6 +2026,9 @@ def test_runnerd_root_volume_is_no_smaller_than_the_images(
             },
             None,
         ),
+        # A runnerd object that a pool with the mode off shares with others: 8.0.1 ignored it, whatever was in it.
+        ({"runnerd": RUNNERD_REFUSED_NUMBERS}, None),
+        ({"runnerd": RUNNERD_CONTENTS_NOT_LISTS}, None),
         # A mode-off input at its default isn't refused: only a value that would mislead is.
         (
             {
@@ -1991,6 +2054,8 @@ def test_runnerd_root_volume_is_no_smaller_than_the_images(
         "runnerd-without-ami-id",
         "runnerd-contents",
         "mode-off-with-runnerd",
+        "mode-off-with-refused-numbers",
+        "mode-off-with-contents-not-lists",
         "runnerd-mode-off-defaults",
     ],
 )
@@ -2060,6 +2125,73 @@ def test_runnerd_known_after_apply_plans(validation_root):
     assert "Invalid count argument" not in flat_output, flat_output
     assert "Invalid for_each argument" not in flat_output, flat_output
     assert "Resource precondition failed" not in flat_output, flat_output
+
+
+def _plan_errors(flat_output: str) -> List[str]:
+    """
+    Return the errors of a plan of the validation root that the module makes itself. The others are the AWS provider's:
+    the root has no account to read, or a subnet that isn't there, so reading a data source fails.
+
+    :param flat_output: The plan's output, with whitespace collapsed.
+    :return: The start of each error that isn't of a data source's reading.
+    """
+    return re.findall(
+        r"\bError: (?!reading |no matching EC2 Subnet found)(.{1,200})", flat_output
+    )
+
+
+@pytest.mark.parametrize(
+    "runnerd",
+    [RUNNERD_REFUSED_NUMBERS, RUNNERD_CONTENTS_NOT_LISTS],
+    ids=["numbers", "contents"],
+)
+def test_runnerd_is_ignored_with_the_mode_off(
+    validation_root: str, runnerd: Dict[str, Any]
+) -> None:
+    """
+    A pool with the mode off plans with anything in ``runnerd``: Terraform works out the mode's locals for it too, and
+    none of them may fail.
+
+    :param validation_root: Directory with the initialized validation root.
+    :param runnerd: The module's ``runnerd``, which a pool with the mode on would refuse.
+    """
+    _write_validation_root(
+        validation_root, {"runnerd": runnerd}, dummy_aws_provider=True
+    )
+    flat_output = _plan_validation_root(validation_root)
+    # The provider configured, so Terraform got to the mode's locals, which read no data source with the mode off.
+    assert "Error: reading EC2 Subnet" in flat_output, flat_output
+    assert not _plan_errors(flat_output), flat_output
+
+
+def test_runnerd_refused_numbers_break_no_arithmetic(
+    aws_validation_root: str, boto3_session: boto3.Session, aws_region: str
+) -> None:
+    """
+    A runnerd pool's refused numbers fail the plan with the mode's own error and no other, with the instance types
+    read, from which the module works out the hosts: it divides by three of these numbers.
+
+    :param aws_validation_root: Directory with the initialized validation root, with an AWS provider.
+    :param boto3_session: Session with the test role's credentials.
+    :param aws_region: The test's region.
+    """
+    _write_validation_root(
+        aws_validation_root,
+        {
+            "enable_runnerd": True,
+            "instance_type": "m7i-flex.xlarge",
+            "runnerd": RUNNERD_REFUSED_NUMBERS,
+        },
+        RUNNERD_CREDENTIALS,
+        aws_region=aws_region,
+    )
+    flat_output = _plan_validation_root(
+        aws_validation_root, RunnerdInputs(boto3_session, aws_region).aws_credentials
+    )
+    errors = _plan_errors(flat_output)
+    assert len(errors) == 1, flat_output
+    assert errors[0].startswith("Resource precondition failed"), flat_output
+    assert RUNNERD_INPUT_ERROR in flat_output, flat_output
 
 
 # The examples are validated the same way, with no AWS account, against this checkout rather
