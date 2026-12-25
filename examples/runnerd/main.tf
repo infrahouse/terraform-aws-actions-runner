@@ -36,7 +36,7 @@ module "actions_runner" {
     runner_disk_gb       = 30
     extra_instance_types = ["m7i.xlarge", "c7i.2xlarge"]
   }
-  # The image with the slots built in, by its ID.
+  # null boots Canonical's newest Ubuntu image. See the variable for when to set it.
   ami_id                     = var.ami_id
   max_instance_lifetime_days = 7
   extra_labels               = ["noble", "ci"]

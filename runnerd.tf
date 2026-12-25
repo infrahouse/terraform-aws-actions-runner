@@ -89,13 +89,6 @@ resource "terraform_data" "runnerd" {
 
   lifecycle {
     precondition {
-      condition     = var.ami_id != null
-      error_message = <<-EOT
-        enable_runnerd needs ami_id: a runnerd host boots its image by ID, the image with the slots built in (SEC-93),
-        never one the module looks up. Set ami_id.
-      EOT
-    }
-    precondition {
       condition     = length(local.runnerd_old_inputs_set) == 0
       error_message = <<-EOT
         runnerd has inputs that 8.0.x took and this version doesn't:

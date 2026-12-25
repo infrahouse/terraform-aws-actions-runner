@@ -96,9 +96,9 @@ locals {
   )
 }
 
-# A runnerd host boots ami_id, never an image the module looks up.
+# Canonical's newest image for ubuntu_codename, which both modes boot when ami_id is left out. It has no count on
+# ami_id: an image made in the same apply has an ID that the plan doesn't know yet.
 data "aws_ami" "ubuntu" {
-  count       = var.enable_runnerd ? 0 : 1
   most_recent = true
 
   filter {

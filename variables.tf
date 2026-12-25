@@ -11,9 +11,9 @@ variable "allowed_drain_time" {
 
 variable "ami_id" {
   description = <<-EOT
-    AMI id for EC2 instances. By default, latest Ubuntu var.ubuntu_codename.
-    Required with enable_runnerd: a runnerd host boots its image by ID (the image with the slots, SEC-93), never one
-    the module looks up.
+    AMI id for EC2 instances. By default, latest Ubuntu var.ubuntu_codename, with enable_runnerd too. A runnerd host
+    on that image makes its own slots, which needs the puppet-code release with SEC-94's part 3d: until then, give a
+    runnerd pool an image with the slots built in.
   EOT
   type        = string
   default     = null

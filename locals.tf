@@ -19,7 +19,7 @@ locals {
     "ubuntu/images/hvm-ssd-gp3/ubuntu-${var.ubuntu_codename}-*"
   )
 
-  ami_id             = var.ami_id == null ? one(data.aws_ami.ubuntu[*].id) : var.ami_id
+  ami_id             = var.ami_id == null ? data.aws_ami.ubuntu.id : var.ami_id
   instance_memory_gb = ceil(data.aws_ec2_instance_type.this.memory_size / 1024.0)
   # Extra space on root volume for OS, packages, and swap beyond what hibernation needs for RAM
   hibernation_volume_overhead_gb = 10

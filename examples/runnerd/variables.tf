@@ -26,8 +26,13 @@ variable "alarm_emails" {
 }
 
 variable "ami_id" {
-  description = "ID of the runnerd host's image, with the slots built in (SEC-93)."
+  description = <<-EOT
+    ID of the image the hosts boot. Leave it out for Canonical's newest Ubuntu 24.04: a host then installs Multipass
+    and runnerd and makes its own slots, which needs the puppet-code release with SEC-94's part 3d. Until that
+    release, set it to an image that has Multipass, runnerd and the slots built in.
+  EOT
   type        = string
+  default     = null
 }
 
 variable "github_app_kms_key_arn" {
