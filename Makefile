@@ -97,8 +97,9 @@ test-clean:  ## Run a test and destroy resources
 		-k $(TEST_SELECTOR) \
 		tests/test_module.py tests/test_upgrade_mode_off.py 2>&1 | tee pytest-$(shell date +%Y%m%d-%H%M%S)-output.log
 
-# The image test_runnerd_mode's hosts boot, until SEC-93 publishes one: see tests/runnerd_image/__init__.py. By hand
-# only: neither the tests nor CI make it. COPY_FROM=<region> copies that region's image instead of building one.
+# The image test_runnerd_mode's hosts boot, until a host makes its own slots (SEC-95, slice 5): see
+# tests/runnerd_image/__init__.py. By hand only: neither the tests nor CI make it. COPY_FROM=<region> copies that
+# region's image instead of building one.
 REGION ?= $(TEST_REGION)
 COPY_FROM ?=
 
