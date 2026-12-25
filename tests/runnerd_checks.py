@@ -285,7 +285,9 @@ class RunnerdPoolChecks:
             self.HOSTS_BELOW_SIZE_MINUTES,
             self.HOSTS_BELOW_SIZE_MINUTES,
         ), below
-        assert below["TreatMissingData"] == "breaching", below
+        # A new group has no datapoint for the minutes before it was there. Counted as breaching, they would fire the
+        # alarm at its first real one: twenty real minutes count, and only those.
+        assert below["TreatMissingData"] == "notBreaching", below
         assert topic_arn in below["AlarmActions"], below
         assert self.group["DesiredCapacity"] == hosts, self.group
 
@@ -331,6 +333,32 @@ class RunnerdPoolChecks:
         assert volume["VolumeType"] == "gp3", volume
         assert volume["Size"] == root_volume_gb, volume
         assert volume["Encrypted"] is True, volume
+
+    def assert_hosts_below_size_never_fired(self) -> None:
+        """
+        Fail if the alarm on hosts below the group's size has fired since it was created, even for a moment: a pool
+        whose first host starts in its time, and whose replacement launches before the old host ends, is never short of
+        a host for twenty minutes.
+
+        :raises AssertionError: If it fired, or if CloudWatch hasn't evaluated it, which would prove nothing.
+        """
+        name = self.HOSTS_BELOW_SIZE_ALARM.format(asg_name=self._asg_name)
+        changes = [
+            (
+                item["Timestamp"],
+                json.loads(item["HistoryData"])["newState"]["stateValue"],
+                item["HistorySummary"],
+            )
+            for page in self._cloudwatch.get_paginator(
+                "describe_alarm_history"
+            ).paginate(AlarmName=name, HistoryItemType="StateUpdate")
+            for item in page["AlarmHistoryItems"]
+        ]
+        LOG.info("Alarm %s's changes of state: %s", name, changes)
+        fired = [change for change in changes if change[1] == "ALARM"]
+        assert not fired, f"{name} fired: {fired}"
+        state = self._metric_alarm(name)["StateValue"]
+        assert state == "OK", f"{name} is {state}, not OK"
 
     def assert_launch_hook(self) -> None:
         """

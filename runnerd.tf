@@ -598,7 +598,8 @@ resource "aws_cloudwatch_metric_alarm" "runnerd_no_listening_runner" {
 }
 
 # Fewer hosts in service than the group's size for twenty minutes: Spot had no capacity, or hosts fail their checks.
-# Twenty, because a new pool's first host isn't late before that: it builds the slot image first (locals.tf).
+# Twenty, because a new pool's first host isn't late before that: it builds the slot image first (locals.tf). They are
+# twenty minutes with a datapoint: see treat_missing_data.
 resource "aws_cloudwatch_metric_alarm" "runnerd_hosts_below_size" {
   count = var.enable_runnerd ? 1 : 0
 
@@ -611,8 +612,11 @@ resource "aws_cloudwatch_metric_alarm" "runnerd_hosts_below_size" {
   threshold           = 1
   evaluation_periods  = local.runnerd_hosts_below_size_minutes
   datapoints_to_alarm = local.runnerd_hosts_below_size_minutes
-  treat_missing_data  = "breaching"
-  alarm_actions       = local.all_alarm_topic_arns
+  # A new group has no datapoints for the minutes before it was there. As breaching, nineteen of them and the first
+  # real one, with no host in service yet, would fire the alarm within minutes of every pool's creation. A group whose
+  # metrics stop doesn't fire it either: a pool whose runners are gone fires the alarm above.
+  treat_missing_data = "notBreaching"
+  alarm_actions      = local.all_alarm_topic_arns
 
   metric_query {
     id          = "e1"

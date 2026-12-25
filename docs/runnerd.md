@@ -394,7 +394,9 @@ Both go to the pool's SNS topic, like the mode-off alarms (`alarm_emails`, `alar
   from outside the host. No data counts as no runner.
 - **`RunnerdHostsBelowSize-<group>`**: fewer hosts in service than the group's size for twenty minutes: Spot had no
   capacity, or hosts fail their checks. Twenty, because a new pool's first host builds the slot image before it is in
-  service, about 12 minutes after its launch ([The times of a start](#the-times-of-a-start)).
+  service, about 12 minutes after its launch ([The times of a start](#the-times-of-a-start)). Only minutes with data
+  count: a new group has none for the time before it was there, which must not fire the alarm. When a pool's runners
+  are gone, `RunnerdNoListeningRunner` fires, with or without data.
 
 A new pool has no listening runner for those 12 minutes, so `RunnerdNoListeningRunner` fires once when the pool is
 created, and again when a pool of one host loses that host after its image expired.

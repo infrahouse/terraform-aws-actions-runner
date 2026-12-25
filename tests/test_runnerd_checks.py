@@ -4,6 +4,7 @@ runners, its reading of the drain's journal and its tries of the slot image buck
 refuse.
 """
 
+import json
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Iterable, Iterator, List, Optional, Tuple
@@ -478,6 +479,92 @@ def test_a_group_that_launched_no_host_lost_none() -> None:
     """With no host in the group's activities, EC2 isn't asked."""
     with SpotGroup([], {}).checks() as checks:
         assert checks.spot_reclaim() is None
+
+
+class AlarmHistory:
+    """
+    The alarm on hosts below a group's size, as CloudWatch would report it to the pool's checks.
+
+    :param states: Each state the alarm went to, in order. It is in the last one, or in ``INSUFFICIENT_DATA``.
+    """
+
+    ALARM = "RunnerdHostsBelowSize-group"
+
+    def __init__(self, *states: str) -> None:
+        self._states = states
+
+    def check(self) -> None:
+        """
+        Run the pool's check of the alarm.
+
+        :raises AssertionError: As the check does.
+        """
+        checks = RunnerdPoolChecks(
+            boto3.Session("access-key", "secret-key", region_name=REGION),
+            REGION,
+            "group",
+        )
+        with Stubber(checks._cloudwatch) as cloudwatch:
+            cloudwatch.add_response(
+                "describe_alarm_history",
+                {
+                    "AlarmHistoryItems": [
+                        {
+                            "AlarmName": self.ALARM,
+                            "Timestamp": START + timedelta(minutes=minute),
+                            "HistoryItemType": "StateUpdate",
+                            "HistorySummary": f"Alarm updated to {state}",
+                            "HistoryData": json.dumps(
+                                {"newState": {"stateValue": state}}
+                            ),
+                        }
+                        for minute, state in enumerate(self._states)
+                    ]
+                },
+                {"AlarmName": self.ALARM, "HistoryItemType": "StateUpdate"},
+            )
+            cloudwatch.add_response(
+                "describe_alarms",
+                {
+                    "MetricAlarms": [
+                        {
+                            "AlarmName": self.ALARM,
+                            "StateValue": (self._states or ["INSUFFICIENT_DATA"])[-1],
+                        }
+                    ]
+                },
+                {"AlarmNames": [self.ALARM], "AlarmTypes": ["MetricAlarm"]},
+            )
+            checks.assert_hosts_below_size_never_fired()
+
+
+def test_an_alarm_that_never_fired() -> None:
+    """The first datapoint takes the new alarm to OK, and it stays there."""
+    AlarmHistory("OK").check()
+
+
+@pytest.mark.parametrize(
+    "states, error",
+    [
+        # What the alarm did on a new group while it counted missing data as breaching: it fired, and recovered.
+        (("ALARM", "OK"), "fired"),
+        (("OK", "ALARM"), "fired"),
+        # CloudWatch never evaluated it.
+        ((), "is INSUFFICIENT_DATA, not OK"),
+    ],
+    ids=["fired-at-the-start", "fired-later", "never-evaluated"],
+)
+def test_an_alarm_that_fired_or_said_nothing(
+    states: Tuple[str, ...], error: str
+) -> None:
+    """
+    An alarm that is OK now and fired before fails the check, and so does one without a state.
+
+    :param states: Each state the alarm went to, in order.
+    :param error: What the check says.
+    """
+    with pytest.raises(AssertionError, match=error):
+        AlarmHistory(*states).check()
 
 
 class PolicyS3:

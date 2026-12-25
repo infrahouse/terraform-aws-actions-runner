@@ -365,7 +365,8 @@ def test_runnerd_mode(
     e. A Puppet run during the job leaves runnerd as it was.
     f. The group gets a new image ID while the job runs: it launches a host from it, and the old one stays in
        service until the new one is.
-    g. All that time, GitHub lists a listening runner of the pool.
+    g. All that time, GitHub lists a listening runner of the pool. And from the group's creation on, the alarm on
+       hosts below its size has not fired: not while the first host started, nor during the replacement.
     h. The old host drains: the job finishes there, and then the host ends.
     i. The two hosts, of one image, leave each other's runners alone.
     j. After the destroy, no runner of the pool is left.
@@ -630,6 +631,7 @@ def test_runnerd_mode(
                     watch.stop()
 
                 watch.assert_always_listening(job_runner)
+                checks.assert_hosts_below_size_never_fired()
                 LOG.info(
                     "11g: a runner listened in every one of GitHub's %d answers; the longest time between two was "
                     "%.1f s",
