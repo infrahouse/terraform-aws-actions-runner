@@ -75,7 +75,8 @@ New inputs, all optional: `runnerd.runner_packages`, `runnerd.runner_apt_reposit
   plan shows that the Auto Scaling group must be replaced. Its name stays, so Terraform destroys the group first: its
   hosts end, and until the new group's first host is ready, the pool has no runner. In 8.0.x, Terraform also deletes
   the hook `drain` before the group, so jobs that still run on those hosts are lost. Let them finish before you apply.
-- **The bucket is created**, with its policy and its lifecycle rules, before the launch template names it.
+- **The bucket is created**, and its policy attached, before the launch template names it. Its lifecycle rules are
+  created in the same apply, in no fixed order with the launch template.
 - **The host's role gets its grants on the bucket.** Its policy is replaced: a new one is attached, and the old one
   deleted.
 - **The root volume becomes what the module works out**, and the hosts' facts gain the slots' disk, the bucket and

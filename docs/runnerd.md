@@ -238,8 +238,11 @@ statements, which refuse requests without TLS and uploads encrypted with a KMS k
 - **A lock is written only on a condition.** `s3:PutObject` on `locks/*` is denied when both `If-None-Match` and
   `If-Match` are missing: a host takes a free lock with the first, and renews its own or takes over a dead holder's
   with the second.
-- **A lock is deleted only on a condition.** `s3:DeleteObject` on `locks/*` is denied without `If-Match`: only its
-  holder releases it.
+- **A lock is deleted only on a condition.** `s3:DeleteObject` on `locks/*` is denied without `If-Match`, with which S3
+  deletes the lock only if the condition holds, such as that its ETag is still the one the host has read.
+
+The policy asks for a condition on a lock, and no more. It doesn't know who holds the lock: a request whose condition
+holds passes, whoever sends it. That a host renews and releases only its own lock is up to the hosts' lock protocol.
 
 **Its lifecycle rules** delete an image after 7 days, a lock after 1 day, and the parts of an unfinished multipart
 upload after 1 day. An image's name covers what was asked for, not the versions the packages had on the day of the

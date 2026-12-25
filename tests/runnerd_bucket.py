@@ -98,7 +98,8 @@ class SlotImageBucket:
         - An image is written once: only with ``If-None-Match``, by a plain upload or a multipart one, and never
           again. A copy and a write with ``If-Match`` are refused: neither is a first write.
         - A lock is written and deleted only on a condition: ``If-None-Match`` to take it, ``If-Match`` to renew and
-          to delete it. ``DeleteObjects``, by which Terraform empties a bucket, is refused too.
+          to delete it. ``DeleteObjects``, by which Terraform empties a bucket, is refused too. Who holds the lock is
+          not the policy's to know: a request with the lock's current ETag passes, whoever sends it.
 
         The objects it writes are deleted again, but for the images, which the policy lets nobody replace: the
         lifecycle rule expires them, or the destroy takes them.

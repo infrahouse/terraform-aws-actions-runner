@@ -105,7 +105,8 @@ data "aws_iam_policy_document" "runnerd_bucket" {
     }
   }
 
-  # A lock is deleted only by its holder: with If-Match on the version it wrote last.
+  # A lock is deleted only on a condition, If-Match. Whose lock it is, the policy can't tell: a request whose condition
+  # holds passes, whoever sends it. That only its holder deletes it is up to the hosts' lock protocol.
   statement {
     sid       = "LocksAreDeletedOnACondition"
     effect    = "Deny"
