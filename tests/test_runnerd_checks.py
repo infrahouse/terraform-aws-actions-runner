@@ -1,21 +1,24 @@
 """
-The runnerd test's own judgement, without AWS or GitHub (SEC-95, slice 2): what its watch of the listening runners and
-its reading of the drain's journal let through, and what they refuse.
+The runnerd test's own judgement, without AWS or GitHub (SEC-95, slices 2 and 4): what its watch of the listening
+runners, its reading of the drain's journal and its tries of the slot image bucket's policy let through, and what they
+refuse.
 """
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Iterator, List, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 from unittest import mock
 
 import boto3
 import pytest
 from botocore.awsrequest import AWSRequest, AWSResponse
+from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 from requests.exceptions import ConnectionError as RequestsConnectionError
 
 from tests.conftest import _simulate, assert_lambda_roles_sign_only
 from tests.registration_delivery import PoolRegistrationChecks
+from tests.runnerd_bucket import SlotImageBucket
 from tests.runnerd_checks import RunnerdPoolChecks
 from tests.runnerd_host import RunnerdHost
 from tests.runnerd_job import ListeningAnswer, ListeningWatch
@@ -475,3 +478,328 @@ def test_a_group_that_launched_no_host_lost_none() -> None:
     """With no host in the group's activities, EC2 isn't asked."""
     with SpotGroup([], {}).checks() as checks:
         assert checks.spot_reclaim() is None
+
+
+class PolicyS3:
+    """
+    An S3 with one bucket, in memory, as the slot image bucket's checks call it. It keeps the conditions of a write and
+    of a delete, as S3 does, and enforces the statements of the bucket's policy that it is told to.
+
+    :param enforced: The policy's statements that it enforces, of ``STATEMENTS``.
+    :param rules: The bucket's lifecycle rules, as ``GetBucketLifecycleConfiguration`` reports them.
+    """
+
+    IMAGES_WRITTEN_ONCE = "images are written once"
+    LOCKS_WRITTEN_ON_A_CONDITION = "locks are written on a condition"
+    LOCKS_DELETED_ON_A_CONDITION = "locks are deleted on a condition"
+    STATEMENTS = (
+        IMAGES_WRITTEN_ONCE,
+        LOCKS_WRITTEN_ON_A_CONDITION,
+        LOCKS_DELETED_ON_A_CONDITION,
+    )
+    #: The module's lifecycle rules, as S3 reports them.
+    RULES = (
+        {
+            "ID": "slot-images",
+            "Status": "Enabled",
+            "Filter": {"Prefix": "images/"},
+            "Expiration": {"Days": 7},
+        },
+        {
+            "ID": "locks",
+            "Status": "Enabled",
+            "Filter": {"Prefix": "locks/"},
+            "Expiration": {"Days": 1},
+        },
+        {
+            "ID": "unfinished-uploads",
+            "Status": "Enabled",
+            "Filter": {"Prefix": ""},
+            "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1},
+        },
+    )
+
+    def __init__(
+        self, enforced: Iterable[str] = STATEMENTS, rules: Iterable[Dict] = RULES
+    ):
+        self._enforced = set(enforced)
+        self._rules = [dict(rule) for rule in rules]
+        self._etags: Dict[str, str] = {}
+        self._uploads: Dict[str, str] = {}
+        self._writes = 0
+
+    # --- Public properties ---
+
+    @property
+    def keys(self) -> List[str]:
+        """
+        :return: The bucket's objects.
+        """
+        return sorted(self._etags)
+
+    @property
+    def open_uploads(self) -> List[str]:
+        """
+        :return: The keys of the multipart uploads that were neither completed nor aborted.
+        """
+        return sorted(self._uploads.values())
+
+    # --- Public methods: the S3 client's ---
+
+    def abort_multipart_upload(self, Bucket: str, Key: str, UploadId: str) -> Dict:
+        del self._uploads[UploadId]
+        return {}
+
+    def complete_multipart_upload(
+        self,
+        Bucket: str,
+        Key: str,
+        UploadId: str,
+        MultipartUpload: Dict,
+        IfNoneMatch: Optional[str] = None,
+    ) -> Dict:
+        assert self._uploads[UploadId] == Key and MultipartUpload["Parts"]
+        etag = self._write("CompleteMultipartUpload", Key, IfNoneMatch, None)
+        del self._uploads[UploadId]
+        return {"ETag": etag}
+
+    def copy_object(self, Bucket: str, Key: str, CopySource: Dict) -> Dict:
+        assert CopySource["Key"] in self._etags
+        return {
+            "CopyObjectResult": {"ETag": self._write("CopyObject", Key, None, None)}
+        }
+
+    def create_multipart_upload(self, Bucket: str, Key: str) -> Dict:
+        # No object yet: the policy's statements are for the requests that make one.
+        upload_id = f"upload-{len(self._uploads) + self._writes}"
+        self._uploads[upload_id] = Key
+        return {"UploadId": upload_id}
+
+    def delete_object(
+        self, Bucket: str, Key: str, IfMatch: Optional[str] = None
+    ) -> Dict:
+        if (
+            Key.startswith("locks/")
+            and self.LOCKS_DELETED_ON_A_CONDITION in self._enforced
+            and IfMatch is None
+        ):
+            raise self._error("DeleteObject", "AccessDenied")
+        if IfMatch is not None:
+            self._match("DeleteObject", Key, IfMatch)
+        self._etags.pop(Key, None)
+        return {}
+
+    def delete_objects(self, Bucket: str, Delete: Dict) -> Dict:
+        errors = []
+        for item in Delete["Objects"]:
+            try:
+                self.delete_object(Bucket, item["Key"])
+            except ClientError as error:
+                errors.append(
+                    {"Key": item["Key"], "Code": error.response["Error"]["Code"]}
+                )
+        return {"Errors": errors} if errors else {}
+
+    def get_bucket_lifecycle_configuration(self, Bucket: str) -> Dict:
+        return {"Rules": self._rules}
+
+    def head_object(self, Bucket: str, Key: str) -> Dict:
+        if Key not in self._etags:
+            raise self._error("HeadObject", "404")
+        return {"ETag": self._etags[Key]}
+
+    def list_objects_v2(self, Bucket: str) -> Dict:
+        return {"Contents": [{"Key": key} for key in self.keys]}
+
+    def put_object(
+        self,
+        Bucket: str,
+        Key: str,
+        Body: bytes,
+        IfNoneMatch: Optional[str] = None,
+        IfMatch: Optional[str] = None,
+    ) -> Dict:
+        return {"ETag": self._write("PutObject", Key, IfNoneMatch, IfMatch)}
+
+    def upload_part(
+        self, Bucket: str, Key: str, UploadId: str, PartNumber: int, Body: bytes
+    ) -> Dict:
+        assert self._uploads[UploadId] == Key
+        return {"ETag": f'"part-{PartNumber}"'}
+
+    # --- Private methods ---
+
+    @staticmethod
+    def _error(operation: str, code: str) -> ClientError:
+        """
+        :param operation: The request.
+        :param code: S3's error code for it.
+        :return: The error a client raises for that answer.
+        """
+        return ClientError({"Error": {"Code": code, "Message": code}}, operation)
+
+    def _match(self, operation: str, key: str, etag: str) -> None:
+        """
+        :param operation: A request with ``If-Match``.
+        :param key: Its object.
+        :param etag: The ETag it names.
+        :raises ClientError: As S3 answers when the object isn't there, or is another version.
+        """
+        if key not in self._etags:
+            raise self._error(operation, "NoSuchKey")
+        if self._etags[key] != etag:
+            raise self._error(operation, "PreconditionFailed")
+
+    def _write(
+        self,
+        operation: str,
+        key: str,
+        if_none_match: Optional[str],
+        if_match: Optional[str],
+    ) -> str:
+        """
+        A request that makes an object: the policy first, then the request's own condition.
+
+        :param operation: The request.
+        :param key: Its object.
+        :param if_none_match: Its ``If-None-Match``.
+        :param if_match: Its ``If-Match``.
+        :return: The new object's ETag, which no other write had.
+        :raises ClientError: As S3 answers a write that the policy or the condition refuses.
+        """
+        if (
+            key.startswith("images/")
+            and self.IMAGES_WRITTEN_ONCE in self._enforced
+            and if_none_match is None
+        ):
+            raise self._error(operation, "AccessDenied")
+        if (
+            key.startswith("locks/")
+            and self.LOCKS_WRITTEN_ON_A_CONDITION in self._enforced
+            and if_none_match is None
+            and if_match is None
+        ):
+            raise self._error(operation, "AccessDenied")
+        if if_none_match is not None and key in self._etags:
+            raise self._error(operation, "PreconditionFailed")
+        if if_match is not None:
+            self._match(operation, key, if_match)
+        self._writes += 1
+        self._etags[key] = f'"write-{self._writes}"'
+        return self._etags[key]
+
+
+def test_the_buckets_policy_as_the_module_writes_it() -> None:
+    """
+    Every try gets the answer it should, the images stay, the lock is released, and no upload is left open. Then an
+    image and a lock can be left for the destroy.
+    """
+    s3 = PolicyS3()
+    bucket = SlotImageBucket(s3, "runnerd-slot-images-test")
+    bucket.assert_policy()
+    assert [key.split("/")[0] for key in s3.keys] == ["images", "images"], s3.keys
+    assert not s3.open_uploads
+
+    left = bucket.leave_an_image_and_a_lock()
+    assert [key.split("/")[0] for key in left] == ["images", "locks"]
+    assert set(left) <= set(s3.keys)
+
+
+@pytest.mark.parametrize(
+    "missing, gets_through",
+    [
+        (
+            PolicyS3.IMAGES_WRITTEN_ONCE,
+            [
+                "a plain write of an image: ok, expected AccessDenied",
+                "a write of an image with If-Match: ok, expected AccessDenied",
+                "a copy to a new image: ok, expected AccessDenied",
+                "completed without a condition: ok, expected AccessDenied",
+            ],
+        ),
+        (
+            PolicyS3.LOCKS_WRITTEN_ON_A_CONDITION,
+            [
+                "a plain write of a lock: ok, expected AccessDenied",
+                "a plain overwrite of a lock: ok, expected AccessDenied",
+            ],
+        ),
+        (
+            PolicyS3.LOCKS_DELETED_ON_A_CONDITION,
+            [
+                "a plain delete of a lock: ok, expected AccessDenied",
+                "a delete of a lock by DeleteObjects: ok, expected AccessDenied",
+            ],
+        ),
+    ],
+)
+def test_a_policy_without_one_of_its_statements(
+    missing: str, gets_through: List[str]
+) -> None:
+    """A bucket whose policy lacks a statement fails the check, which names each try that got through."""
+    s3 = PolicyS3(
+        enforced=[
+            statement for statement in PolicyS3.STATEMENTS if statement != missing
+        ]
+    )
+    with pytest.raises(AssertionError) as failure:
+        SlotImageBucket(s3, "runnerd-slot-images-test").assert_policy()
+    for said in gets_through:
+        assert said in str(failure.value), str(failure.value)
+
+
+def test_a_bucket_without_a_policy() -> None:
+    """With no policy at all, every refusal is missing, and the check doesn't stop at the first."""
+    with pytest.raises(AssertionError) as failure:
+        SlotImageBucket(
+            PolicyS3(enforced=[]), "runnerd-slot-images-test"
+        ).assert_policy()
+    for said in (
+        "a plain write of an image: ok",
+        "a plain write of a lock: ok",
+        "a plain delete of a lock: ok",
+    ):
+        assert said in str(failure.value), str(failure.value)
+
+
+def test_the_buckets_lifecycle_rules() -> None:
+    """The module's three rules, and no other."""
+    SlotImageBucket(PolicyS3(), "runnerd-slot-images-test").assert_lifecycle()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        # Images that stay a month.
+        {"slot-images": {"Expiration": {"Days": 30}}},
+        # A rule for the whole bucket in place of the locks'.
+        {"locks": {"Filter": {"Prefix": ""}}},
+        {"unfinished-uploads": {"Status": "Disabled"}},
+        {"unfinished-uploads": None},
+        {"another": {"Filter": {"Prefix": "images/"}, "Expiration": {"Days": 1}}},
+    ],
+    ids=[
+        "images-kept-longer",
+        "locks-rule-for-everything",
+        "a-rule-disabled",
+        "a-rule-missing",
+        "a-rule-too-many",
+    ],
+)
+def test_other_lifecycle_rules(change: Dict[str, Optional[Dict]]) -> None:
+    """A rule that differs, is disabled or missing, or one too many, fails the check."""
+    rules = {rule["ID"]: dict(rule) for rule in PolicyS3.RULES}
+    for rule_id, changed in change.items():
+        if changed is None:
+            del rules[rule_id]
+        else:
+            rules[rule_id] = {
+                "ID": rule_id,
+                "Status": "Enabled",
+                **rules.get(rule_id, {}),
+                **changed,
+            }
+    with pytest.raises(AssertionError):
+        SlotImageBucket(
+            PolicyS3(rules=rules.values()), "runnerd-slot-images-test"
+        ).assert_lifecycle()

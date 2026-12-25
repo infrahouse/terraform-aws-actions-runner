@@ -43,6 +43,7 @@ from tests.conftest import (
     RECORD_METRIC_ERROR_RATE_PERIOD,
 )
 from tests.registration_delivery import PoolRegistrationChecks
+from tests.runnerd_bucket import SlotImageBucket
 from tests.runnerd_checks import RunnerdInputs, RunnerdPoolChecks
 from tests.runnerd_host import RunnerdHost
 from tests.runnerd_image import RunnerdTestImage
@@ -348,15 +349,17 @@ def test_runnerd_mode(
     aws_provider_version,
 ):
     """
-    SEC-95, slice 2: a runnerd host takes jobs, and the group replaces it without a gap and without losing one.
+    SEC-95, slices 2 and 4: a runnerd host takes jobs, and the group replaces it without a gap and without losing one.
+    The pool is the one the module works out for 3 runners of 2 vCPUs, 4 GiB and 30 GB: one host, with 125 GB.
 
-    The host boots the test's own image (tests/runnerd_image), with three built slots. In order, and under these
-    letters in the log:
+    The host boots the test's own image (tests/runnerd_image), with three built slots, through ``ami_id``: no host
+    makes its slots from the bucket's image yet (slice 5). In order, and under these letters in the log:
 
     a. The launch hook holds the host, and once it is in service, every slot has a runner that listens.
-    b. What Terraform and Auto Scaling made: Spot from the group's mixed instances policy, nested virtualization,
-       IMDS, the root volume, no inbound rule, nothing of a mode-off pool, the hooks, no warmup, the alarms, the user
-       data with SEC-94's facts, and the host's role.
+    b. What Terraform and Auto Scaling made: the group's size and the ``runnerd_pool`` output, Spot from the group's
+       mixed instances policy, nested virtualization, IMDS, the root volume and its size, no inbound rule, nothing of a
+       mode-off pool, the hooks, no warmup, the alarms, the user data with SEC-94's facts, the host's role, and the
+       slot image bucket: its lifecycle, no public access, and its policy, tried as the test's own role.
     c. The host converged as SEC-94's Puppet role should make it, and no GitHub token is anywhere on it.
     d. A job runs in a slot.
     e. A Puppet run during the job leaves runnerd as it was.
@@ -366,9 +369,34 @@ def test_runnerd_mode(
     h. The old host drains: the job finishes there, and then the host ends.
     i. The two hosts, of one image, leave each other's runners alone.
     j. After the destroy, no runner of the pool is left.
+    k. The destroy took the bucket, with an image and a lock that the test left in it.
     """
     assert github_token, "Set GitHub token value with --github-token CLI argument."
     slots = 3
+    # What the module must work out for the fixture's runners (test_data/runnerd).
+    pool = {
+        "hosts": 1,
+        "runners_per_host": slots,
+        "runners": slots,
+        "root_volume_size": 125,
+    }
+    # What a job finds in its VM. Here it reaches the host's facts only: the test's image has its slots built in.
+    contents = {
+        "packages": ["golang", "infrahouse-toolkit"],
+        "apt_repositories": [
+            {
+                "name": "infrahouse-release",
+                "url": "https://release-noble.infrahouse.com/",
+                "suite": "noble",
+                "components": ["main"],
+                "key_url": "https://release-noble.infrahouse.com/DEB-GPG-KEY-release-noble.infrahouse.com",
+                "key_fingerprint": "F251F649638B680236DCF9BB8FF1CE88CA0D5F6D",
+            }
+        ],
+        "prepull_images": ["postgres:18"],
+    }
+    s3_client = boto3_session.client("s3", region_name=aws_region)
+    bucket: Optional[SlotImageBucket] = None
     ec2_client = boto3_session.client("ec2", region_name=aws_region)
     # Up to six types: more Spot capacity for the group, each with nested virtualization and room for the slots.
     instance_types = NestedVirtualizationTypes(ec2_client).supported[:6]
@@ -415,6 +443,9 @@ def test_runnerd_mode(
         architecture           = "{platform.machine()}"
         python_version         = "{DEFAULT_PYTHON_VERSION}"
         job_label              = "{slot_job.branch}"
+        runner_packages         = {json.dumps(contents["packages"])}
+        runner_apt_repositories = {json.dumps(contents["apt_repositories"])}
+        runner_prepull_images   = {json.dumps(contents["prepull_images"])}
         """)
     if test_role_arn:
         tfvars += f'role_arn               = "{test_role_arn}"\n'
@@ -447,8 +478,11 @@ def test_runnerd_mode(
                     listening,
                 )
 
-                checks.assert_spot_from_group(old_id, instance_types, hosts=1)
-                checks.assert_host(old_id)
+                assert tf_output["runnerd_pool"]["value"] == pool, tf_output
+                checks.assert_spot_from_group(
+                    old_id, instance_types, hosts=pool["hosts"]
+                )
+                checks.assert_host(old_id, pool["root_volume_size"])
                 checks.assert_no_inbound_rule(old_id)
                 # The module's outputs for the two Lambdas are null in runnerd mode, and Terraform keeps no root
                 # output whose value is null: `terraform output -json` leaves them out. AWS has neither Lambda (below).
@@ -461,7 +495,9 @@ def test_runnerd_mode(
                 checks.assert_termination_hook()
                 checks.assert_no_warmup()
                 checks.assert_user_data_fits()
-                checks.assert_alarms(tf_output["alarm_topic_arn"]["value"], hosts=1)
+                checks.assert_alarms(
+                    tf_output["alarm_topic_arn"]["value"], hosts=pool["hosts"]
+                )
 
                 # The no-listening-runner alarm reads what record_metric counts on GitHub with the App's KMS-signed
                 # token. Its role signs and reads no secret, as in every kms pool.
@@ -497,14 +533,20 @@ def test_runnerd_mode(
                 LOG.info("The host's facts: %s", json.dumps(facts, indent=4))
                 runnerd_facts = facts["runnerd"]
                 assert set(runnerd_facts) == RunnerdPoolChecks.FACT_NAMES, runnerd_facts
+                bucket_name = runnerd_facts["slot_image_bucket"]
+                assert bucket_name.startswith(SlotImageBucket.NAME_PREFIX), bucket_name
                 assert runnerd_facts == {
                     "github_org_name": GITHUB_ORG_NAME,
                     "github_app_id": GH_APP_ID,
                     "github_app_kms_key_arn": github_app_kms_key_arn,
                     "labels": labels,
-                    "slots": slots,
+                    # A slot is a runner's VM: the host's runners, and a runner's size.
+                    "slots": pool["runners_per_host"],
                     "slot_vcpus": 2,
                     "slot_memory_gb": 4,
+                    "slot_disk_gb": 30,
+                    "slot_image_bucket": bucket_name,
+                    **contents,
                     "termination_hook_name": RunnerdPoolChecks.TERMINATION_HOOK_NAME,
                     "asg_name": asg_name,
                     "aws_region": aws_region,
@@ -514,8 +556,21 @@ def test_runnerd_mode(
                     github_app_kms_key_arn,
                     github_app_pem_secret_arn,
                     tf_output["registration_token_secret_prefix"]["value"],
+                    bucket_name,
                 )
-                LOG.info("11b: slice 1's checks passed, with both hooks")
+                bucket = SlotImageBucket(s3_client, bucket_name)
+                bucket.assert_lifecycle()
+                bucket.assert_private()
+                bucket.assert_policy()
+                # They stay until the destroy, which must take the bucket with them.
+                left_in_bucket = bucket.leave_an_image_and_a_lock()
+                LOG.info(
+                    "11b: slice 1's checks passed, with both hooks, and slice 4's: %s, and the bucket %s, which now "
+                    "holds %s",
+                    pool,
+                    bucket_name,
+                    left_in_bucket,
+                )
 
                 old_host.assert_converged(runnerd_facts)
                 for line in old_host.ready_log:
@@ -613,6 +668,10 @@ def test_runnerd_mode(
             left = [runner.name for runner in runners.snapshot()]
             assert not left, f"The destroyed pool left runners on GitHub: {left}"
             LOG.info("11j: GitHub lists no runner of the destroyed pool")
+            assert bucket is not None and not bucket.exists, "The bucket is still there"
+            LOG.info(
+                "11k: the destroy took the bucket, with the image and the lock in it"
+            )
     finally:
         # Each of these, whatever happened before it. The pool uses the second image until it is destroyed.
         try:
