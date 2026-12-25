@@ -5,30 +5,38 @@ one runner per instance. runnerd gives every job its own VM in one of the host's
 before each job, with Docker inside it. A job is root only in its VM, and can't reach the host, the host's role,
 the VPC or another slot ([SEC-91](https://linear.app/infrahouse/issue/SEC-91)).
 
+You say what a runner is and how many there are, and you pick the instance type. The module works out the hosts: how
+many, how many runners each has, and how large its disk is.
+
 The mode is off by default. With it off, the module creates what it always has: see
 [Upgrading to 8.0.0](upgrading.md#upgrading-to-800-hashicorpaws-633-or-later).
+
+!!! note "Until puppet-code makes the slots"
+    A host can boot an ordinary Ubuntu image, and the module gives it what it needs to make its slots: their number
+    and sizes, the bucket for their image, and the grants. The Puppet role `runnerd_host` doesn't make them yet: that
+    is part 3d of [SEC-94](https://linear.app/infrahouse/issue/SEC-94). Until puppet-code has it, a host needs an
+    image with Multipass, runnerd and the slots built in, as many as the pool's `runners_per_host`: set `ami_id` to
+    it.
 
 ## Quick start
 
 ```hcl
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "8.0.1" # runnerd mode needs 8.0.0 or later
+  version = "8.0.1" # these inputs need 9.0.0 or later
 
   environment     = "production"
   github_org_name = "your-org"
   subnet_ids      = ["subnet-0123456789abcdef0", "subnet-0fedcba9876543210"]
   alarm_emails    = ["oncall@example.com"]
 
-  enable_runnerd   = true
-  ami_id           = "ami-0123456789abcdef0" # the image with the slots built in
-  instance_type    = "m7i-flex.xlarge"
-  root_volume_size = 60
+  enable_runnerd = true
+  instance_type  = "m7i-flex.xlarge"
   runnerd = {
-    hosts                = 1
-    slots                = 3
-    slot_vcpus           = 2
-    slot_memory_gb       = 4
+    runners              = 6 # how many jobs can run at once
+    runner_vcpus         = 2
+    runner_memory_gb     = 4
+    runner_disk_gb       = 30
     extra_instance_types = ["m7i.xlarge", "c7i.2xlarge"]
   }
 
@@ -38,6 +46,9 @@ module "actions_runner" {
 }
 ```
 
+For these six runners the module works out two hosts with three runners each, and a root volume of 125 GB. The
+`runnerd_pool` output says so.
+
 [examples/runnerd](https://github.com/infrahouse/terraform-aws-actions-runner/tree/main/examples/runnerd) is a
 complete root module.
 
@@ -45,12 +56,14 @@ complete root module.
 
 | | Mode off | runnerd mode |
 |---|---|---|
-| Instances | One runner each | One runnerd host each, with `runnerd.slots` runners |
-| Group size | `asg_min_size` to `asg_max_size`, scaled on idle runners | `runnerd.hosts`, fixed; max twice that, for replacements |
+| Instances | One runner each | One runnerd host each, with as many runners as fit on it |
+| Group size | `asg_min_size` to `asg_max_size`, scaled on idle runners | Worked out, and fixed. Max twice that |
 | Capacity | On-Demand and a warm pool, or Spot above `on_demand_base_capacity` | Spot only, through the mixed instances policy |
+| Root volume | `root_volume_size` | Worked out from a host's runners and `runnerd.runner_disk_gb` |
 | Launch hooks | `registration`, for the registration Lambda, and `bootstrap` | `ready`, for the host: its runners listen |
 | Termination hook | `deregistration`, for the deregistration Lambda | `drain`, for the host |
 | Lambdas | Registration, deregistration, record_metric | record_metric, for the no-listening-runner alarm |
+| S3 bucket | None of the pool's own | One, through which the hosts share the image of their slots |
 | Key pair | Generated, or `keypair_name` | None |
 | Security group | SSH from the VPC, ICMP from anywhere, all outbound | All outbound, no inbound |
 | Instance metadata | IMDSv2, the image's hop limit | IMDSv2, hop limit 1 |
@@ -59,42 +72,116 @@ complete root module.
 ## Inputs
 
 - **`enable_runnerd`**: the switch, `false` by default.
-- **`runnerd`**: the hosts.
-    - `hosts` (default 1): how many hosts the group keeps in service.
-    - `slots` (default 3), `slot_vcpus` (default 2), `slot_memory_gb` (default 4): how many slots a host runs, and each
-      slot's vCPUs and memory in GiB. The image must have that many slots built in.
+- **`runnerd`**: the runners.
+    - `runners` (default 3): how many jobs can run at once. Every host gets the same number of runners, so the pool
+      can have a few more than this, never fewer.
+    - `runner_vcpus` (default 2), `runner_memory_gb` (default 4), `runner_disk_gb` (default 30): the VM a job runs in:
+      its vCPUs, its memory in GiB and its disk in GB. Whole numbers, 1 or more.
+    - `runner_packages`, `runner_apt_repositories`, `runner_prepull_images` (default none):
+      [what a job finds in its VM](#what-a-job-finds-in-its-vm).
     - `extra_instance_types` (default none): more instance types for the group's Spot requests.
-- **`ami_id`**: required. The host boots the image by its ID, never one the module looks up. The image has Multipass,
-  runnerd, its firewall rules and the built slots: [SEC-93](https://linear.app/infrahouse/issue/SEC-93) has its
-  contract.
-- **`instance_type`**: the first of the group's instance types.
+- **`instance_type`**: the first of the group's instance types. You choose it: see
+  [Instance types](#instance-types).
+- **`ami_id`**: optional. Without it, a host boots Canonical's newest image for `ubuntu_codename`, by the lookup a
+  mode-off pool uses.
 - **`github_app_kms_key_arn`** and **`github_app_id`**: required, and no other GitHub credential. The host signs the
   App's JWT in KMS and gets an installation token with it; its role reads no secret.
-- **`root_volume_size`**: at least the image's root volume. SEC-91's image was 60 GB.
 
-The plan refuses, with the input's name, anything else that only a pool with the mode off reads, when it is set to
-anything but its default: `asg_min_size`, `asg_max_size`, `on_demand_base_capacity`, `warm_pool_min_size`,
-`warm_pool_max_size`, `idle_runners_target_count`, `autoscaling_step`, `autoscaling_scaleout_evaluation_period`,
-`keypair_name`, `lambda_subnet_ids` and `allowed_drain_time`. It refuses `extra_policies` and
+There is no input for the hosts, for the runners of a host, or for a host's disk: the module
+[works them out](#the-hosts-the-module-works-out).
+
+The plan refuses, with the input's name, what only a pool with the mode off reads, when it is set to anything but its
+default: `asg_min_size`, `asg_max_size`, `on_demand_base_capacity`, `warm_pool_min_size`, `warm_pool_max_size`,
+`idle_runners_target_count`, `autoscaling_step`, `autoscaling_scaleout_evaluation_period`, `keypair_name`,
+`lambda_subnet_ids`, `allowed_drain_time` and `root_volume_size`. It refuses `extra_policies` and
 `extra_instance_profile_permissions` (see [The host's role](#the-hosts-role)), and an `extra_repos` entry with
-`authFrom`, whose credentials cloud-init would read from a secret.
+`authFrom`, whose credentials cloud-init would read from a secret. It refuses `hosts`, `slots`, `slot_vcpus` and
+`slot_memory_gb` in `runnerd`, which 8.0.x took: see [Upgrading to 9.0.0](upgrading.md#upgrading-to-900-runnerd-pools).
 
 The inputs both modes read keep their meaning: `environment`, `subnet_ids`, `extra_labels`,
-`max_instance_lifetime_days`, `root_volume_size`, the `puppet_*` inputs, `packages`, `extra_files`, `extra_repos`,
-`post_runcmd`, `alarm_emails`, `alarm_topic_arns`, `tags`, and `python_version`, `architecture`,
-`cloudwatch_log_group_retention` and `error_rate_threshold` for record_metric. `ubuntu_codename` goes to cloud-init
-only: no image is looked up. `gzip_userdata` changes nothing: a host's user data is always compressed, because it
-carries the script of [the launch hook](#the-launch-hook) and would be over EC2's 16 KB.
+`max_instance_lifetime_days`, the `puppet_*` inputs, `packages`, `extra_files`, `extra_repos`, `post_runcmd`,
+`alarm_emails`, `alarm_topic_arns`, `tags`, and `python_version`, `architecture`, `cloudwatch_log_group_retention` and
+`error_rate_threshold` for record_metric. `ubuntu_codename` goes to cloud-init, and picks the image when `ami_id` is
+left out. `gzip_userdata` changes nothing: a host's user data is always compressed, because it carries the script of
+[the launch hook](#the-launch-hook) and would be over EC2's 16 KB.
+
+### What a job finds in its VM
+
+A job's VM has what runnerd's `base.yaml` sets up: Ubuntu, Docker and the runner. The pool adds to that:
+
+```hcl
+runnerd = {
+  runner_packages = ["golang", "packer", "skeema"]
+  runner_apt_repositories = [
+    {
+      name            = "example"
+      url             = "https://apt.example.com/ubuntu/"
+      suite           = "noble"
+      components      = ["main"]
+      key_url         = "https://apt.example.com/key.gpg"
+      key_fingerprint = "0123456789ABCDEF0123456789ABCDEF01234567"
+    },
+  ]
+  runner_prepull_images = ["postgres:18"]
+}
+```
+
+- **`runner_packages`**: Debian package names, from Ubuntu's archive or one of `runner_apt_repositories`.
+- **`runner_apt_repositories`**: each with all six keys. `key_fingerprint` is the full fingerprint of the key that
+  signs the repository, 40 hex digits or 64, without spaces. In the VM, that key is trusted for that repository only.
+- **`runner_prepull_images`**: images as `docker pull` takes them, pulled ahead of the jobs.
+
+They have the form and the rules of runnerd's own config keys `packages`, `apt_repositories` and `prepull_images`:
+see [Slot contents](https://github.com/infrahouse/runnerd#slot-contents) in its README. The plan refuses a value that
+runnerd would refuse, with the input's name and the value. On a host it would only show as a host that never gets
+ready. Terraform drops a key that a repository doesn't have, such as a misspelled seventh one, before the module sees
+it.
+
+The contents go into the image of the slots. A change of them is a new image, which the first host that needs it
+builds: see [The slot image bucket](#the-slot-image-bucket).
+
+`packages` and `extra_repos` stay the host's own: cloud-init installs them on the host, where no job runs.
+
+## The hosts the module works out
+
+From what EC2 reports of the instance types, at plan:
+
+1. **The runners that fit on a host**: the smaller of (the type's memory − 2 GiB) / `runner_memory_gb` and
+   2 × the type's vCPUs / `runner_vcpus`, each rounded down. The memory isn't shared, and the host keeps 2 GiB for
+   itself. The vCPUs are shared: two runner vCPUs for each of the type's. With `extra_instance_types`, the smallest
+   result counts, because every host of the group gets the same configuration.
+2. **The hosts**: `runners` divided by that, rounded up.
+3. **The runners of a host**: `runners` divided by the hosts, rounded up. They are spread evenly, so the pool can
+   have a few more runners than you asked for.
+4. **A host's root volume**, in GB: 20 + the runners of a host × (`runner_disk_gb` + 5), and never less than the
+   image's own volume.
+
+| `instance_type` | `runners` | Each: vCPUs, GiB, disk GB | Hosts | Per host | In all | Volume, GB |
+|---|---|---|---|---|---|---|
+| m7i-flex.xlarge | 3 | 2, 4, 30 | 1 | 3 | 3 | 125 |
+| m7i-flex.xlarge | 4 | 2, 4, 30 | 2 | 2 | 4 | 90 |
+| m7i-flex.xlarge | 5 | 2, 4, 30 | 2 | 3 | 6 | 125 |
+| m7i-flex.xlarge | 6 | 2, 4, 30 | 2 | 3 | 6 | 125 |
+| m7i-flex.xlarge | 2 | 4, 4, 30 | 1 | 2 | 2 | 90 |
+| m7i-flex.xlarge | 2 | 2, 8, 30 | 2 | 1 | 2 | 55 |
+| m7i-flex.large | 6 | 2, 4, 30 | 6 | 1 | 6 | 55 |
+| m7i-flex.2xlarge | 7 | 2, 4, 50 | 1 | 7 | 7 | 405 |
+
+An m7i-flex.large has 2 vCPUs and 8 GiB, an xlarge 4 and 16, a 2xlarge 8 and 32.
+
+The `runnerd_pool` output has the result: `hosts`, `runners_per_host`, `runners` (in all) and `root_volume_size`. Read
+it in a plan before you apply a change of `runners`, of a runner's size or of the instance types.
 
 ## Instance types
 
-Every instance type, `instance_type` and each of `runnerd.extra_instance_types`, must:
+The module checks the types and doesn't choose them. Every instance type, `instance_type` and each of
+`runnerd.extra_instance_types`, must:
 
 - **have nested virtualization.** EC2 reports it per type, as `nested-virtualization` in
   `ProcessorInfo.SupportedFeatures` of `DescribeInstanceTypes`, which the AWS provider gives as
-  `supported_cpu_features`. The plan refuses a type without it. On 2026-12-11, us-west-1 had it on the c7i, c7i-flex,
-  c8i, c8i-flex, i7i, i7ie, m7i, m7i-flex, m8i, m8i-flex, r7i, r8i and r8i-flex families; t3a, which the pools ran on,
-  doesn't have it. To list a region's:
+  `supported_cpu_features`. On 2026-12-11, us-west-1 had it on the c7i, c7i-flex, c8i, c8i-flex, i7i, i7ie, m7i,
+  m7i-flex, m8i, m8i-flex, r7i, r8i and r8i-flex families; t3a, which the pools ran on, doesn't have it. To list a
+  region's:
 
     ```bash
     aws ec2 describe-instance-types --region us-west-2 \
@@ -102,16 +189,73 @@ Every instance type, `instance_type` and each of `runnerd.extra_instance_types`,
       --output text | tr '\t' '\n' | sort
     ```
 
-- **fit the slots.** A slot's `slot_vcpus` must be no more than the type's vCPUs: slots may share vCPUs. The slots'
-  memory, `slots × slot_memory_gb` GiB, plus 2 GiB for the host itself, must be no more than the type's: they can't
-  share memory. SEC-91 ran 3 slots of 2 vCPUs and 4 GiB on an m7i-flex.xlarge (4 vCPUs, 16 GiB).
+- **have memory for one runner beside the host's 2 GiB**: `runner_memory_gb` + 2 GiB or more.
+- **have as many vCPUs as one runner**: `runner_vcpus` or more.
+
+The plan refuses a type that lacks one of the three, and names the type and what it lacks.
+
+How to pick:
+
+- **Start from the runner.** With runners of 2 vCPUs and 4 GiB, a large (2 vCPUs, 8 GiB) fits 1, an xlarge (4, 16)
+  fits 3, a 2xlarge (8, 32) fits 7. On the general purpose families the memory decides, and the vCPUs are shared: 3
+  runners of 2 vCPUs on 4 is what has run.
+- **Fewer, larger hosts or more, smaller ones.** Every host keeps 2 GiB and 20 GB for itself, so larger hosts carry
+  more runners for the money. A Spot interruption takes all of a host's runners at once, and a pool of one host has no
+  runner until its replacement listens. `runners = 6` on an xlarge is two hosts of 3, and on a 2xlarge one host of 6.
+- **Give `extra_instance_types` the same memory.** The type that fits the fewest runners decides for all of them: an
+  xlarge beside a 2xlarge makes every host carry an xlarge's runners, and the 2xlarge's other half is paid for and
+  idle. A compute family's type of the same memory, such as a c7i.2xlarge (8 vCPUs, 16 GiB) beside an m7i.xlarge,
+  carries the same runners, with twice the vCPUs for them to share.
+- **Read the plan.** `runnerd_pool` shows the hosts before anything is created.
 
 More types give Spot more pools to choose from. The group asks for them with the `price-capacity-optimized`
 allocation strategy.
 
+## The slot image bucket
+
+A host makes its slots from one image of a built slot, about 1.7 GB, in place of building each of them. One host of
+the pool builds that image and puts it in the pool's bucket, and the others download it. A lock, an object in the same
+bucket, picks the host that builds ([SEC-91](https://linear.app/infrahouse/issue/SEC-91)'s design of 2026-12-24). The
+module creates the bucket, in runnerd mode only, with
+[infrahouse/s3-bucket/aws](https://github.com/infrahouse/terraform-aws-s3-bucket): no versioning, no replica, S3's own
+encryption, all public access blocked.
+
+- **`images/`** has the slot images. An image's name is a hash of what goes into it, so new contents are a new image,
+  and a new size or number of slots isn't.
+- **`locks/`** has the locks.
+
+**Its policy binds everybody**, an administrator and Terraform's own role included. Beside the s3-bucket module's own
+statements, which refuse requests without TLS and uploads encrypted with a KMS key:
+
+- **An image is written once.** `s3:PutObject` on `images/*` is denied without `If-None-Match`, with which S3 writes
+  an object only where there is none. So nobody replaces an image that is there, from which the pool's other hosts
+  make the VMs their jobs run in. The parts of a multipart upload carry no such header, and they pass. Its completion
+  is what makes the object, and it is checked.
+- **A lock is written only on a condition.** `s3:PutObject` on `locks/*` is denied when both `If-None-Match` and
+  `If-Match` are missing: a host takes a free lock with the first, and renews its own or takes over a dead holder's
+  with the second.
+- **A lock is deleted only on a condition.** `s3:DeleteObject` on `locks/*` is denied without `If-Match`: only its
+  holder releases it.
+
+**Its lifecycle rules** delete an image after 7 days, a lock after 1 day, and the parts of an unfinished multipart
+upload after 1 day. An image's name covers what was asked for, not the versions the packages had on the day of the
+build: after a week the next host that needs the image builds it again, which is how newer packages get in.
+
+**The hosts write the bucket themselves.** No host can change an image that is there. A job can't reach the bucket: it
+runs in a VM that can't reach the host's role.
+
+**`terraform destroy` removes the bucket with whatever is in it**, after the hosts are gone. It deletes the policy
+first, which would refuse a plain delete of a lock, and waits a minute before it empties the bucket: S3 may go on
+enforcing a deleted policy for a moment.
+
+**Add an S3 gateway endpoint to the hosts' VPC.** Without one, the hosts reach S3 through the NAT gateway, and every
+download of the image, 1.7 GB for each new host, is billed as NAT gateway data. A gateway endpoint for S3 costs
+nothing: associate it with the route tables of `subnet_ids`.
+
 ## The group
 
-- **A fixed size.** `runnerd.hosts` hosts in service; nothing scales it.
+- **A fixed size.** As many hosts in service as [the module works out](#the-hosts-the-module-works-out), and nothing
+  scales it. A change of `runners`, of a runner's size or of the instance types can change it.
 - **Spot only.** The mixed instances policy has no On-Demand base and no On-Demand share, and the module never falls
   back to On-Demand. When Spot has no capacity, the group has fewer hosts than its size, and
   [the alarm](#alarms) says so. `terraform apply` doesn't wait for the hosts: a Spot shortage would fail it and taint
@@ -131,7 +275,8 @@ allocation strategy.
 What a host does before it is in service:
 
 1. cloud-init runs the bootstrap: `packages`, then Puppet with the role `runnerd_host`, which writes runnerd's config,
-   starts runnerd and installs the AWS CLI.
+   starts runnerd and installs the AWS CLI. From SEC-94's part 3d, the role first installs Multipass and runnerd, gets
+   the slot image from the pool's bucket or builds it, and makes the slots.
 2. runnerd restores each slot from its snapshot, registers a runner for it and starts it.
 3. The bootstrap runs your `post_runcmd`, and then the module's own last command, `/usr/local/sbin/runnerd-ready`. It
    records a heartbeat, since the hook's time counts from the launch, and looks at runnerd's journal every 5 seconds
@@ -141,7 +286,37 @@ What a host does before it is in service:
 
 On 2026-12-22, an m8i.xlarge host with 3 slots of 2 vCPUs and 4 GiB was ready 313 seconds after its boot, and in
 service 5 minutes 22 seconds after its launch. About half of that was the bootstrap, and half the wait for the slots'
-first restore, which is slower than later ones. An m7i-flex.xlarge host took 5 minutes 28 seconds.
+first restore, which is slower than later ones. An m7i-flex.xlarge host took 5 minutes 28 seconds. Those hosts
+booted an image with the slots built in.
+
+### The times of a start
+
+A host that makes its own slots takes longer, and the hook's times must fit the longest start that still has to
+succeed: a host that waits for another host's build, which dies at its end, then waits out the lock, builds the image
+itself and makes its slots. Added up for an m7i-flex.xlarge with 3 slots, in seconds:
+
+| Step | With the image in the bucket | An ordinary first build | The longest that must succeed |
+|---|---|---|---|
+| From the launch to Puppet's end, as measured with the slots built in | 185 | 185 | 185 |
+| Install Multipass | 68 | 68 | 68 |
+| Wait for another host's build, which dies at its end | | | 232 |
+| Wait out the dead host's lock, whose lease is 60 seconds | | | 60 |
+| Download the image, or build it and upload it | 17 | 236 | 236 |
+| Make 3 slots from it | 76 | 76 | 76 |
+| **The ready script begins**, after the launch | **346** | **565** | **857** |
+| The runners listen, as measured with the slots built in | 136 | 136 | 136 |
+| **In service**, after the launch | **482**, 8 min 2 s | **701**, 11 min 41 s | **993**, 16 min 33 s |
+
+- **The hook's 1800 seconds** count from the launch to the ready script's heartbeat: 857 at the longest, which leaves
+  943. The heartbeat starts them again.
+- **The ready script's 1200 seconds** are for the runners alone: 136 here. With every try to complete the hook, the
+  script stays under the hook's 1800.
+- **[The alarm](#alarms) on hosts below the group's size** waits 20 minutes, so it doesn't fire for a new pool's
+  first host, nor for the longest start.
+
+The steps are SEC-91's measurements of 2026-12-24, on m7i-flex.xlarge hosts, and the first and the last line are the
+module's test of 2026-12-23, on hosts with the slots built in. No host has started this way through the module yet:
+larger hosts with more slots, and other types, will differ.
 
 When something goes wrong, the host never takes the place of one that works:
 
@@ -155,7 +330,7 @@ starting with `runnerd-ready:`, and `journalctl -u runnerd` has the slots'.
 
 Both hooks are part of the group (`initial_lifecycle_hook`), so they hold its first host too, and a destroy ends them
 only with the group. Terraform gives such hooks to a new group only: see
-[Upgrading a runnerd pool from 8.0.x](upgrading.md#upgrading-a-runnerd-pool-from-80x).
+[Upgrading to 9.0.0](upgrading.md#upgrading-to-900-runnerd-pools).
 
 ## The termination hook
 
@@ -184,9 +359,13 @@ no Inspector CIS scans. It may:
   `RSASSA_PKCS1_V1_5_SHA_256` (RS256), the condition the Lambdas' roles have;
 - **complete its own lifecycle actions**, its launch and its end: `autoscaling:CompleteLifecycleAction` and
   `autoscaling:RecordLifecycleActionHeartbeat` on its own group only;
+- **share the slot image through the pool's bucket:** `s3:ListBucket` on [the bucket](#the-slot-image-bucket);
+  `s3:GetObject`, `s3:PutObject` and `s3:AbortMultipartUpload` on `images/*`; `s3:GetObject`, `s3:PutObject` and
+  `s3:DeleteObject` on `locks/*`. It can't delete an image, and the bucket's policy lets it write one only once;
 - **use SSM:** AWS's managed policy `AmazonSSMManagedInstanceCore`, as in a mode-off pool.
 
-Nothing else: it can't describe instances or groups, protect itself from scale-in, publish metrics or read a secret.
+Nothing else: it can't describe instances or groups, protect itself from scale-in, publish metrics, read a secret, or
+reach another bucket.
 The explicit Deny of the pool's registration-token secrets stays. A job runs in a VM that can't reach the host's
 instance metadata, so it can't use the role.
 
@@ -209,8 +388,12 @@ Both go to the pool's SNS topic, like the mode-off alarms (`alarm_emails`, `alar
   installation token of the App, and publishes the idle ones as `GitHubRunners/IdleRunners`. The pool's runners carry
   its label, `installation_id:<installation_id output>`. The host's role can't publish a metric, so the count comes
   from outside the host. No data counts as no runner.
-- **`RunnerdHostsBelowSize-<group>`**: fewer hosts in service than the group's size for ten minutes: Spot had no
-  capacity, or hosts fail their checks.
+- **`RunnerdHostsBelowSize-<group>`**: fewer hosts in service than the group's size for twenty minutes: Spot had no
+  capacity, or hosts fail their checks. Twenty, because a new pool's first host builds the slot image before it is in
+  service, about 12 minutes after its launch ([The times of a start](#the-times-of-a-start)).
+
+A new pool has no listening runner for those 12 minutes, so `RunnerdNoListeningRunner` fires once when the pool is
+created, and again when a pool of one host loses that host after its image expired.
 
 The mode-off pool's CPU, zero-in-service and stuck-launch alarms stay. The idle-runner scaling alarms, the
 registration-gap, at-max, saturated and warm-pool alarms, and the alarms of the two Lambdas the mode doesn't create,
@@ -221,7 +404,8 @@ don't exist in runnerd mode.
 The module's user data runs Puppet with the role **`runnerd_host`**, through the
 [cloud-init module](https://github.com/infrahouse/terraform-aws-cloud-init), as a mode-off pool runs `gha_runner`.
 The role is [SEC-94](https://linear.app/infrahouse/issue/SEC-94)'s, in puppet-code. Its facts are in one structured
-fact, `runnerd`, in `/etc/puppetlabs/facter/facts.d/custom.json`: `$facts['runnerd']['slots']` in Puppet.
+fact, `runnerd`, in `/etc/puppetlabs/facter/facts.d/custom.json`: `$facts['runnerd']['slots']` in Puppet. A slot is
+a runner's VM.
 
 | Fact | Type | Example | What it is |
 |---|---|---|---|
@@ -229,12 +413,22 @@ fact, `runnerd`, in `/etc/puppetlabs/facter/facts.d/custom.json`: `$facts['runne
 | `runnerd.github_app_id` | number | `5960297` | The GitHub App whose installation token registers the runners: `github_app_id`. |
 | `runnerd.github_app_kms_key_arn` | string | `arn:aws:kms:us-west-1:…:key/…` | The KMS key that signs the App's JWT (RS256, `kms:Sign`): `github_app_kms_key_arn`. |
 | `runnerd.labels` | list of strings | `["self-hosted", "Linux", "X64", "installation_id:6f1c…", "noble", "ci"]` | Every slot's runner labels: GitHub's three, which a just-in-time runner gets only if given them, the pool's own label, by which record_metric counts its runners, then `extra_labels`. |
-| `runnerd.slots` | number | `3` | How many slots the host runs: `runnerd.slots`. |
-| `runnerd.slot_vcpus` | number | `2` | Each slot's vCPUs: `runnerd.slot_vcpus`. |
-| `runnerd.slot_memory_gb` | number | `4` | Each slot's memory, in GiB: `runnerd.slot_memory_gb`. |
+| `runnerd.slots` | number | `3` | How many slots the host runs: the runners of a host that the module worked out, `runnerd_pool.runners_per_host`. |
+| `runnerd.slot_vcpus` | number | `2` | Each slot's vCPUs: `runnerd.runner_vcpus`. |
+| `runnerd.slot_memory_gb` | number | `4` | Each slot's memory, in GiB: `runnerd.runner_memory_gb`. |
+| `runnerd.slot_disk_gb` | number | `30` | Each slot's disk, in GB: `runnerd.runner_disk_gb`. |
+| `runnerd.slot_image_bucket` | string | `runnerd-slot-images-2026…` | The pool's bucket for the slot image, under `images/`, and its lock, under `locks/`. |
+| `runnerd.packages` | list of strings | `["golang"]` | Debian packages for the slots: `runnerd.runner_packages`, as runnerd's `packages`. |
+| `runnerd.apt_repositories` | list of objects | `[{"name": "example", …}]` | apt repositories for the slots: `runnerd.runner_apt_repositories`, as runnerd's `apt_repositories`, each with its six keys. |
+| `runnerd.prepull_images` | list of strings | `["postgres:18"]` | Images to pull into the slots: `runnerd.runner_prepull_images`, as runnerd's `prepull_images`. |
 | `runnerd.termination_hook_name` | string | `drain` | The termination hook whose action the host completes, after heartbeats while its slots finish their jobs. |
 | `runnerd.asg_name` | string | `actions-runner-runnerd-AbC123` | The host's group, for its lifecycle actions. The role can't look it up. |
 | `runnerd.aws_region` | string | `us-west-1` | The region of the group and of the KMS key's calls. |
+
+**Puppet doesn't read `slot_disk_gb`, `slot_image_bucket`, `packages`, `apt_repositories` and `prepull_images` before
+SEC-94's part 3d.** Until then the role checks the keys it knows, ignores these five, and takes the slots as the
+host's image has them, named `runnerd-1` and up. `slots`, `slot_vcpus` and `slot_memory_gb` it reads today, for
+runnerd's config.
 
 Besides `runnerd`, the cloud-init module sets `puppet_role` (`runnerd_host`) and `puppet_environment`
 (`environment`), and the module sets `instance_role_name`, which Puppet doesn't need: a new instance role changes the
