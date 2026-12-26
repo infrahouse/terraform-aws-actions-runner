@@ -138,9 +138,10 @@ the idle-runner alarms and scaling policies, the key pair, the SSH and ICMP ingr
 `moved.tf` keeps their addresses for mode-off pools.
 
 **With runnerd mode off**, upgrading from 7.0.1 may change only the value of the Auto Scaling group's
-`module_version` tag. `tests/test_upgrade_mode_off.py`, which runs by hand, applies 7.0.1 and plans this checkout for
-both pools. It rejects every other update, creation, replacement or deletion. A new `count` on an existing resource
-needs a `moved` block and an entry in that test's `MOVED_TO_INDEX_ZERO`.
+`module_version` tag. `test_upgrade_from_7_0_1_with_mode_off`, which runs by hand, applies 7.0.1 and plans this checkout
+for both pools. It rejects every other update, creation, replacement or deletion, by the rule in `ModeOffUpgrade`, whose
+offline tests (`TestModeOffPlan`, in the same `tests/test_upgrade_mode_off.py`) CI runs. A new `count` on an existing
+resource needs a `moved` block and an entry in that file's `MOVED_TO_INDEX_ZERO`.
 
 ### Authentication Flow
 
@@ -173,7 +174,7 @@ Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure live
 - `make test`, which CI runs, leaves out the two live tests of the pools with the mode off (Aleks, 2026-12-26), for
   their two and a half hours. By hand, each with `make test-clean`:
   - `TEST_SELECTOR=test_upgrade_from_7_0_1`: such a pool doesn't change. CI never runs it, so a change that breaks these
-    pools gets past CI.
+    pools gets past CI. CI does run the offline tests of its rule, `TestModeOffPlan`.
   - `TEST_SELECTOR=noble-aws-6`, both cases of `test_module`: such a pool at work. A real runner registers, comes back
     from the warm pool, and leaves GitHub. CI runs it only when `modules/` differs from `main`.
 - `test_runnerd_mode` applies a runnerd pool of 3 runners of 2 vCPUs and 4 GiB, which the module puts on one host, runs

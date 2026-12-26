@@ -35,8 +35,8 @@ install-hooks:  ## Install repo hooks
 
 # CI runs this. Two live tests of the pools with runnerd mode off are left to runs by hand, for their two and a half
 # hours:
-# - test_upgrade_from_7_0_1_with_mode_off, that such a pool doesn't change: never here. By hand:
-#   make test-clean TEST_SELECTOR=test_upgrade_from_7_0_1
+# - test_upgrade_from_7_0_1_with_mode_off, that such a pool doesn't change: never here. The offline tests of its rule,
+#   in the same file, do run here. By hand: make test-clean TEST_SELECTOR=test_upgrade_from_7_0_1
 # - test_module, such a pool at work: a real runner registers, comes back from the warm pool, and leaves GitHub. That is
 #   the work of the Lambdas in modules/, so it runs here when modules/ differs from main, or when main can't be read.
 #   By hand: make test-clean TEST_SELECTOR=noble-aws-6
@@ -48,6 +48,7 @@ test:  ## Run CI's tests, test_module among them only when modules/ differs from
 		leave_out="--deselect=tests/test_module.py::test_module["; \
 	fi; \
 	pytest -xvvs $${leave_out:+"$$leave_out"} \
+		--deselect=tests/test_upgrade_mode_off.py::test_upgrade_from_7_0_1_with_mode_off \
 		--test-role-arn=${TEST_ROLE} \
 		--github-token $(CI_TEST_TOKEN) \
 		--github-app-pem-secret=${GITHUB_APP_PEM_SECRET} \
@@ -56,7 +57,8 @@ test:  ## Run CI's tests, test_module among them only when modules/ differs from
 		tests/test_runnerd_ready.py \
 		tests/test_runnerd_checks.py \
 		tests/test_module.py \
-		tests/test_pool_runners.py
+		tests/test_pool_runners.py \
+		tests/test_upgrade_mode_off.py
 
 
 # pip install -U: a self-hosted runner keeps the packages of earlier runs, and without -U pip keeps any installed
