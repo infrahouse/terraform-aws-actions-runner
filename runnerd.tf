@@ -19,16 +19,218 @@ locals {
       keypair_name                           = var.keypair_name != null
       lambda_subnet_ids                      = var.lambda_subnet_ids != null
       on_demand_base_capacity                = var.on_demand_base_capacity != null
+      root_volume_size                       = var.root_volume_size != 30
       warm_pool_max_size                     = var.warm_pool_max_size != null
       warm_pool_min_size                     = var.warm_pool_min_size != null
     } : name if is_set
   ]
-  # The memory an instance type needs, in MiB: the slots' and the host's own. Slots may share vCPUs, not memory.
-  runnerd_memory_needed_mib = (
-    var.runnerd.slots * var.runnerd.slot_memory_gb * 1024 + local.runnerd_host_memory_reserve_mib
-  )
+  # 8.0.x's names in runnerd that are set, each with what to write instead.
+  runnerd_old_inputs_set = [
+    for name, instead in {
+      hosts          = "the module works out the hosts. Set runnerd.runners, the pool's runners in all."
+      slot_memory_gb = "it is runnerd.runner_memory_gb now."
+      slot_vcpus     = "it is runnerd.runner_vcpus now."
+      slots          = "set runnerd.runners, the pool's runners in all: the module works out how many a host has."
+    } : "runnerd.${name}: ${instead}" if var.runnerd[name] != null
+  ]
   # APT repositories whose credentials cloud-init reads from a secret: the host's role can't read one.
   runnerd_apt_auth_repos = [for name, repo in var.extra_repos : name if repo.authFrom != null]
+
+  # The numbers of runnerd, for the arithmetic below. Terraform works that out with the mode off too, and beside the
+  # check that refuses a number under 1 (terraform_data.runnerd), so here such a number is 1, not a division by zero.
+  runnerd_numbers = {
+    for name in ["runners", "runner_vcpus", "runner_memory_gb", "runner_disk_gb"] : name => max(1, var.runnerd[name])
+  }
+  # The memory one runner needs, in MiB.
+  runnerd_runner_memory_mib = local.runnerd_numbers.runner_memory_gb * 1024
+  # How many runners fit on a host of each type the group may launch, from what EC2 reports of the type. The memory
+  # isn't shared, and the host keeps its own. The vCPUs are shared.
+  runnerd_runners_fit = {
+    for name, type in data.aws_ec2_instance_type.runnerd : name => min(
+      floor((type.memory_size - local.runnerd_host_memory_reserve_mib) / local.runnerd_runner_memory_mib),
+      floor(local.runnerd_runner_vcpus_per_host_vcpu * type.default_vcpus / local.runnerd_numbers.runner_vcpus),
+    )
+  }
+  # Every host of the group gets the same configuration, so the type that fits the fewest counts. A host never has
+  # more than the pool's runners, which also gives min() a number with the mode off, when no type is read. At least 1:
+  # a type that fits none fails the plan at its own check below, not here at a division by zero.
+  runnerd_runners_fit_on_a_host = max(
+    1, min(concat(values(local.runnerd_runners_fit), [local.runnerd_numbers.runners])...)
+  )
+  runnerd_hosts = ceil(local.runnerd_numbers.runners / local.runnerd_runners_fit_on_a_host)
+  # The runners are spread evenly, so the pool can have a few more than runnerd.runners, never fewer.
+  runnerd_runners_per_host = ceil(local.runnerd_numbers.runners / local.runnerd_hosts)
+  # The image's own root volume, in GB: a launch template can't ask for a smaller one.
+  runnerd_image_volume_gb = max(concat([0], [
+    for mapping in data.aws_ami.selected.block_device_mappings : try(tonumber(mapping.ebs.volume_size), 0)
+    if mapping.device_name == data.aws_ami.selected.root_device_name
+  ])...)
+  runnerd_root_volume_gb = max(
+    local.runnerd_host_disk_gb + local.runnerd_runners_per_host * (
+      local.runnerd_numbers.runner_disk_gb + local.runnerd_runner_disk_beside_gb
+    ),
+    local.runnerd_image_volume_gb,
+  )
+
+  # The forms of what a job finds in its VM, as runnerd checks them when it reads its config: CONTENTS_* in its
+  # runnerd.py, and "Slot contents" in its README. A value that runnerd would refuse fails the plan here: on a host it
+  # would only show as a host that never gets ready. No form lets in whitespace, a quote, ;, $, a backtick, a
+  # parenthesis or a leading -. Terraform's $ is the end of the text, never the place before a last line feed.
+  runnerd_content_forms = {
+    # Not ending in -, which apt-get install reads as a package to remove.
+    package = {
+      pattern = "^[a-z0-9][a-z0-9+.-]*[a-z0-9+.]$"
+      what    = "a Debian package name: two or more of a-z, 0-9, + - and ., a letter or digit first, no - last"
+    }
+    # [registry[:port]/]path[:tag][@sha256:digest], as Docker's reference grammar has it.
+    image = {
+      pattern = join("", [
+        "^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::[0-9]+)?/)?",
+        "[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*",
+        "(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-f]{64})?$",
+      ])
+      what = "an image as docker pull takes it: a name, with a registry, a tag or a sha256 digest if need be"
+    }
+    # It names the repository's keyring and its source in the VM.
+    name = {
+      pattern = "^[a-z0-9][a-z0-9-]{0,62}$"
+      what    = "a repository's name: a-z, 0-9 and -, 63 at most, a letter or digit first"
+    }
+    # No user, query or fragment.
+    url = {
+      pattern = "^https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~+/-]*)?$"
+      what    = "an https URL: a host, a port if need be, and a path of letters, digits and ._~+/-"
+    }
+    word = {
+      pattern = "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+      what    = "a suite or a component: letters, digits and ._-, a letter or digit first"
+    }
+    # runnerd reads it in either case, and writes it in uppercase.
+    fingerprint = {
+      pattern = "^(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$"
+      what    = "a key's full fingerprint: 40 hex digits, or 64 for the newer keys, without spaces"
+    }
+  }
+  # runnerd's longest image.
+  runnerd_image_length = 255
+  # A repository's strings, by key, with the form of each. With components, a list of words, they are its keys: runnerd
+  # needs them all, and takes no other.
+  runnerd_repository_strings = {
+    name            = "name"
+    url             = "url"
+    suite           = "word"
+    key_url         = "url"
+    key_fingerprint = "fingerprint"
+  }
+  runnerd_repository_keys = concat(keys(local.runnerd_repository_strings), ["components"])
+
+  # The contents as the caller wrote them. Their type is any (variables.tf), so that the plan sees what runnerd would:
+  # for a list(string) Terraform turns a number into a string, and for a list(object) it drops a key that the object
+  # type doesn't name, both without a word. Every value is carried here as its JSON, whose first character is its
+  # type: values of different types in one expression would be turned into one type again.
+  runnerd_contents_inputs = ["runner_packages", "runner_apt_repositories", "runner_prepull_images"]
+  runnerd_contents_not_lists = [
+    for input in local.runnerd_contents_inputs : input if !startswith(jsonencode(var.runnerd[input]), "[")
+  ]
+  # Nothing of an input that isn't a list, which is refused below for that.
+  runnerd_contents_items = {
+    for input in local.runnerd_contents_inputs : input => try(
+      [
+        for value in var.runnerd[input] : jsonencode(value) if !contains(local.runnerd_contents_not_lists, input)
+      ],
+      [],
+    )
+  }
+  # Each repository that is an object: what the errors call it, its values by key, and its components, none if they
+  # aren't a list. What isn't an object is refused below.
+  runnerd_repositories = [
+    for repository in local.runnerd_contents_items.runner_apt_repositories : {
+      label  = try("repository ${jsonencode(jsondecode(repository).name)}", "repository without a name")
+      values = { for key, value in jsondecode(repository) : key => jsonencode(value) }
+      components = try(
+        [
+          for component in jsondecode(repository).components : jsonencode(component)
+          if startswith(jsonencode(jsondecode(repository).components), "[")
+        ],
+        [],
+      )
+      missing = sort(setsubtract(local.runnerd_repository_keys, keys(jsondecode(repository))))
+      unknown = sort(setsubtract(keys(jsondecode(repository)), local.runnerd_repository_keys))
+    } if startswith(repository, "{")
+  ]
+  # Every value of the contents that must be a string of a form, with where it is.
+  runnerd_contents = concat(
+    [
+      for value in local.runnerd_contents_items.runner_packages :
+      { where = "runner_packages", value = value, form = "package" }
+    ],
+    [
+      for value in local.runnerd_contents_items.runner_prepull_images :
+      { where = "runner_prepull_images", value = value, form = "image" }
+    ],
+    flatten([
+      for repository in local.runnerd_repositories : [
+        for key, form in local.runnerd_repository_strings :
+        { where = "runner_apt_repositories: ${key}", value = repository.values[key], form = form }
+        if !contains(repository.missing, key)
+      ]
+    ]),
+    flatten([
+      for repository in local.runnerd_repositories : [
+        for component in repository.components :
+        { where = "runner_apt_repositories: components", value = component, form = "word" }
+      ]
+    ]),
+  )
+  runnerd_repository_names = [
+    for repository in local.runnerd_repositories : repository.values.name if !contains(repository.missing, "name")
+  ]
+  # What the plan refuses of the contents, each with the rule it breaks.
+  runnerd_contents_refused = concat(
+    [for input in local.runnerd_contents_not_lists : "runnerd.${input} must be a list."],
+    [
+      for item in local.runnerd_contents : "runnerd.${item.where}: ${item.value} isn't a string."
+      if !startswith(item.value, "\"")
+    ],
+    [
+      for item in local.runnerd_contents :
+      "runnerd.${item.where}: ${item.value} isn't ${local.runnerd_content_forms[item.form].what}."
+      if startswith(item.value, "\"")
+      && !can(regex(local.runnerd_content_forms[item.form].pattern, jsondecode(item.value)))
+    ],
+    [
+      for item in local.runnerd_contents :
+      "runnerd.${item.where}: ${item.value} is over ${local.runnerd_image_length} characters."
+      if item.form == "image" && startswith(item.value, "\"")
+      && try(length(jsondecode(item.value)) > local.runnerd_image_length, false)
+    ],
+    [
+      for repository in local.runnerd_contents_items.runner_apt_repositories :
+      "runnerd.runner_apt_repositories: ${repository} isn't a repository."
+      if !startswith(repository, "{")
+    ],
+    [
+      for repository in local.runnerd_repositories :
+      "runnerd.runner_apt_repositories: ${repository.label} lacks ${join(", ", repository.missing)}."
+      if length(repository.missing) > 0
+    ],
+    [
+      for repository in local.runnerd_repositories : join("", [
+        "runnerd.runner_apt_repositories: ${repository.label} has ${join(", ", repository.unknown)}, ",
+        "which runnerd doesn't take.",
+      ]) if length(repository.unknown) > 0
+    ],
+    [
+      for repository in local.runnerd_repositories :
+      "runnerd.runner_apt_repositories: ${repository.label}: components must be a list of one or more."
+      if length(repository.components) == 0 && !contains(repository.missing, "components")
+    ],
+    [
+      for name in distinct(local.runnerd_repository_names) :
+      "runnerd.runner_apt_repositories: two repositories are named ${name}."
+      if length([for other in local.runnerd_repository_names : other if other == name]) > 1
+    ],
+  )
 
   # The instances' role and profile: instance-profile's with the mode off, runnerd.tf's in runnerd mode. The mode-off
   # side names instance [0], not module.instance-profile[*]: a splat depends on the whole module, its policy too, which
@@ -48,16 +250,38 @@ locals {
 }
 
 # The rules of the mode's inputs, checked at plan. Like terraform_data.github_credentials, preconditions: a variable
-# validation that reads another variable needs Terraform 1.9.
+# validation that reads another variable needs Terraform 1.9, and one that doesn't would refuse the input of a pool
+# with the mode off, which ignores it.
 resource "terraform_data" "runnerd" {
   count = var.enable_runnerd ? 1 : 0
 
   lifecycle {
     precondition {
-      condition     = var.ami_id != null
+      condition     = length(local.runnerd_old_inputs_set) == 0
       error_message = <<-EOT
-        enable_runnerd needs ami_id: a runnerd host boots its image by ID, the image with the slots built in (SEC-93),
-        never one the module looks up. Set ami_id.
+        runnerd has inputs that 8.0.x took and this version doesn't:
+        ${join("\n", local.runnerd_old_inputs_set)}
+        You say what a runner is and how many there are (runners, runner_vcpus, runner_memory_gb, runner_disk_gb), and
+        the module works out the hosts: see "Upgrading to 9.0.0" in docs/upgrading.md.
+      EOT
+    }
+    precondition {
+      # The arithmetic's number is another one where the caller's is under 1.
+      condition = alltrue([
+        for name, number in local.runnerd_numbers : var.runnerd[name] == number && floor(number) == number
+      ])
+      error_message = <<-EOT
+        runnerd's runners, runner_vcpus, runner_memory_gb and runner_disk_gb must be whole numbers of 1 or more.
+        Got: runners ${var.runnerd.runners}, runner_vcpus ${var.runnerd.runner_vcpus},
+        runner_memory_gb ${var.runnerd.runner_memory_gb}, runner_disk_gb ${var.runnerd.runner_disk_gb}.
+      EOT
+    }
+    precondition {
+      condition     = length(local.runnerd_contents_refused) == 0
+      error_message = <<-EOT
+        runnerd would refuse these contents of a runner's VM, and a host would never get ready:
+        ${join("\n", local.runnerd_contents_refused)}
+        See "Slot contents" in runnerd's README: https://github.com/infrahouse/runnerd#slot-contents
       EOT
     }
     precondition {
@@ -76,8 +300,9 @@ resource "terraform_data" "runnerd" {
       error_message = <<-EOT
         These inputs are set, but only a pool with runnerd mode off reads them:
         ${join(", ", local.runnerd_mode_off_inputs_set)}.
-        Remove them: a runnerd pool's group keeps runnerd.hosts hosts on Spot, with no warm pool, no scaling on idle
-        runners, no SSH key and no registration Lambdas.
+        Remove them: a runnerd pool's group keeps the hosts that the module works out, on Spot, with no warm pool, no
+        scaling on idle runners, no SSH key and no registration Lambdas. A host's root volume comes from its runners
+        and runnerd.runner_disk_gb.
       EOT
     }
     precondition {
@@ -87,8 +312,9 @@ resource "terraform_data" "runnerd" {
       )
       error_message = <<-EOT
         enable_runnerd takes no extra_policies or extra_instance_profile_permissions. The host's role may sign as the
-        GitHub App that controls the organization's runners; it has that, its own group's lifecycle actions and SSM,
-        and nothing else, so a grant can't widen what a host that runs every repository's jobs holds.
+        GitHub App that controls the organization's runners; it has that, its own group's lifecycle actions, the
+        pool's slot image bucket and SSM, and nothing else, so a grant can't widen what a host that runs every
+        repository's jobs holds.
         Remove both inputs.
       EOT
     }
@@ -96,15 +322,15 @@ resource "terraform_data" "runnerd" {
       condition     = length(local.runnerd_apt_auth_repos) == 0
       error_message = <<-EOT
         extra_repos ${join(", ", local.runnerd_apt_auth_repos)}:
-        authFrom reads a secret, and the runnerd host's role can't read one. Use a repository without credentials, or
-        put its packages in the host's image.
+        authFrom reads a secret, and the runnerd host's role can't read one. Use a repository without credentials.
       EOT
     }
   }
 }
 
-# Every instance type the group may launch must have nested virtualization and fit the slots. EC2 reports the feature
-# per type, so the plan tells; the provider gives it as supported_cpu_features.
+# Every instance type the group may launch must have nested virtualization and room for one runner: the module checks
+# the types, it doesn't choose them. EC2 reports the feature per type, so the plan tells; the provider gives it as
+# supported_cpu_features. What EC2 reports of the types' vCPUs and memory is also what sizes the hosts (above).
 data "aws_ec2_instance_type" "runnerd" {
   for_each      = var.enable_runnerd ? toset(local.runnerd_instance_types) : toset([])
   instance_type = each.key
@@ -113,32 +339,39 @@ data "aws_ec2_instance_type" "runnerd" {
     postcondition {
       condition     = try(contains(self.supported_cpu_features, "nested-virtualization"), false)
       error_message = <<-EOT
-        Instance type ${self.instance_type} has no nested virtualization, which a runnerd host needs for its slots' VMs.
+        Instance type ${self.instance_type} has no nested virtualization, which a runnerd host needs for its runners'
+        VMs.
         EC2 reports it per type (DescribeInstanceTypes: ProcessorInfo.SupportedFeatures, "nested-virtualization").
         Pick a type that has it, e.g. of the m7i, m7i-flex, c7i, r7i, m8i or c8i families; see docs/runnerd.md.
       EOT
     }
-    # Slots may share the host's vCPUs, not its memory.
+    # The runners don't share memory, and the host keeps its own.
     postcondition {
-      condition = (
-        var.runnerd.slot_vcpus <= self.default_vcpus
-        && local.runnerd_memory_needed_mib <= self.memory_size
-      )
+      condition     = self.memory_size >= local.runnerd_runner_memory_mib + local.runnerd_host_memory_reserve_mib
       error_message = <<-EOT
-        Instance type ${self.instance_type} doesn't fit runnerd's slots: it has ${self.default_vcpus} vCPUs and
-        ${self.memory_size} MiB. A slot's ${var.runnerd.slot_vcpus} vCPUs must be no more than the type's, and
-        ${var.runnerd.slots} slots of ${var.runnerd.slot_memory_gb} GiB with the host's own
+        Instance type ${self.instance_type} lacks the memory for one runner: it has ${self.memory_size} MiB, and a
+        runner's ${var.runnerd.runner_memory_gb} GiB (runnerd.runner_memory_gb) with the host's own
         ${local.runnerd_host_memory_reserve_mib} MiB need
-        ${local.runnerd_memory_needed_mib} MiB.
-        Pick a larger type, or fewer or smaller slots.
+        ${local.runnerd_runner_memory_mib + local.runnerd_host_memory_reserve_mib} MiB.
+        Pick a type with more memory, or a smaller runnerd.runner_memory_gb.
+      EOT
+    }
+    # The runners share the host's vCPUs, but no runner can have more than the host.
+    postcondition {
+      condition     = self.default_vcpus >= var.runnerd.runner_vcpus
+      error_message = <<-EOT
+        Instance type ${self.instance_type} lacks the vCPUs for one runner: it has ${self.default_vcpus} vCPUs, and a
+        runner has ${var.runnerd.runner_vcpus} (runnerd.runner_vcpus).
+        Pick a type with more vCPUs, or a smaller runnerd.runner_vcpus.
       EOT
     }
   }
 }
 
-# The host's role: sign the GitHub App's JWT, end its own lifecycle actions, and SSM (AmazonSSMManagedInstanceCore).
-# Nothing else. Its own resources, not instance-profile's: that module adds ec2:DescribeTags and Amazon Inspector's
-# CIS session actions to every role it makes. Named as the mode-off pool's instance role is.
+# The host's role: sign the GitHub App's JWT, end its own lifecycle actions, share the slot image through the pool's
+# bucket, and SSM (AmazonSSMManagedInstanceCore). Nothing else. Its own resources, not instance-profile's: that module
+# adds ec2:DescribeTags and Amazon Inspector's CIS session actions to every role it makes. Named as the mode-off
+# pool's instance role is.
 data "aws_iam_policy_document" "runnerd" {
   count = var.enable_runnerd ? 1 : 0
 
@@ -172,6 +405,34 @@ data "aws_iam_policy_document" "runnerd" {
       )
     ]
   }
+  # The slot image, which one host builds and the others download, and the lock that picks that host, both in the
+  # pool's own bucket (runnerd_bucket.tf). ListBucket: without it S3 answers 403, not 404, for an object that isn't
+  # there, and a host couldn't tell a missing image or lock from a missing grant.
+  statement {
+    sid       = "ListSlotImageBucket"
+    actions   = ["s3:ListBucket"]
+    resources = [local.runnerd_bucket_arn]
+  }
+  # No DeleteObject: an image stays until the bucket's lifecycle rule expires it. AbortMultipartUpload: an upload that
+  # fails half-way leaves its parts otherwise.
+  statement {
+    sid = "SlotImages"
+    actions = [
+      "s3:AbortMultipartUpload",
+      "s3:GetObject",
+      "s3:PutObject",
+    ]
+    resources = ["${local.runnerd_bucket_arn}/${local.runnerd_images_prefix}*"]
+  }
+  statement {
+    sid = "SlotImageLocks"
+    actions = [
+      "s3:DeleteObject",
+      "s3:GetObject",
+      "s3:PutObject",
+    ]
+    resources = ["${local.runnerd_bucket_arn}/${local.runnerd_locks_prefix}*"]
+  }
   # As in the mode-off role (data_sources.tf): no grant can give the role the pool's registration-token secrets.
   statement {
     sid       = "DenyRegistrationTokenSecrets"
@@ -196,7 +457,7 @@ data "aws_iam_policy_document" "runnerd_assume" {
 resource "aws_iam_role" "runnerd" {
   count              = var.enable_runnerd ? 1 : 0
   name               = local.instance_role_name
-  description        = "A runnerd host's role: signs the GitHub App's JWT, ends its own lifecycle actions, uses SSM"
+  description        = "A runnerd host's role: the GitHub App's JWT, its lifecycle actions, the slot image bucket, SSM"
   assume_role_policy = data.aws_iam_policy_document.runnerd_assume[0].json
   tags = merge(
     { module_version = local.module_version },
@@ -207,7 +468,7 @@ resource "aws_iam_role" "runnerd" {
 resource "aws_iam_policy" "runnerd" {
   count       = var.enable_runnerd ? 1 : 0
   name_prefix = "${local.instance_role_name}-"
-  description = "A runnerd host's grants (SEC-95): kms:Sign on the GitHub App's key, its own group's lifecycle actions"
+  description = "A runnerd host's grants (SEC-95): kms:Sign with the App's key, its group's hooks, its pool's bucket"
   policy      = data.aws_iam_policy_document.runnerd[0].json
   tags        = local.default_module_tags
 }
@@ -269,7 +530,7 @@ module "runnerd_userdata" {
             REGION        = data.aws_region.current.region
             ASG_NAME      = local.runnerd_asg_name
             HOOK_NAME     = local.runnerd_launch_hookname
-            SLOTS         = var.runnerd.slots
+            SLOTS         = local.runnerd_runners_per_host
             WAIT_SECONDS  = local.runnerd_ready_wait_seconds
             POLL_SECONDS  = local.runnerd_ready_poll_seconds
             RETRY_SECONDS = local.runnerd_ready_retry_seconds
@@ -293,9 +554,17 @@ module "runnerd_userdata" {
         ["self-hosted", "Linux", "X64", "installation_id:${random_uuid.installation-id.result}"],
         var.extra_labels,
       )
-      slots          = var.runnerd.slots
-      slot_vcpus     = var.runnerd.slot_vcpus
-      slot_memory_gb = var.runnerd.slot_memory_gb
+      # A slot is a runner's VM. The host's own number of them, which the module worked out, and each one's size.
+      slots          = local.runnerd_runners_per_host
+      slot_vcpus     = var.runnerd.runner_vcpus
+      slot_memory_gb = var.runnerd.runner_memory_gb
+      slot_disk_gb   = var.runnerd.runner_disk_gb
+      # Where the pool's hosts share the image their slots are made from, once its policy is attached.
+      slot_image_bucket = one(module.runnerd_bucket[*].bucket_name_with_policy)
+      # What goes into that image besides runnerd's base.yaml, under runnerd's own config keys.
+      packages         = var.runnerd.runner_packages
+      apt_repositories = var.runnerd.runner_apt_repositories
+      prepull_images   = var.runnerd.runner_prepull_images
       # The host completes this hook's action for itself, in this group, in this region.
       termination_hook_name = local.runnerd_termination_hookname
       asg_name              = local.runnerd_asg_name
@@ -328,18 +597,26 @@ resource "aws_cloudwatch_metric_alarm" "runnerd_no_listening_runner" {
   alarm_actions      = local.all_alarm_topic_arns
 }
 
-# Fewer hosts in service than the group's size for ten minutes: Spot had no capacity, or hosts fail their checks.
+# Fewer hosts in service than the group's size for twenty minutes: Spot had no capacity, or hosts fail their checks.
+# Twenty, because a new pool's first host isn't late before that: it builds the slot image first (locals.tf). They are
+# twenty minutes with a datapoint: see treat_missing_data.
 resource "aws_cloudwatch_metric_alarm" "runnerd_hosts_below_size" {
   count = var.enable_runnerd ? 1 : 0
 
-  alarm_name          = "RunnerdHostsBelowSize-${aws_autoscaling_group.actions-runner.name}"
-  alarm_description   = "${aws_autoscaling_group.actions-runner.name}: hosts in service below its size for 10 minutes"
+  alarm_name = "RunnerdHostsBelowSize-${aws_autoscaling_group.actions-runner.name}"
+  alarm_description = join("", [
+    "${aws_autoscaling_group.actions-runner.name}: hosts in service below its size for ",
+    "${local.runnerd_hosts_below_size_minutes} minutes",
+  ])
   comparison_operator = "GreaterThanOrEqualToThreshold"
   threshold           = 1
-  evaluation_periods  = 10
-  datapoints_to_alarm = 10
-  treat_missing_data  = "breaching"
-  alarm_actions       = local.all_alarm_topic_arns
+  evaluation_periods  = local.runnerd_hosts_below_size_minutes
+  datapoints_to_alarm = local.runnerd_hosts_below_size_minutes
+  # A new group has no datapoints for the minutes before it was there. As breaching, nineteen of them and the first
+  # real one, with no host in service yet, would fire the alarm within minutes of every pool's creation. A group whose
+  # metrics stop doesn't fire it either: a pool whose runners are gone fires the alarm above.
+  treat_missing_data = "notBreaching"
+  alarm_actions      = local.all_alarm_topic_arns
 
   metric_query {
     id          = "e1"

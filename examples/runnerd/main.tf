@@ -12,7 +12,7 @@ provider "aws" {
   region = var.region
 }
 
-# runnerd mode needs the module's 8.0.0 or later.
+# These inputs need the module's 9.0.0 or later: 8.0.x asked for the hosts and their slots instead.
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
   version = "8.0.1"
@@ -22,20 +22,26 @@ module "actions_runner" {
   subnet_ids      = var.subnet_ids
   alarm_emails    = var.alarm_emails
 
-  # runnerd hosts: every job in its own VM, in one of the host's slots.
+  # runnerd hosts: every job in its own VM. You say what a runner is and how many there are, and the module works out
+  # the hosts: here two m7i-flex.xlarge hosts with 3 runners each, and a root volume of 125 GB (the runnerd_pool
+  # output).
   enable_runnerd = true
-  # The image with the slots built in, by its ID.
-  ami_id = var.ami_id
-  # Every type has nested virtualization and room for 3 slots of 2 vCPUs and 4 GiB: the plan checks both.
+  # Every type has nested virtualization, which the plan checks. The type that fits the fewest runners decides how
+  # many a host has: each of these three has 16 GiB, which fits 3 runners of 4 GiB beside the host's own 2 GiB.
   instance_type = "m7i-flex.xlarge"
   runnerd = {
-    hosts                = 1
-    slots                = 3
-    slot_vcpus           = 2
-    slot_memory_gb       = 4
-    extra_instance_types = ["m7i.xlarge", "c7i.2xlarge"]
+    runners          = 6
+    runner_vcpus     = 2
+    runner_memory_gb = 4
+    runner_disk_gb   = 30
+    # What a job finds in its VM, besides what runnerd's base.yaml sets up.
+    runner_packages         = var.runner_packages
+    runner_apt_repositories = var.runner_apt_repositories
+    runner_prepull_images   = var.runner_prepull_images
+    extra_instance_types    = ["m7i.xlarge", "c7i.2xlarge"]
   }
-  root_volume_size           = 60
+  # null boots Canonical's newest Ubuntu image. See the variable for when to set it.
+  ami_id                     = var.ami_id
   max_instance_lifetime_days = 7
   extra_labels               = ["noble", "ci"]
 
@@ -46,5 +52,6 @@ module "actions_runner" {
 
   # Puppet's runnerd_host role configures the host from the module's facts and your Hiera data.
   puppet_hiera_config_path = var.puppet_hiera_config_path
-  packages                 = var.packages
+  # The host's own packages. The runners' are runnerd.runner_packages.
+  packages = var.packages
 }

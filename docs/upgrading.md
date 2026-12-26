@@ -4,20 +4,91 @@ What each release that needs your attention changes, and what to do about it, ne
 [Changelog](changelog.md) lists every change from 3.1.0 on; [Earlier releases](#earlier-releases) covers the notes from
 before it.
 
-## Upgrading a runnerd pool from 8.0.x
+## Upgrading to 9.0.0 (runnerd pools)
 
-This concerns pools with `enable_runnerd = true` only. With the mode off, the next release changes only the value of
-the Auto Scaling group's `module_version` tag.
+9.0.0 changes runnerd mode ([SEC-95](https://linear.app/infrahouse/issue/SEC-95)): you say what a runner is and how
+many there are, and the module works out the hosts. A host can boot an ordinary Ubuntu image, and the pool gets an S3
+bucket through which its hosts share the image of their slots.
 
-A new host now goes into service once its runners listen, through a launch hook, `ready`
-([the launch hook](runnerd.md#the-launch-hook)). In 8.0.x it counted as healthy 300 seconds after it was in service,
-whatever it was doing. The hook, and `drain` with it, are the group's own `initial_lifecycle_hook`s, which hold its
-first host too, and AWS takes those only when it creates a group.
+**It concerns pools with `enable_runnerd = true` only.** With the mode off, upgrading changes only the value of the
+Auto Scaling group's `module_version` tag, from 7.0.1 as from 8.0.x. `tests/test_upgrade_mode_off.py` checks it.
 
-**So a runnerd pool made with 8.0.x needs a new group.** The plan shows that the Auto Scaling group must be replaced.
-Its name stays, so Terraform destroys the group first: its hosts end, and until the new group's first host is ready,
-the pool has no runner. In 8.0.x, Terraform also deletes the hook `drain` before the group, so jobs that still run on
-those hosts are lost. Let them finish before you apply.
+### What you need to change
+
+The `runnerd` input has new names, and the plan refuses the old ones, each with what to write instead. Terraform
+would otherwise drop them without a word, and the pool would get the defaults.
+
+| 8.0.x | 9.0.0 |
+|---|---|
+| `runnerd.hosts` | Remove it: the module works out the hosts |
+| `runnerd.slots` | `runnerd.runners`, the pool's runners in all: 8.0.x's `hosts` × `slots` |
+| `runnerd.slot_vcpus` | `runnerd.runner_vcpus` |
+| `runnerd.slot_memory_gb` | `runnerd.runner_memory_gb` |
+| | `runnerd.runner_disk_gb`, new: each runner's disk, 30 GB by default |
+| `root_volume_size` | Remove it: the module works out a host's volume |
+| `ami_id`, required | Optional: see below |
+
+```hcl
+# 8.0.x
+instance_type    = "m7i-flex.xlarge"
+root_volume_size = 60
+runnerd = {
+  hosts                = 1
+  slots                = 3
+  slot_vcpus           = 2
+  slot_memory_gb       = 4
+  extra_instance_types = ["m7i.xlarge", "c7i.2xlarge"]
+}
+
+# 9.0.0
+instance_type = "m7i-flex.xlarge"
+runnerd = {
+  runners              = 3
+  runner_vcpus         = 2
+  runner_memory_gb     = 4
+  runner_disk_gb       = 30
+  extra_instance_types = ["m7i.xlarge", "c7i.2xlarge"]
+}
+```
+
+- **Check what the module works out** before you apply: the `runnerd_pool` output in the plan has the hosts, the
+  runners of each and a host's root volume. For the pool above: 1 host, 3 runners, 125 GB.
+  [The hosts the module works out](runnerd.md#the-hosts-the-module-works-out) has the arithmetic. A type that fits
+  more runners than 8.0.x's `slots` gives fewer hosts than before, and one that fits fewer gives more.
+- **`ami_id` is optional.** Without it a host boots Canonical's newest image for `ubuntu_codename` and makes its own
+  slots, which needs the puppet-code release with part 3d of
+  [SEC-94](https://linear.app/infrahouse/issue/SEC-94). **Until that release, keep `ami_id`**: the Puppet role still
+  takes the slots as the image has them, and the image must have as many as the pool's `runners_per_host`.
+- **Add an S3 gateway endpoint** to the hosts' VPC, if it has none: see
+  [The slot image bucket](runnerd.md#the-slot-image-bucket).
+- **If something names the alarm's ten minutes**, such as a runbook: `RunnerdHostsBelowSize` now waits twenty.
+
+New inputs, all optional: `runnerd.runner_packages`, `runnerd.runner_apt_repositories` and
+`runnerd.runner_prepull_images`, for [what a job finds in its VM](runnerd.md#what-a-job-finds-in-its-vm).
+
+### What happens on `terraform apply`
+
+- **A runnerd pool made with 8.0.x gets a new group.** A new host now goes into service once its runners listen,
+  through a launch hook, `ready` ([the launch hook](runnerd.md#the-launch-hook)). In 8.0.x it counted as healthy 300
+  seconds after it was in service, whatever it was doing. The hook, and `drain` with it, are the group's own
+  `initial_lifecycle_hook`s, which hold its first host too, and AWS takes those only when it creates a group. So the
+  plan shows that the Auto Scaling group must be replaced. Its name stays, so Terraform destroys the group first: its
+  hosts end, and until the new group's first host is ready, the pool has no runner. In 8.0.x, Terraform also deletes
+  the hook `drain` before the group, so jobs that still run on those hosts are lost. Let them finish before you apply.
+- **The bucket is created**, and its policy attached, before the launch template names it. Its lifecycle rules are
+  created in the same apply, in no fixed order with the launch template.
+- **The host's role gets its grants on the bucket.** Its policy is replaced: a new one is attached, and the old one
+  deleted.
+- **The root volume becomes what the module works out**, and the hosts' facts gain the slots' disk, the bucket and
+  the contents. Both are in the launch template, which the new group's hosts boot.
+- **`RunnerdHostsBelowSize` is updated in place**: twenty minutes, and only minutes with data count, so it no longer
+  fires when a pool is created.
+
+### New output
+
+| Output | Value |
+|--------|-------|
+| `runnerd_pool` | `hosts`, `runners_per_host`, `runners` and `root_volume_size`. `null` with the mode off |
 
 ## Upgrading to 8.0.0 (hashicorp/aws 6.33 or later)
 

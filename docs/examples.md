@@ -191,8 +191,9 @@ module "actions_runner" {
 
 ## runnerd Hosts: a VM per Job
 
-runnerd hosts on Spot, each running 3 slots, one job per slot in its own VM (8.0.0 and later). The image has the slots
-built in, and the host signs the GitHub App's JWT in KMS. See [runnerd mode](runnerd.md) and
+runnerd hosts on Spot, every job in its own VM (these inputs: 9.0.0 and later). You say what a runner is and how many
+there are, and the module works out the hosts: here two, with three runners each. The host signs the GitHub App's JWT
+in KMS. See [runnerd mode](runnerd.md) and
 [examples/runnerd](https://github.com/infrahouse/terraform-aws-actions-runner/tree/main/examples/runnerd).
 
 ```hcl
@@ -205,14 +206,14 @@ module "actions_runner" {
   subnet_ids      = ["subnet-abc123", "subnet-def456"]
   alarm_emails    = ["oncall@example.com"]
 
-  enable_runnerd   = true
-  ami_id           = "ami-0123456789abcdef0"
-  instance_type    = "m7i-flex.xlarge"
-  root_volume_size = 60
+  enable_runnerd = true
+  instance_type  = "m7i-flex.xlarge"
   runnerd = {
-    slots                = 3
-    slot_vcpus           = 2
-    slot_memory_gb       = 4
+    runners              = 6
+    runner_vcpus         = 2
+    runner_memory_gb     = 4
+    runner_disk_gb       = 30
+    runner_packages      = ["golang", "packer"]
     extra_instance_types = ["m7i.xlarge"]
   }
 

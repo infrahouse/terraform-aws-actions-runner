@@ -94,7 +94,7 @@ A runnerd pool ([runnerd mode](runnerd.md#alarms)) has none of the autoscaling a
 | Alarm | Condition | Why |
 |-------|-----------|-----|
 | `RunnerdNoListeningRunner-<name>` | `IdleRunners < 1` for 10 minutes, or no data | No runner listens for a job: the host is broken, or every slot is busy |
-| `RunnerdHostsBelowSize-<name>` | `GroupInServiceInstances < GroupDesiredCapacity` for 10 minutes | Spot had no capacity, or hosts fail their checks |
+| `RunnerdHostsBelowSize-<name>` | `GroupInServiceInstances < GroupDesiredCapacity` for 20 minutes with data | Spot had no capacity, or hosts fail their checks. A new pool's first host, which builds the slot image, takes about 12 |
 
 Of the Lambdas, a runnerd pool has record_metric only, with its alarms below.
 

@@ -88,3 +88,17 @@ output "dashboard_url" {
   description = "URL of the CloudWatch dashboard the module creates for this runner pool."
   value       = "https://${data.aws_region.current.name}.console.aws.amazon.com/cloudwatch/home?region=${data.aws_region.current.name}#dashboards:name=${aws_cloudwatch_dashboard.actions_runner.dashboard_name}"
 }
+
+output "runnerd_pool" {
+  description = <<-EOT
+    What the module worked out for a runnerd pool from runnerd.runners, a runner's size and the instance types:
+    hosts (the group's size), runners_per_host, runners (in all: hosts times runners_per_host, which can be a few more
+    than runnerd.runners) and root_volume_size (a host's root volume, in GB). null with enable_runnerd off.
+  EOT
+  value = var.enable_runnerd ? {
+    hosts            = local.runnerd_hosts
+    runners_per_host = local.runnerd_runners_per_host
+    runners          = local.runnerd_hosts * local.runnerd_runners_per_host
+    root_volume_size = local.runnerd_root_volume_gb
+  } : null
+}

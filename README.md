@@ -82,8 +82,9 @@ trade-offs.
 - **Predictable IAM role names**: `actions-runner-instance-<pool>` and `actions-runner-lambda-<pool>-…`, with
   outputs for writing policies against them.
 - **runnerd mode** (`enable_runnerd`): a fixed group of Spot hosts with nested virtualization, each running
-  [runnerd](https://github.com/infrahouse/runnerd), which gives every job its own VM. The host signs the GitHub App's
-  JWT in KMS; it has no inbound rule, no SSH key and no registration Lambdas. See
+  [runnerd](https://github.com/infrahouse/runnerd), which gives every job its own VM. You say what a runner is and how
+  many there are, and the module works out the hosts. The host signs the GitHub App's JWT in KMS; it has no inbound
+  rule, no SSH key and no registration Lambdas. See
   [runnerd mode](https://infrahouse.github.io/terraform-aws-actions-runner/runnerd/).
 - **AWS provider 6.33 or later** (`>= 6.33, < 7.0`).
 
@@ -250,6 +251,7 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 | <a name="requirement_aws"></a> [aws](#requirement\_aws) | >= 6.33, < 7.0 |
 | <a name="requirement_null"></a> [null](#requirement\_null) | >= 3.2 |
 | <a name="requirement_random"></a> [random](#requirement\_random) | >= 3.5 |
+| <a name="requirement_time"></a> [time](#requirement\_time) | >= 0.9 |
 | <a name="requirement_tls"></a> [tls](#requirement\_tls) | >= 4.0 |
 
 ## Providers
@@ -259,6 +261,7 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 | <a name="provider_aws"></a> [aws](#provider\_aws) | >= 6.33, < 7.0 |
 | <a name="provider_random"></a> [random](#provider\_random) | >= 3.5 |
 | <a name="provider_terraform"></a> [terraform](#provider\_terraform) | n/a |
+| <a name="provider_time"></a> [time](#provider\_time) | >= 0.9 |
 | <a name="provider_tls"></a> [tls](#provider\_tls) | >= 4.0 |
 
 ## Modules
@@ -269,6 +272,7 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 | <a name="module_instance-profile"></a> [instance-profile](#module\_instance-profile) | registry.infrahouse.com/infrahouse/instance-profile/aws | 2.0.0 |
 | <a name="module_record_metric"></a> [record\_metric](#module\_record\_metric) | ./modules/record_metric | n/a |
 | <a name="module_registration"></a> [registration](#module\_registration) | ./modules/runner_registration | n/a |
+| <a name="module_runnerd_bucket"></a> [runnerd\_bucket](#module\_runnerd\_bucket) | registry.infrahouse.com/infrahouse/s3-bucket/aws | 0.10.0 |
 | <a name="module_runnerd_userdata"></a> [runnerd\_userdata](#module\_runnerd\_userdata) | registry.infrahouse.com/infrahouse/cloud-init/aws | 2.4.1 |
 | <a name="module_userdata"></a> [userdata](#module\_userdata) | registry.infrahouse.com/infrahouse/cloud-init/aws | 2.4.1 |
 
@@ -300,6 +304,7 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 | [aws_iam_role_policy_attachment.runnerd_ssm](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy_attachment) | resource |
 | [aws_key_pair.actions-runner](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/key_pair) | resource |
 | [aws_launch_template.actions-runner](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/launch_template) | resource |
+| [aws_s3_bucket_lifecycle_configuration.runnerd_bucket](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/s3_bucket_lifecycle_configuration) | resource |
 | [aws_security_group.actions-runner](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/security_group) | resource |
 | [aws_sns_topic.alarms](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/sns_topic) | resource |
 | [aws_sns_topic_subscription.alarm_emails](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/sns_topic_subscription) | resource |
@@ -312,6 +317,7 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 | [random_uuid.installation-id](https://registry.terraform.io/providers/hashicorp/random/latest/docs/resources/uuid) | resource |
 | [terraform_data.github_credentials](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
 | [terraform_data.runnerd](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
+| [time_sleep.runnerd_bucket_policy_gone](https://registry.terraform.io/providers/hashicorp/time/latest/docs/resources/sleep) | resource |
 | [tls_private_key.actions-runner](https://registry.terraform.io/providers/hashicorp/tls/latest/docs/resources/private_key) | resource |
 | [aws_ami.selected](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/ami) | data source |
 | [aws_ami.ubuntu](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/ami) | data source |
@@ -323,6 +329,7 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 | [aws_iam_policy_document.required_permissions](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_iam_policy_document.runnerd](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_iam_policy_document.runnerd_assume](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
+| [aws_iam_policy_document.runnerd_bucket](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_partition.current](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/partition) | data source |
 | [aws_region.current](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/region) | data source |
 | [aws_subnet.selected](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/subnet) | data source |
@@ -335,14 +342,14 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 | <a name="input_alarm_emails"></a> [alarm\_emails](#input\_alarm\_emails) | List of email addresses to receive alarm notifications for Lambda function errors. At least one email is required for Lambda error monitoring. | `list(string)` | n/a | yes |
 | <a name="input_alarm_topic_arns"></a> [alarm\_topic\_arns](#input\_alarm\_topic\_arns) | List of existing SNS topic ARNs to fan alarm notifications out to (e.g. PagerDuty, Slack, shared org topics). The module always creates its own topic for alarm\_emails; this list is additive. | `list(string)` | `[]` | no |
 | <a name="input_allowed_drain_time"></a> [allowed\_drain\_time](#input\_allowed\_drain\_time) | The timeout, in seconds, of the registration and deregistration Lambdas. At most 900.<br/>The registration Lambda delivers each new runner's registration token over SSM: it keeps 255 seconds<br/>for the delivery and waits the rest, up to 180, for the instance's SSM agent. Set 430 or more, a wait of<br/>175 seconds, or new runners may fail to register. | `number` | `900` | no |
-| <a name="input_ami_id"></a> [ami\_id](#input\_ami\_id) | AMI id for EC2 instances. By default, latest Ubuntu var.ubuntu\_codename.<br/>Required with enable\_runnerd: a runnerd host boots its image by ID (the image with the slots, SEC-93), never one<br/>the module looks up. | `string` | `null` | no |
+| <a name="input_ami_id"></a> [ami\_id](#input\_ami\_id) | AMI id for EC2 instances. By default, latest Ubuntu var.ubuntu\_codename, with enable\_runnerd too. A runnerd host<br/>on that image makes its own slots, which needs the puppet-code release with SEC-94's part 3d: until then, give a<br/>runnerd pool an image with the slots built in. | `string` | `null` | no |
 | <a name="input_architecture"></a> [architecture](#input\_architecture) | The CPU architecture for the Lambda function; valid values are `x86_64` or `arm64`. | `string` | `"x86_64"` | no |
 | <a name="input_asg_max_size"></a> [asg\_max\_size](#input\_asg\_max\_size) | Maximum number of EC2 instances in the ASG. By default, the number of subnets plus one. | `number` | `null` | no |
 | <a name="input_asg_min_size"></a> [asg\_min\_size](#input\_asg\_min\_size) | Minimal number of EC2 instances in the ASG. By default, the number of subnets. | `number` | `null` | no |
 | <a name="input_autoscaling_scaleout_evaluation_period"></a> [autoscaling\_scaleout\_evaluation\_period](#input\_autoscaling\_scaleout\_evaluation\_period) | The duration, in seconds, that the autoscaling policy will evaluate the scaling conditions before executing a scale-out action. This period helps to prevent unnecessary scaling by allowing time for metrics to stabilize after fluctuations. Default value is 60 seconds. | `number` | `60` | no |
 | <a name="input_autoscaling_step"></a> [autoscaling\_step](#input\_autoscaling\_step) | How many instances to add or remove when the autoscaling policy is triggered. | `number` | `1` | no |
 | <a name="input_cloudwatch_log_group_retention"></a> [cloudwatch\_log\_group\_retention](#input\_cloudwatch\_log\_group\_retention) | Number of days you want to retain log events in the log group. | `number` | `365` | no |
-| <a name="input_enable_runnerd"></a> [enable\_runnerd](#input\_enable\_runnerd) | Launch runnerd hosts instead of one runner per instance (SEC-95). A host runs infrahouse/runnerd, which gives<br/>every job its own VM, restored from a snapshot, in one of the host's slots, and registers the slots' runners<br/>itself. The group is a fixed number of hosts on Spot, with nested virtualization, booting ami\_id, and the host's<br/>role may sign the GitHub App's JWT with github\_app\_kms\_key\_arn. Off by default: the module then creates what it<br/>always has. See docs/runnerd.md. | `bool` | `false` | no |
+| <a name="input_enable_runnerd"></a> [enable\_runnerd](#input\_enable\_runnerd) | Launch runnerd hosts instead of one runner per instance (SEC-95). A host runs infrahouse/runnerd, which gives<br/>every job its own VM, restored from a snapshot, in one of the host's slots, and registers the slots' runners<br/>itself. You say in runnerd what a runner is and how many there are, and pick instance\_type; the module works out<br/>the hosts: a fixed number of them on Spot, with nested virtualization. The host's role may sign the GitHub App's<br/>JWT with github\_app\_kms\_key\_arn. Off by default: the module then creates what it always has. See docs/runnerd.md. | `bool` | `false` | no |
 | <a name="input_environment"></a> [environment](#input\_environment) | Environment name. Passed on as a puppet fact. | `string` | n/a | yes |
 | <a name="input_error_rate_threshold"></a> [error\_rate\_threshold](#input\_error\_rate\_threshold) | Error rate threshold percentage for the runner\_deregistration and record\_metric Lambda error alarms.<br/>They alert when the error rate exceeds this percentage. The runner\_registration alarm fires on any error<br/>and doesn't use it. | `number` | `10` | no |
 | <a name="input_extra_files"></a> [extra\_files](#input\_extra\_files) | Additional files to create on an instance. | <pre>list(<br/>    object(<br/>      {<br/>        content     = string<br/>        path        = string<br/>        permissions = string<br/>      }<br/>    )<br/>  )</pre> | `[]` | no |
@@ -371,8 +378,8 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 | <a name="input_puppet_module_path"></a> [puppet\_module\_path](#input\_puppet\_module\_path) | Path to common puppet modules. | `string` | `"{root_directory}/environments/{environment}/modules:{root_directory}/modules"` | no |
 | <a name="input_puppet_root_directory"></a> [puppet\_root\_directory](#input\_puppet\_root\_directory) | Path where the puppet code is hosted. | `string` | `"/opt/puppet-code"` | no |
 | <a name="input_python_version"></a> [python\_version](#input\_python\_version) | Python runtime for the module's Lambda functions: python3.12 or python3.13.<br/>terraform-aws-lambda-monitored packages manylinux\_2\_28 wheels, which only the Amazon Linux 2023<br/>runtimes can load, so earlier runtimes (python3.11 and older, Amazon Linux 2) are not supported.<br/>See https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtimes.html | `string` | `"python3.12"` | no |
-| <a name="input_root_volume_size"></a> [root\_volume\_size](#input\_root\_volume\_size) | Root volume size in EC2 instance in Gigabytes | `number` | `30` | no |
-| <a name="input_runnerd"></a> [runnerd](#input\_runnerd) | The runnerd hosts, when enable\_runnerd is true; ignored otherwise.<br/>- hosts: how many hosts the group keeps in service, a fixed size.<br/>- slots, slot\_vcpus, slot\_memory\_gb: how many slots a host runs, and each slot's vCPUs and memory in GiB. The<br/>  host's image must have that many slots built in (SEC-93). Every instance type must have slot\_vcpus vCPUs or<br/>  more, and memory for all the slots plus 2 GiB for the host itself: slots may share vCPUs, not memory.<br/>- extra\_instance\_types: instance types besides instance\_type that the group may launch on Spot, for more Spot<br/>  capacity. Each must have nested virtualization and fit the slots, as instance\_type must. | <pre>object({<br/>    hosts                = optional(number, 1)<br/>    slots                = optional(number, 3)<br/>    slot_vcpus           = optional(number, 2)<br/>    slot_memory_gb       = optional(number, 4)<br/>    extra_instance_types = optional(list(string), [])<br/>  })</pre> | `{}` | no |
+| <a name="input_root_volume_size"></a> [root\_volume\_size](#input\_root\_volume\_size) | Root volume size in EC2 instance in Gigabytes. Not with enable\_runnerd: the module works out a host's volume from<br/>its runners and runnerd.runner\_disk\_gb. | `number` | `30` | no |
+| <a name="input_runnerd"></a> [runnerd](#input\_runnerd) | The runners of a runnerd pool, when enable\_runnerd is true; ignored otherwise. You say what a runner is and how<br/>many there are, and the module works out the hosts from instance\_type: the runnerd\_pool output shows them.<br/>- runners: how many jobs can run at once. Every host gets the same number of runners, so the pool can have a few<br/>  more than this, never fewer.<br/>- runner\_vcpus, runner\_memory\_gb, runner\_disk\_gb: the VM a job runs in: its vCPUs, its memory in GiB and its disk<br/>  in GB. A host keeps 2 GiB of memory for itself and shares its vCPUs: at most two runner vCPUs for each of its<br/>  own. Every instance type must have runner\_vcpus vCPUs or more, and memory for one runner beside those 2 GiB.<br/>- runner\_packages, runner\_apt\_repositories, runner\_prepull\_images: what a job finds in its VM besides what<br/>  runnerd's base.yaml sets up: Debian packages, the apt repositories they come from, each with the full<br/>  fingerprint of its key, and images that docker pulls ahead of the jobs. They have the form of runnerd's config<br/>  keys packages, apt\_repositories and prepull\_images (its README, "Slot contents"): a list of strings, a list of<br/>  objects with name, url, suite, components (a list of strings), key\_url and key\_fingerprint, and a list of<br/>  strings. The plan refuses what runnerd would, a key it doesn't know or a number for a string too. The module's<br/>  packages and extra\_repos stay the host's own.<br/>- extra\_instance\_types: instance types besides instance\_type that the group may launch on Spot, for more Spot<br/>  capacity. Each must have nested virtualization. Every host gets the same runners, so the type that fits the<br/>  fewest decides how many.<br/>hosts, slots, slot\_vcpus and slot\_memory\_gb, which 8.0.x took, are refused: see docs/upgrading.md. | <pre>object({<br/>    runners          = optional(number, 3)<br/>    runner_vcpus     = optional(number, 2)<br/>    runner_memory_gb = optional(number, 4)<br/>    runner_disk_gb   = optional(number, 30)<br/>    # any, not list(string) and list(object): Terraform would turn a number into a string and drop a repository's<br/>    # unknown key before the plan could refuse them (runnerd.tf).<br/>    runner_packages         = optional(any, [])<br/>    runner_apt_repositories = optional(any, [])<br/>    runner_prepull_images   = optional(any, [])<br/>    extra_instance_types    = optional(list(string), [])<br/>    # 8.0.x's names. They are here only to be refused (runnerd.tf): Terraform drops an attribute that an object type<br/>    # doesn't name, without an error, and a caller that still set slots = 3 would get the defaults.<br/>    hosts          = optional(any)<br/>    slots          = optional(any)<br/>    slot_vcpus     = optional(any)<br/>    slot_memory_gb = optional(any)<br/>  })</pre> | `{}` | no |
 | <a name="input_subnet_ids"></a> [subnet\_ids](#input\_subnet\_ids) | List of subnet ids where the actions runner instances will be created. | `list(string)` | n/a | yes |
 | <a name="input_tags"></a> [tags](#input\_tags) | A map of tags to add to resources. | `map(string)` | `{}` | no |
 | <a name="input_ubuntu_codename"></a> [ubuntu\_codename](#input\_ubuntu\_codename) | Ubuntu version to use for the actions runner. | `string` | `"noble"` | no |
@@ -397,6 +404,7 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 | <a name="output_registration_token_secret_prefix"></a> [registration\_token\_secret\_prefix](#output\_registration\_token\_secret\_prefix) | Deprecated, to be removed in a major version. The name prefix of the runner registration-token secrets<br/>in AWS Secrets Manager that earlier versions of the module created. This version delivers the token over<br/>SSM and creates no secret; its Lambdas only delete secrets left over from before the upgrade. |
 | <a name="output_runner_role_arn"></a> [runner\_role\_arn](#output\_runner\_role\_arn) | ARN of the runner instance role, the role the runner EC2 instances use, or the runnerd hosts. |
 | <a name="output_runner_role_name"></a> [runner\_role\_name](#output\_runner\_role\_name) | Name of the runner instance role: actions-runner-instance-<pool>, with the same <pool> as<br/>lambda\_role\_name\_prefix. It never matches actions-runner-lambda-*, the prefix of the module's Lambda roles. |
+| <a name="output_runnerd_pool"></a> [runnerd\_pool](#output\_runnerd\_pool) | What the module worked out for a runnerd pool from runnerd.runners, a runner's size and the instance types:<br/>hosts (the group's size), runners\_per\_host, runners (in all: hosts times runners\_per\_host, which can be a few more<br/>than runnerd.runners) and root\_volume\_size (a host's root volume, in GB). null with enable\_runnerd off. |
 <!-- END_TF_DOCS -->
 
 ## Examples

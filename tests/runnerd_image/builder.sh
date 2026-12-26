@@ -1,7 +1,8 @@
 #!/bin/bash
-# The user data of the instance that make runnerd-test-image makes the runnerd test's image from (SEC-95): SEC-93's
-# contract, by the steps 2 to 4 and 7 of "Setup: Linux" in runnerd's README. tests/runnerd_image/__main__.py puts the
-# runnerd commit in the first assignment below, launches the instance, and reads what this prints.
+# The user data of the instance that make runnerd-test-image makes the runnerd test's image from (SEC-95): a host
+# with its slots built in, by the steps 2 to 4 and 7 of "Setup: Linux" in runnerd's README.
+# tests/runnerd_image/__main__.py puts the runnerd commit in the first assignment below, launches the instance, and
+# reads what this prints.
 #
 # Results go to the serial console, one line each: RUNNERD-TEST-IMAGE|<status>|<what>. The last one is BUILT, with the
 # versions the image has, or FAILED: the tool then makes no image. Nothing here reads or holds a credential: the

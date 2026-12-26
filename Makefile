@@ -13,7 +13,7 @@ export PRINT_HELP_PYSCRIPT
 
 TEST_REGION="us-west-2"
 TEST_ROLE="arn:aws:iam::303467602807:role/actions-runner-tester"
-TEST_SELECTOR="token-noble-aws-6"
+TEST_SELECTOR="kms-noble-aws-6"
 # The secret with the private key of infrahouse-actions-runner-test, the tests' own GitHub App, by name, and its
 # region. Only the test role can read it. The kms case of test_module imports it into a new KMS key on every run
 # (SEC-46).
@@ -33,19 +33,27 @@ install-hooks:  ## Install repo hooks
 	@chmod +x .git/hooks/commit-msg
 
 
+# CI runs this on every PR. Two live tests of the pools with runnerd mode off are left to runs by hand, for their hour
+# and a half:
+# - test_module's token case, such a pool that authenticates with a GitHub token. Its kms case, the same pool with a
+#   GitHub App's key, does run here. By hand: make test-clean TEST_SELECTOR=token-noble-aws-6
+# - test_upgrade_from_7_0_1_with_mode_off, that such a pool doesn't change. The offline tests of its rule, in the same
+#   file, do run here. By hand: make test-clean TEST_SELECTOR=test_upgrade_from_7_0_1
 .PHONY: test
-test:  ## Run tests on the module
-		pytest -xvvs \
-			--test-role-arn=${TEST_ROLE} \
-			--github-token $(CI_TEST_TOKEN) \
-			--github-app-pem-secret=${GITHUB_APP_PEM_SECRET} \
-			--github-app-pem-secret-region=${GITHUB_APP_PEM_SECRET_REGION} \
-			tests/test_lambdas.py \
-			tests/test_runnerd_ready.py \
-			tests/test_runnerd_checks.py \
-			tests/test_module.py \
-			tests/test_pool_runners.py \
-			tests/test_upgrade_mode_off.py
+test:  ## Run CI's tests: all but the live token pool and the live upgrade from 7.0.1
+	pytest -xvvs \
+		--deselect="tests/test_module.py::test_module[token-noble-aws-6]" \
+		--deselect=tests/test_upgrade_mode_off.py::test_upgrade_from_7_0_1_with_mode_off \
+		--test-role-arn=${TEST_ROLE} \
+		--github-token $(CI_TEST_TOKEN) \
+		--github-app-pem-secret=${GITHUB_APP_PEM_SECRET} \
+		--github-app-pem-secret-region=${GITHUB_APP_PEM_SECRET_REGION} \
+		tests/test_lambdas.py \
+		tests/test_runnerd_ready.py \
+		tests/test_runnerd_checks.py \
+		tests/test_module.py \
+		tests/test_pool_runners.py \
+		tests/test_upgrade_mode_off.py
 
 
 # pip install -U: a self-hosted runner keeps the packages of earlier runs, and without -U pip keeps any installed
@@ -97,8 +105,9 @@ test-clean:  ## Run a test and destroy resources
 		-k $(TEST_SELECTOR) \
 		tests/test_module.py tests/test_upgrade_mode_off.py 2>&1 | tee pytest-$(shell date +%Y%m%d-%H%M%S)-output.log
 
-# The image test_runnerd_mode's hosts boot, until SEC-93 publishes one: see tests/runnerd_image/__init__.py. By hand
-# only: neither the tests nor CI make it. COPY_FROM=<region> copies that region's image instead of building one.
+# The image test_runnerd_mode's hosts boot, until a host makes its own slots (SEC-95, slice 5): see
+# tests/runnerd_image/__init__.py. By hand only: neither the tests nor CI make it. COPY_FROM=<region> copies that
+# region's image instead of building one.
 REGION ?= $(TEST_REGION)
 COPY_FROM ?=
 

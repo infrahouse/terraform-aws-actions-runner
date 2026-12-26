@@ -19,15 +19,16 @@ locals {
     "ubuntu/images/hvm-ssd-gp3/ubuntu-${var.ubuntu_codename}-*"
   )
 
-  ami_id             = var.ami_id == null ? one(data.aws_ami.ubuntu[*].id) : var.ami_id
+  ami_id             = var.ami_id == null ? data.aws_ami.ubuntu.id : var.ami_id
   instance_memory_gb = ceil(data.aws_ec2_instance_type.this.memory_size / 1024.0)
   # Extra space on root volume for OS, packages, and swap beyond what hibernation needs for RAM
   hibernation_volume_overhead_gb = 10
-  # A runnerd pool's group keeps runnerd.hosts hosts, with room for as many again while it replaces them.
-  asg_min = var.enable_runnerd ? var.runnerd.hosts : (
+  # A runnerd pool's group keeps the hosts the module works out (runnerd.tf), with room for as many again while it
+  # replaces them.
+  asg_min = var.enable_runnerd ? local.runnerd_hosts : (
     var.asg_min_size != null ? var.asg_min_size : length(var.subnet_ids)
   )
-  asg_max = var.enable_runnerd ? 2 * var.runnerd.hosts : (
+  asg_max = var.enable_runnerd ? 2 * local.runnerd_hosts : (
     var.asg_max_size != null ? var.asg_max_size : length(var.subnet_ids) + 1
   )
   # The group's shape. Mode off: a launch template and a warm pool, or Spot through a mixed instances policy when
@@ -86,17 +87,35 @@ locals {
   runnerd_puppet_role          = "runnerd_host"
   runnerd_launch_hookname      = "ready"
   runnerd_termination_hookname = "drain"
-  # The launch hook's time, in seconds, from the launch or from the ready script's heartbeat. From that heartbeat, the
-  # longest wait and every try to complete the hook fit in it (tests/test_runnerd_ready.py). Runners listened 162 s
-  # after boot in SEC-91's test; the wait allows for a slot whose first restore fails and is tried again.
+  # The launch hook's time, in seconds, from the launch or from the ready script's heartbeat.
+  # - From the launch to that heartbeat, the bootstrap: Puppet, which from SEC-94's part 3d also installs Multipass,
+  #   gets the slot image or builds it, and makes the slots. The longest that must succeed is a host that waits for a
+  #   builder that dies at the end of its build, waits out the lock's lease and builds the image itself: about 860 s
+  #   on an m7i-flex.xlarge (docs/runnerd.md, "The times of a start").
+  # - From that heartbeat, the script's longest wait and every try to complete the hook (tests/test_runnerd_ready.py).
+  #   Runners listened 162 s after boot in SEC-91's test; the wait allows for a slot whose first restore fails and is
+  #   tried again.
   runnerd_launch_hook_timeout = 1800
   runnerd_ready_wait_seconds  = 1200
   runnerd_ready_poll_seconds  = 5
   runnerd_ready_retry_seconds = 10
   runnerd_ready_script        = "/usr/local/sbin/runnerd-ready"
-  # Memory an instance type keeps for the host itself, besides the slots': the OS, multipassd and each VM's overhead.
+  # How long the group may have fewer hosts in service than its size before the alarm says so, in minutes. More than
+  # an ordinary first start takes: a new pool's first host, which builds the slot image, is in service about
+  # 11 min 40 s after its launch, and the longest start that must succeed takes about 16 min 30 s.
+  runnerd_hosts_below_size_minutes = 20
+  # Memory an instance type keeps for the host itself, besides the runners': the OS, multipassd and each VM's overhead.
   # SEC-91's host ran 3 slots of 4 GB on 16 GB.
   runnerd_host_memory_reserve_mib = 2048
+  # The runners share a host's vCPUs: at most this many runner vCPUs for each of the type's. Three runners of 2 vCPUs
+  # on 4 is what has run.
+  runnerd_runner_vcpus_per_host_vcpu = 2
+  # A host's root volume, in GB: this much for the host itself, and for each runner its disk and this much beside it.
+  runnerd_host_disk_gb          = 20
+  runnerd_runner_disk_beside_gb = 5
+  # Where the hosts keep the slot image and its lock in the pool's bucket (runnerd_bucket.tf).
+  runnerd_images_prefix = "images/"
+  runnerd_locks_prefix  = "locks/"
   # The GitHub App's JWT is RS256: the signing algorithm the Lambdas' roles, and a runnerd host's, may use.
   github_app_jwt_signing_algorithm = "RSASSA_PKCS1_V1_5_SHA_256"
 

@@ -7,7 +7,7 @@ the upgrade plan. Cleanup destroys the stack with the original 7.0.1 configurati
 
 One stack holds two pools, one for each of the module's two shapes of group: ``warm_pool``, the default, with a warm
 pool, and ``spot``, on Spot with ``on_demand_base_capacity = 0``, as InfraHouse's own pools run. Terraform creates and
-destroys them side by side, which keeps the test short enough for CI's time limit. The pools have no instances
+destroys them side by side, which keeps the test short. It runs by hand (see CLAUDE.md). The pools have no instances
 (``asg_min_size = 0``, no warm pool instance): which resources a plan replaces doesn't depend on how many instances a
 group runs, and a pool with none is quick to create and destroy.
 """
