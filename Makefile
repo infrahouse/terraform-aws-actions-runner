@@ -33,19 +33,30 @@ install-hooks:  ## Install repo hooks
 	@chmod +x .git/hooks/commit-msg
 
 
+# test_module applies a pool with runnerd mode off, once for each way to authenticate, and takes two hours. What only it
+# shows is such a pool at work: a real runner registers, comes back from the warm pool, and leaves GitHub. That is the
+# work of the Lambdas in modules/, so `make test`, which CI runs, leaves it out while modules/ is as on main, and runs
+# it when main can't be read. That a pool with the mode off doesn't change is for
+# test_upgrade_from_7_0_1_with_mode_off to show, and that one always runs.
+# By hand, before a release: make test-clean TEST_SELECTOR=noble-aws-6
 .PHONY: test
-test:  ## Run tests on the module
-		pytest -xvvs \
-			--test-role-arn=${TEST_ROLE} \
-			--github-token $(CI_TEST_TOKEN) \
-			--github-app-pem-secret=${GITHUB_APP_PEM_SECRET} \
-			--github-app-pem-secret-region=${GITHUB_APP_PEM_SECRET_REGION} \
-			tests/test_lambdas.py \
-			tests/test_runnerd_ready.py \
-			tests/test_runnerd_checks.py \
-			tests/test_module.py \
-			tests/test_pool_runners.py \
-			tests/test_upgrade_mode_off.py
+test:  ## Run CI's tests, test_module among them only when modules/ differs from main
+	@leave_out=; \
+	if git fetch --quiet origin main && git diff --quiet FETCH_HEAD -- modules; then \
+		echo "modules/ is as on main: test_module is left out"; \
+		leave_out="--deselect=tests/test_module.py::test_module["; \
+	fi; \
+	pytest -xvvs $${leave_out:+"$$leave_out"} \
+		--test-role-arn=${TEST_ROLE} \
+		--github-token $(CI_TEST_TOKEN) \
+		--github-app-pem-secret=${GITHUB_APP_PEM_SECRET} \
+		--github-app-pem-secret-region=${GITHUB_APP_PEM_SECRET_REGION} \
+		tests/test_lambdas.py \
+		tests/test_runnerd_ready.py \
+		tests/test_runnerd_checks.py \
+		tests/test_module.py \
+		tests/test_pool_runners.py \
+		tests/test_upgrade_mode_off.py
 
 
 # pip install -U: a self-hosted runner keeps the packages of earlier runs, and without -U pip keeps any installed

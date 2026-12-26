@@ -26,7 +26,7 @@ make lint               # Check formatting (black --check + terraform fmt -check
 make docs               # Regenerate README.md via terraform-docs
 make test-keep          # Run integration tests, keep infrastructure after
 make test-clean         # Run integration tests, destroy infrastructure after
-make test                # Run the full CI suite, including pool teardown and mode-off upgrade tests
+make test                # Run CI's suite: test_module only when modules/ differs from main
 make test-migration-keep   # Run migration tests, keep infrastructure
 make test-migration-clean  # Run migration tests, destroy infrastructure
 make clean              # Remove .terraform dirs, lockfiles, pytest cache
@@ -170,6 +170,11 @@ The module supports two auth methods (configured via mutually exclusive variable
 
 Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure lives in `test_data/actions-runner/` (mode off), `test_data/runnerd/` (runnerd mode) and `test_data/mode-off-upgrade/` (the 7.0.1 upgrade proof). Tests run with AWS provider `~> 6.0` and are parametrized by authentication method. The default test selector is `token-noble-aws-6` (set via `TEST_SELECTOR` in the Makefile). `make test` (CI) runs in pytest-infrahouse's default region, us-east-1; the Makefile's local targets in us-west-2.
 
+- `make test` leaves `test_module` out while `modules/` is as on `main` (Aleks, 2026-12-26). Its two pools with the mode
+  off take two hours, and what only they show is such a pool at work: a real runner registers, comes back from the warm
+  pool, and leaves GitHub. `test_upgrade_from_7_0_1_with_mode_off` always runs, until SEC-97 has removed the last pools
+  with the mode off. It has no pool with a KMS key, so a change that breaks only those gets past CI. Run both cases of
+  `test_module` before a release: `make test-clean TEST_SELECTOR=noble-aws-6`.
 - `test_runnerd_mode` applies a runnerd pool of 3 runners of 2 vCPUs and 4 GiB, which the module puts on one host, runs
   a job on it, and has the group replace the host for a new image ID while the job runs. It checks what AWS made
   (`tests/runnerd_checks.py`): the group's size and the `runnerd_pool` output, Spot from the group's mixed instances
