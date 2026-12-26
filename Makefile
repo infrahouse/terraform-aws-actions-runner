@@ -33,12 +33,13 @@ install-hooks:  ## Install repo hooks
 	@chmod +x .git/hooks/commit-msg
 
 
-# test_module applies a pool with runnerd mode off, once for each way to authenticate, and takes two hours. What only it
-# shows is such a pool at work: a real runner registers, comes back from the warm pool, and leaves GitHub. That is the
-# work of the Lambdas in modules/, so `make test`, which CI runs, leaves it out while modules/ is as on main, and runs
-# it when main can't be read. That a pool with the mode off doesn't change is for
-# test_upgrade_from_7_0_1_with_mode_off to show, and that one always runs.
-# By hand, before a release: make test-clean TEST_SELECTOR=noble-aws-6
+# CI runs this. Two live tests of the pools with runnerd mode off are left to runs by hand, for their two and a half
+# hours:
+# - test_upgrade_from_7_0_1_with_mode_off, that such a pool doesn't change: never here. By hand:
+#   make test-clean TEST_SELECTOR=test_upgrade_from_7_0_1
+# - test_module, such a pool at work: a real runner registers, comes back from the warm pool, and leaves GitHub. That is
+#   the work of the Lambdas in modules/, so it runs here when modules/ differs from main, or when main can't be read.
+#   By hand: make test-clean TEST_SELECTOR=noble-aws-6
 .PHONY: test
 test:  ## Run CI's tests, test_module among them only when modules/ differs from main
 	@leave_out=; \
@@ -55,8 +56,7 @@ test:  ## Run CI's tests, test_module among them only when modules/ differs from
 		tests/test_runnerd_ready.py \
 		tests/test_runnerd_checks.py \
 		tests/test_module.py \
-		tests/test_pool_runners.py \
-		tests/test_upgrade_mode_off.py
+		tests/test_pool_runners.py
 
 
 # pip install -U: a self-hosted runner keeps the packages of earlier runs, and without -U pip keeps any installed

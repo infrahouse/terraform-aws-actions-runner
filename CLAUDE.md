@@ -138,9 +138,9 @@ the idle-runner alarms and scaling policies, the key pair, the SSH and ICMP ingr
 `moved.tf` keeps their addresses for mode-off pools.
 
 **With runnerd mode off**, upgrading from 7.0.1 may change only the value of the Auto Scaling group's
-`module_version` tag. `tests/test_upgrade_mode_off.py` applies 7.0.1 and plans this checkout for both pools.
-It rejects every other update, creation, replacement or deletion. A new `count` on an existing resource needs a
-`moved` block and an entry in that test's `MOVED_TO_INDEX_ZERO`.
+`module_version` tag. `tests/test_upgrade_mode_off.py`, which runs by hand, applies 7.0.1 and plans this checkout for
+both pools. It rejects every other update, creation, replacement or deletion. A new `count` on an existing resource
+needs a `moved` block and an entry in that test's `MOVED_TO_INDEX_ZERO`.
 
 ### Authentication Flow
 
@@ -170,11 +170,12 @@ The module supports two auth methods (configured via mutually exclusive variable
 
 Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure lives in `test_data/actions-runner/` (mode off), `test_data/runnerd/` (runnerd mode) and `test_data/mode-off-upgrade/` (the 7.0.1 upgrade proof). Tests run with AWS provider `~> 6.0` and are parametrized by authentication method. The default test selector is `token-noble-aws-6` (set via `TEST_SELECTOR` in the Makefile). `make test` (CI) runs in pytest-infrahouse's default region, us-east-1; the Makefile's local targets in us-west-2.
 
-- `make test` leaves `test_module` out while `modules/` is as on `main` (Aleks, 2026-12-26). Its two pools with the mode
-  off take two hours, and what only they show is such a pool at work: a real runner registers, comes back from the warm
-  pool, and leaves GitHub. `test_upgrade_from_7_0_1_with_mode_off` always runs, until SEC-97 has removed the last pools
-  with the mode off. It has no pool with a KMS key, so a change that breaks only those gets past CI. Run both cases of
-  `test_module` before a release: `make test-clean TEST_SELECTOR=noble-aws-6`.
+- `make test`, which CI runs, leaves out the two live tests of the pools with the mode off (Aleks, 2026-12-26), for
+  their two and a half hours. By hand, each with `make test-clean`:
+  - `TEST_SELECTOR=test_upgrade_from_7_0_1`: such a pool doesn't change. CI never runs it, so a change that breaks these
+    pools gets past CI.
+  - `TEST_SELECTOR=noble-aws-6`, both cases of `test_module`: such a pool at work. A real runner registers, comes back
+    from the warm pool, and leaves GitHub. CI runs it only when `modules/` differs from `main`.
 - `test_runnerd_mode` applies a runnerd pool of 3 runners of 2 vCPUs and 4 GiB, which the module puts on one host, runs
   a job on it, and has the group replace the host for a new image ID while the job runs. It checks what AWS made
   (`tests/runnerd_checks.py`): the group's size and the `runnerd_pool` output, Spot from the group's mixed instances
