@@ -26,7 +26,7 @@ make lint               # Check formatting (black --check + terraform fmt -check
 make docs               # Regenerate README.md via terraform-docs
 make test-keep          # Run integration tests, keep infrastructure after
 make test-clean         # Run integration tests, destroy infrastructure after
-make test                # Run CI's suite: test_module only when modules/ differs from main
+make test                # Run CI's suite: all but the live token pool and the live upgrade from 7.0.1
 make test-migration-keep   # Run migration tests, keep infrastructure
 make test-migration-clean  # Run migration tests, destroy infrastructure
 make clean              # Remove .terraform dirs, lockfiles, pytest cache
@@ -169,14 +169,15 @@ The module supports two auth methods (configured via mutually exclusive variable
 
 ## Testing
 
-Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure lives in `test_data/actions-runner/` (mode off), `test_data/runnerd/` (runnerd mode) and `test_data/mode-off-upgrade/` (the 7.0.1 upgrade proof). Tests run with AWS provider `~> 6.0` and are parametrized by authentication method. The default test selector is `token-noble-aws-6` (set via `TEST_SELECTOR` in the Makefile). `make test` (CI) runs in pytest-infrahouse's default region, us-east-1; the Makefile's local targets in us-west-2.
+Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure lives in `test_data/actions-runner/` (mode off), `test_data/runnerd/` (runnerd mode) and `test_data/mode-off-upgrade/` (the 7.0.1 upgrade proof). Tests run with AWS provider `~> 6.0` and are parametrized by authentication method. The default test selector is `kms-noble-aws-6` (set via `TEST_SELECTOR` in the Makefile). `make test` (CI) runs in pytest-infrahouse's default region, us-east-1; the Makefile's local targets in us-west-2.
 
-- `make test`, which CI runs, leaves out the two live tests of the pools with the mode off (Aleks, 2026-12-26), for
-  their two and a half hours. By hand, each with `make test-clean`:
-  - `TEST_SELECTOR=test_upgrade_from_7_0_1`: such a pool doesn't change. CI never runs it, so a change that breaks these
-    pools gets past CI. CI does run the offline tests of its rule, `TestModeOffPlan`.
-  - `TEST_SELECTOR=noble-aws-6`, both cases of `test_module`: such a pool at work. A real runner registers, comes back
-    from the warm pool, and leaves GitHub. CI runs it only when `modules/` differs from `main`.
+- `make test`, which CI runs on every PR, leaves out two live tests of the pools with the mode off (Aleks, 2026-12-26),
+  for their hour and a half. It still runs two live pools: `test_module[kms-noble-aws-6]`, a pool with the mode off at
+  work (a real runner registers, comes back from the warm pool, and leaves GitHub), and `test_runnerd_mode`. By hand,
+  each with `make test-clean`:
+  - `TEST_SELECTOR=token-noble-aws-6`: the same pool as the kms case, authenticating with a GitHub token.
+  - `TEST_SELECTOR=test_upgrade_from_7_0_1`: a pool with the mode off doesn't change. CI does run the offline tests of
+    its rule, `TestModeOffPlan`, but a change that replaces or updates such a pool's resources can get past CI.
 - `test_runnerd_mode` applies a runnerd pool of 3 runners of 2 vCPUs and 4 GiB, which the module puts on one host, runs
   a job on it, and has the group replace the host for a new image ID while the job runs. It checks what AWS made
   (`tests/runnerd_checks.py`): the group's size and the `runnerd_pool` output, Spot from the group's mixed instances

@@ -13,7 +13,7 @@ export PRINT_HELP_PYSCRIPT
 
 TEST_REGION="us-west-2"
 TEST_ROLE="arn:aws:iam::303467602807:role/actions-runner-tester"
-TEST_SELECTOR="token-noble-aws-6"
+TEST_SELECTOR="kms-noble-aws-6"
 # The secret with the private key of infrahouse-actions-runner-test, the tests' own GitHub App, by name, and its
 # region. Only the test role can read it. The kms case of test_module imports it into a new KMS key on every run
 # (SEC-46).
@@ -33,21 +33,16 @@ install-hooks:  ## Install repo hooks
 	@chmod +x .git/hooks/commit-msg
 
 
-# CI runs this. Two live tests of the pools with runnerd mode off are left to runs by hand, for their two and a half
-# hours:
-# - test_upgrade_from_7_0_1_with_mode_off, that such a pool doesn't change: never here. The offline tests of its rule,
-#   in the same file, do run here. By hand: make test-clean TEST_SELECTOR=test_upgrade_from_7_0_1
-# - test_module, such a pool at work: a real runner registers, comes back from the warm pool, and leaves GitHub. That is
-#   the work of the Lambdas in modules/, so it runs here when modules/ differs from main, or when main can't be read.
-#   By hand: make test-clean TEST_SELECTOR=noble-aws-6
+# CI runs this on every PR. Two live tests of the pools with runnerd mode off are left to runs by hand, for their hour
+# and a half:
+# - test_module's token case, such a pool that authenticates with a GitHub token. Its kms case, the same pool with a
+#   GitHub App's key, does run here. By hand: make test-clean TEST_SELECTOR=token-noble-aws-6
+# - test_upgrade_from_7_0_1_with_mode_off, that such a pool doesn't change. The offline tests of its rule, in the same
+#   file, do run here. By hand: make test-clean TEST_SELECTOR=test_upgrade_from_7_0_1
 .PHONY: test
-test:  ## Run CI's tests, test_module among them only when modules/ differs from main
-	@leave_out=; \
-	if git fetch --quiet origin main && git diff --quiet FETCH_HEAD -- modules; then \
-		echo "modules/ is as on main: test_module is left out"; \
-		leave_out="--deselect=tests/test_module.py::test_module["; \
-	fi; \
-	pytest -xvvs $${leave_out:+"$$leave_out"} \
+test:  ## Run CI's tests: all but the live token pool and the live upgrade from 7.0.1
+	pytest -xvvs \
+		--deselect="tests/test_module.py::test_module[token-noble-aws-6]" \
 		--deselect=tests/test_upgrade_mode_off.py::test_upgrade_from_7_0_1_with_mode_off \
 		--test-role-arn=${TEST_ROLE} \
 		--github-token $(CI_TEST_TOKEN) \
