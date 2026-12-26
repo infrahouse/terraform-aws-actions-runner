@@ -1854,6 +1854,19 @@ class RunnerdPool:
         assert not plan.get("resource_changes"), plan["resource_changes"]
         return plan["planned_values"]["outputs"]["runnerd_pool"]["value"]
 
+    @staticmethod
+    def plan_errors(flat_output: str) -> List[str]:
+        """
+        Return the errors of a plan of the validation root that the module makes itself. The others are the AWS
+        provider's: the root has no account to read, or a subnet that isn't there, so reading a data source fails.
+
+        :param flat_output: The plan's output, with whitespace collapsed.
+        :return: The start of each error that isn't of a data source's reading.
+        """
+        return re.findall(
+            r"\bError: (?!reading |no matching EC2 Subnet found)(.{1,200})", flat_output
+        )
+
 
 # SEC-95, slice 4: the hosts the module works out. The first eight are the ticket's own table, by EC2's report of the
 # types: an m7i-flex.large has 2 vCPUs and 8 GiB, an xlarge 4 and 16, a 2xlarge 8 and 32, a c7i-flex.2xlarge 8 and 16.
@@ -2178,19 +2191,6 @@ def test_runnerd_known_after_apply_plans(validation_root):
     assert "Resource precondition failed" not in flat_output, flat_output
 
 
-def _plan_errors(flat_output: str) -> List[str]:
-    """
-    Return the errors of a plan of the validation root that the module makes itself. The others are the AWS provider's:
-    the root has no account to read, or a subnet that isn't there, so reading a data source fails.
-
-    :param flat_output: The plan's output, with whitespace collapsed.
-    :return: The start of each error that isn't of a data source's reading.
-    """
-    return re.findall(
-        r"\bError: (?!reading |no matching EC2 Subnet found)(.{1,200})", flat_output
-    )
-
-
 @pytest.mark.parametrize(
     "runnerd",
     [RUNNERD_REFUSED_NUMBERS, RUNNERD_CONTENTS_NOT_LISTS],
@@ -2212,7 +2212,7 @@ def test_runnerd_is_ignored_with_the_mode_off(
     flat_output = _plan_validation_root(validation_root)
     # The provider configured, so Terraform got to the mode's locals, which read no data source with the mode off.
     assert "Error: reading EC2 Subnet" in flat_output, flat_output
-    assert not _plan_errors(flat_output), flat_output
+    assert not RunnerdPool.plan_errors(flat_output), flat_output
 
 
 def test_runnerd_refused_numbers_break_no_arithmetic(
@@ -2239,7 +2239,7 @@ def test_runnerd_refused_numbers_break_no_arithmetic(
     flat_output = _plan_validation_root(
         aws_validation_root, RunnerdInputs(boto3_session, aws_region).aws_credentials
     )
-    errors = _plan_errors(flat_output)
+    errors = RunnerdPool.plan_errors(flat_output)
     assert len(errors) == 1, flat_output
     assert errors[0].startswith("Resource precondition failed"), flat_output
     assert RUNNERD_INPUT_ERROR in flat_output, flat_output
