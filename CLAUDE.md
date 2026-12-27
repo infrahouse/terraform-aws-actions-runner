@@ -88,6 +88,10 @@ disk. Its resources are in `runnerd.tf` and `runnerd_bucket.tf`:
 - No rule of the mode is a variable `validation`: a pool with the mode off ignores `runnerd`, whatever is in it.
   Terraform works out the mode's locals for such a pool too, so none may fail on a value that the mode refuses:
   `local.runnerd_numbers` has 1 for a number under 1.
+- The `runnerd_pool` output's precondition refuses a root volume over gp3's 65536 GB, with `runner_disk_gb` in the
+  message. It isn't with the others in `terraform_data.runnerd`, because it needs what EC2 reports, and they must fail
+  before Terraform has read that. Terraform checks it whether or not the caller reads the output. A `runner_disk_gb`
+  under the slot image's own disk is documented only: the plan doesn't know the image.
 - The contents' type is `any`, so that the plan can refuse what runnerd would: `list(string)` turns a number into a
   string, and `list(object)` drops an unknown key. The locals carry each value as its JSON, because one expression over
   values of different types turns them into one type. A variable that passes the contents on (the example's, the test
@@ -195,7 +199,7 @@ Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure live
   a new runner version.
 - Its job is `.github/workflows/runnerd-slot-job.yml`, started by a branch the test pushes on the checkout's commit: push your commit before you run the test. The token needs the classic scope `public_repo` or `repo`.
 - The plan-time tests need no AWS, except `test_runnerd_instance_type_checked_at_plan`,
-  `test_runnerd_refused_numbers_break_no_arithmetic`, `test_runnerd_pool_worked_out_at_plan` and
-  `test_runnerd_root_volume_is_no_smaller_than_the_images`, which read instance types and images with the test role and
-  create nothing. The last two plan with `-target` on the data sources that the `runnerd_pool` output reads, so they
-  need no subnet.
+  `test_runnerd_volume_over_the_largest_refused_at_plan`, `test_runnerd_refused_numbers_break_no_arithmetic`,
+  `test_runnerd_pool_worked_out_at_plan` and `test_runnerd_root_volume_is_no_smaller_than_the_images`, which read
+  instance types and images with the test role and create nothing. The last two plan with `-target` on the data sources
+  that the `runnerd_pool` output reads, so they need no subnet.

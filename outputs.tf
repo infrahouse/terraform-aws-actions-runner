@@ -101,4 +101,17 @@ output "runnerd_pool" {
     runners          = local.runnerd_hosts * local.runnerd_runners_per_host
     root_volume_size = local.runnerd_root_volume_gb
   } : null
+
+  # EC2 would refuse every host that the group launches. Here, not in terraform_data.runnerd: the volume comes from what
+  # EC2 reports of the instance types and the image, and a check there would hold the mode's other rules back until
+  # Terraform has read that.
+  precondition {
+    condition     = var.enable_runnerd ? local.runnerd_root_volume_gb <= local.runnerd_largest_volume_gb : true
+    error_message = <<-EOT
+      runnerd.runner_disk_gb is too large: a host's runners, ${local.runnerd_runners_per_host} with
+      ${var.runnerd.runner_disk_gb} GB each, need a root volume of ${local.runnerd_root_volume_gb} GB, and EC2's largest
+      gp3 volume has ${local.runnerd_largest_volume_gb}.
+      Set a smaller runnerd.runner_disk_gb. It is in GB, not in MB.
+    EOT
+  }
 }

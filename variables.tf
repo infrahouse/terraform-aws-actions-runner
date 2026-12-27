@@ -105,6 +105,8 @@ variable "runnerd" {
     - runner_vcpus, runner_memory_gb, runner_disk_gb: the VM a job runs in: its vCPUs, its memory in GiB and its disk
       in GB. A host keeps 2 GiB of memory for itself and shares its vCPUs: at most two runner vCPUs for each of its
       own. Every instance type must have runner_vcpus vCPUs or more, and memory for one runner beside those 2 GiB.
+      runner_disk_gb must not be smaller than the disk that the slot image was made with (15 GB in SEC-91's test). The
+      plan can't tell: once hosts make their own slots, a host with a smaller one never gets ready.
     - runner_packages, runner_apt_repositories, runner_prepull_images: what a job finds in its VM besides what
       runnerd's base.yaml sets up: Debian packages, the apt repositories they come from, each with the full
       fingerprint of its key, and images that docker pulls ahead of the jobs. They have the form of runnerd's config

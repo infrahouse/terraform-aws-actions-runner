@@ -76,7 +76,11 @@ complete root module.
     - `runners` (default 3): how many jobs can run at once. Every host gets the same number of runners, so the pool
       can have a few more than this, never fewer.
     - `runner_vcpus` (default 2), `runner_memory_gb` (default 4), `runner_disk_gb` (default 30): the VM a job runs in:
-      its vCPUs, its memory in GiB and its disk in GB. Whole numbers, 1 or more.
+      its vCPUs, its memory in GiB and its disk in GB. Whole numbers, 1 or more. The disk has two more limits:
+        - **Not smaller than the disk the slot image was made with**, 15 GB in SEC-91's test: runnerd can't make a slot
+          with a smaller one. The plan doesn't know the image, so it can't tell. Once hosts make their own slots, a
+          host with such a disk never gets ready.
+        - **Not so large that a host's root volume is over 65536 GB**, EC2's largest gp3 volume. The plan refuses that.
     - `runner_packages`, `runner_apt_repositories`, `runner_prepull_images` (default none):
       [what a job finds in its VM](#what-a-job-finds-in-its-vm).
     - `extra_instance_types` (default none): more instance types for the group's Spot requests.
@@ -158,7 +162,7 @@ From what EC2 reports of the instance types, at plan:
 3. **The runners of a host**: `runners` divided by the hosts, rounded up. They are spread evenly, so the pool can
    have a few more runners than you asked for.
 4. **A host's root volume**, in GB: 20 + the runners of a host × (`runner_disk_gb` + 5), and never less than the
-   image's own volume.
+   image's own volume. The plan refuses one over 65536 GB, which EC2 doesn't make.
 
 | `instance_type` | `runners` | Each: vCPUs, GiB, disk GB | Hosts | Per host | In all | Volume, GB |
 |---|---|---|---|---|---|---|

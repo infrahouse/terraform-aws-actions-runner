@@ -817,6 +817,7 @@ RUNNERD_APT_AUTH_ERROR = (
 RUNNERD_NESTED_VIRTUALIZATION_ERROR = "has no nested virtualization"
 RUNNERD_MEMORY_ERROR = "lacks the memory for one runner"
 RUNNERD_VCPUS_ERROR = "lacks the vCPUs for one runner"
+RUNNERD_VOLUME_ERROR = "runnerd.runner_disk_gb is too large"
 MODULE_INPUT_ERRORS = [
     PYTHON_VERSION_ERROR,
     CREDENTIALS_NONE_ERROR,
@@ -833,6 +834,7 @@ MODULE_INPUT_ERRORS = [
     RUNNERD_NESTED_VIRTUALIZATION_ERROR,
     RUNNERD_MEMORY_ERROR,
     RUNNERD_VCPUS_ERROR,
+    RUNNERD_VOLUME_ERROR,
 ]
 
 # Credential inputs for the validation root. The ARNs are well formed but name nothing: the
@@ -2015,6 +2017,65 @@ def test_runnerd_root_volume_is_no_smaller_than_the_images(
         runnerd_pool_root, RunnerdInputs(boto3_session, aws_region).aws_credentials
     )
     assert planned == pool.output, (image, planned)
+
+
+@pytest.mark.parametrize(
+    "enabled, runners, disk_gb, volume_gb",
+    [
+        # EC2's largest gp3 volume has 65536 GB: 20 for the host, and the runner's disk with 5 beside it.
+        pytest.param(True, 1, 65511, None, id="the-largest"),
+        pytest.param(True, 1, 65512, 65537, id="one-gb-over"),
+        # 30 GB for each of three runners, written in MB.
+        pytest.param(True, 3, 30000, 90035, id="megabytes"),
+        # A pool with the mode off ignores runnerd.
+        pytest.param(False, 3, 30000, None, id="mode-off"),
+    ],
+)
+def test_runnerd_volume_over_the_largest_refused_at_plan(
+    aws_validation_root: str,
+    boto3_session: boto3.Session,
+    aws_region: str,
+    enabled: bool,
+    runners: int,
+    disk_gb: int,
+    volume_gb: Optional[int],
+) -> None:
+    """
+    SEC-95, slice 4: a runner's disk with which a host's root volume would be larger than EC2 makes one fails the plan.
+    Otherwise EC2 would refuse every host that the group launches.
+
+    The pool boots Canonical's image, whose volume the plan reads. The root doesn't pass ``runnerd_pool`` on: the check
+    is made whether or not the caller reads the output.
+
+    :param aws_validation_root: Directory with the initialized validation root.
+    :param boto3_session: Session with the test role's credentials.
+    :param aws_region: The test's region.
+    :param enabled: The module's ``enable_runnerd``.
+    :param runners: The pool's runners, which fit on one m7i-flex.xlarge.
+    :param disk_gb: A runner's disk.
+    :param volume_gb: The volume that the plan refuses, ``None`` if it refuses none.
+    """
+    _write_validation_root(
+        aws_validation_root,
+        {
+            "enable_runnerd": enabled,
+            "instance_type": "m7i-flex.xlarge",
+            "runnerd": {"runners": runners, "runner_disk_gb": disk_gb},
+        },
+        RUNNERD_CREDENTIALS,
+        aws_region=aws_region,
+    )
+    flat_output = _plan_validation_root(
+        aws_validation_root, RunnerdInputs(boto3_session, aws_region).aws_credentials
+    )
+
+    # The plan got as far as the account, whose placeholder subnet isn't there.
+    assert "no matching EC2 Subnet found" in flat_output, flat_output
+    if volume_gb is None:
+        assert not RunnerdPool.plan_errors(flat_output), flat_output
+    else:
+        assert RUNNERD_VOLUME_ERROR in flat_output, flat_output
+        assert f"a root volume of {volume_gb} GB" in flat_output, flat_output
 
 
 @pytest.mark.parametrize(

@@ -113,6 +113,8 @@ locals {
   # A host's root volume, in GB: this much for the host itself, and for each runner its disk and this much beside it.
   runnerd_host_disk_gb          = 20
   runnerd_runner_disk_beside_gb = 5
+  # The largest gp3 volume EC2 makes, in GB.
+  runnerd_largest_volume_gb = 65536
   # Where the hosts keep the slot image and its lock in the pool's bucket (runnerd_bucket.tf).
   runnerd_images_prefix = "images/"
   runnerd_locks_prefix  = "locks/"
