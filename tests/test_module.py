@@ -896,96 +896,136 @@ RUNNER_APT_REPOSITORY = {
     "key_url": "https://apt.example.com/key.gpg",
     "key_fingerprint": "0123456789ABCDEF0123456789ABCDEF01234567",
 }
-# Contents that runnerd refuses when it reads its config, by the input they are in: each value with the words of the
-# plan's error that name it. A value is a package, an image, or a repository's changed keys, None for no repository.
+# In every kind of refused value below: a caller may write a password or a token in any of them, and a plan's output
+# goes to CI logs and pull request comments. No error may repeat it.
+RUNNERD_SECRET = "hunter2"
+# Contents that runnerd refuses when it reads its config, by the input they are in: each value with what the plan's
+# error says of it, after the input and the value's index in it. None: the plan has nothing against it. A value is a
+# package, an image, or a repository's changed keys; what isn't a dict takes the place of a repository.
 RUNNERD_REFUSED_CONTENTS = {
     "runner_packages": [
-        ("Golang", '"Golang" isn\'t a Debian package name'),
-        ("g", '"g" isn\'t a Debian package name'),
+        ("Golang", " isn't a Debian package name"),
+        ("g", " isn't a Debian package name"),
         # apt-get install reads a trailing - as a package to remove, and a leading one as an option.
-        ("golang-", '"golang-" isn\'t a Debian package name'),
-        ("-golang", '"-golang" isn\'t a Debian package name'),
-        ("golang nodejs", '"golang nodejs" isn\'t a Debian package name'),
-        ("golang;id", '"golang;id" isn\'t a Debian package name'),
-        ("$(id)", '"$(id)" isn\'t a Debian package name'),
+        ("golang-", " isn't a Debian package name"),
+        ("-golang", " isn't a Debian package name"),
+        ("golang nodejs", " isn't a Debian package name"),
+        ("golang;id", " isn't a Debian package name"),
+        ("$(id)", " isn't a Debian package name"),
         # The end of the name is the end of the text, not the place before a last line feed.
-        ("golang\n", '"golang\\n" isn\'t a Debian package name'),
+        ("golang\n", " isn't a Debian package name"),
+        (
+            f"https://ci:{RUNNERD_SECRET}@apt.example.com/tool.deb",
+            " isn't a Debian package name",
+        ),
         # runnerd takes strings only. Terraform would turn these into strings, and hide them, for a list(string).
-        (12, "12 isn't a string"),
-        (True, "true isn't a string"),
-        (None, "null isn't a string"),
+        (12, " isn't a string"),
+        (True, " isn't a string"),
+        (None, " isn't a string"),
+        ({"tool": RUNNERD_SECRET}, " isn't a string"),
     ],
     "runner_prepull_images": [
-        ("postgres 18", '"postgres 18" isn\'t an image'),
-        ("Postgres:18", '"Postgres:18" isn\'t an image'),
-        ("postgres:18;id", '"postgres:18;id" isn\'t an image'),
-        ("postgres@sha256:abc", '"postgres@sha256:abc" isn\'t an image'),
-        ("-postgres", '"-postgres" isn\'t an image'),
-        ("ghcr.io/" + "a" * 250, "is over 255 characters"),
-        (18, "18 isn't a string"),
-        (["postgres:18"], '["postgres:18"] isn\'t a string'),
+        ("postgres 18", " isn't an image"),
+        ("Postgres:18", " isn't an image"),
+        ("postgres:18;id", " isn't an image"),
+        ("postgres@sha256:abc", " isn't an image"),
+        ("-postgres", " isn't an image"),
+        (f"ci:{RUNNERD_SECRET}@registry.example.com/tool:1", " isn't an image"),
+        (f"ghcr.io/{RUNNERD_SECRET}/" + "a" * 250, " is over 255 characters"),
+        (18, " isn't a string"),
+        ([f"ci:{RUNNERD_SECRET}@registry.example.com/tool:1"], " isn't a string"),
     ],
     "runner_apt_repositories": [
-        ({"name": "Example_1"}, "name: \"Example_1\" isn't a repository's name"),
-        ({"name": "a" * 64}, f'name: "{"a" * 64}" isn\'t a repository\'s name'),
+        ({"name": "Example_1"}, ".name isn't a repository's name"),
+        ({"name": "a" * 64}, ".name isn't a repository's name"),
+        (
+            {"name": f"https://ci:{RUNNERD_SECRET}@apt.example.com/"},
+            ".name isn't a repository's name",
+        ),
         (
             {"name": "http", "url": "http://apt.example.com/"},
-            'url: "http://apt.example.com/" isn\'t an https URL',
+            ".url isn't an https URL",
+        ),
+        # How a private repository's address is mostly written.
+        (
+            {
+                "name": "password",
+                "url": f"https://ci:{RUNNERD_SECRET}@apt.example.com/",
+            },
+            ".url isn't an https URL",
         ),
         (
-            {"name": "user", "url": "https://user@apt.example.com/"},
-            'url: "https://user@apt.example.com/" isn\'t an https URL',
+            {"name": "query", "url": f"https://apt.example.com/?a={RUNNERD_SECRET}"},
+            ".url isn't an https URL",
         ),
         (
-            {"name": "query", "url": "https://apt.example.com/?a=1"},
-            'url: "https://apt.example.com/?a=1" isn\'t an https URL',
+            {
+                "name": "key-token",
+                "key_url": f"https://apt.example.com/key?token={RUNNERD_SECRET}",
+            },
+            ".key_url isn't an https URL",
         ),
         (
             {"name": "fragment", "key_url": "https://apt.example.com/key#1"},
-            'key_url: "https://apt.example.com/key#1" isn\'t an https URL',
+            ".key_url isn't an https URL",
         ),
-        ({"name": "suite", "suite": "no ble"}, 'suite: "no ble" isn\'t a suite'),
+        (
+            {"name": "suite", "suite": f"no {RUNNERD_SECRET}"},
+            ".suite isn't a suite or a component",
+        ),
         (
             {"name": "no-components", "components": []},
-            'repository "no-components": components must be a list of one or more',
+            ".components must be a list of one or more",
         ),
         (
-            {"name": "components-a-string", "components": "main"},
-            'repository "components-a-string": components must be a list of one or more',
+            {"name": "components-a-string", "components": f"main {RUNNERD_SECRET}"},
+            ".components must be a list of one or more",
         ),
         (
             {"name": "component-a-number", "components": ["main", 1.5]},
-            "components: 1.5 isn't a string",
+            ".components[1] isn't a string",
         ),
         (
-            {"name": "component", "components": ["main", "non free"]},
-            'components: "non free" isn\'t a suite or a component',
+            {"name": "component", "components": ["main", f"non {RUNNERD_SECRET}"]},
+            ".components[1] isn't a suite or a component",
         ),
         (
             {"name": "short-fingerprint", "key_fingerprint": "0123456789ABCDEF"},
-            "key_fingerprint: \"0123456789ABCDEF\" isn't a key's full fingerprint",
+            ".key_fingerprint isn't a key's full fingerprint",
         ),
         (
             {
                 "name": "spaced-fingerprint",
                 "key_fingerprint": "0123 4567 89AB CDEF 0123 4567 89AB CDEF 0123 4567",
             },
-            "isn't a key's full fingerprint",
+            ".key_fingerprint isn't a key's full fingerprint",
         ),
-        ({"name": "suite-a-number", "suite": 24.04}, "suite: 24.04 isn't a string"),
-        # A key that runnerd doesn't take. An object type would drop it without a word.
         (
-            {"name": "unknown-key", "unexpected": True},
-            'repository "unknown-key" has unexpected, which runnerd doesn\'t take',
+            {"name": "not-a-fingerprint", "key_fingerprint": RUNNERD_SECRET},
+            ".key_fingerprint isn't a key's full fingerprint",
+        ),
+        ({"name": "suite-a-number", "suite": 24.04}, ".suite isn't a string"),
+        (
+            {"name": "url-an-object", "url": {"password": RUNNERD_SECRET}},
+            ".url isn't a string",
+        ),
+        # A key that runnerd doesn't take, by its name alone. An object type would drop it without a word.
+        (
+            {"name": "unknown-key", "password": RUNNERD_SECRET},
+            " has password, which runnerd doesn't take",
         ),
         (
             {"name": "unknown-keys", "arch": "amd64", "Suite": None},
-            'repository "unknown-keys" has Suite, arch, which runnerd doesn\'t take',
+            " has Suite, arch, which runnerd doesn't take",
         ),
         # Two of one name: the second would take the first's keyring and source.
-        ({"name": "twice"}, 'two repositories are named "twice"'),
-        ({"name": "twice"}, 'two repositories are named "twice"'),
-        (None, "null isn't a repository"),
+        ({"name": "example"}, None),
+        ({"name": "example"}, ".name is an earlier repository's name too"),
+        (None, " isn't a repository"),
+        (
+            f"deb https://ci:{RUNNERD_SECRET}@apt.example.com/ noble main",
+            " isn't a repository",
+        ),
     ],
 }
 # The numbers of runnerd, each one that the mode refuses. The module divides by three of them.
@@ -997,9 +1037,11 @@ RUNNERD_REFUSED_NUMBERS = {
 }
 # What isn't a list at all, by input: runnerd takes each only as a list.
 RUNNERD_CONTENTS_NOT_LISTS = {
-    "runner_packages": "golang",
-    "runner_prepull_images": {"postgres": "postgres:18"},
-    "runner_apt_repositories": RUNNER_APT_REPOSITORY,
+    "runner_packages": f"golang {RUNNERD_SECRET}",
+    "runner_prepull_images": {
+        "tool": f"ci:{RUNNERD_SECRET}@registry.example.com/tool:1"
+    },
+    "runner_apt_repositories": {**RUNNER_APT_REPOSITORY, "password": RUNNERD_SECRET},
 }
 # Contents that runnerd takes: every form at its edges.
 RUNNERD_CONTENTS = {
@@ -1472,68 +1514,38 @@ RUNNERD_REFUSALS = [
         ],
         id="runnerd-8.0.1-documented-call",
     ),
-    # What a job finds in its VM: a value that runnerd would refuse fails the plan, with the input's name. One plan
-    # for each input, with every refused value in it: each has its own words in the error.
-    pytest.param(
-        {
-            **RUNNERD_ARGUMENTS,
-            "runnerd": {
-                "runner_packages": [
-                    value for value, _ in RUNNERD_REFUSED_CONTENTS["runner_packages"]
-                ]
-            },
-        },
-        RUNNERD_CREDENTIALS,
-        [
-            "Resource precondition failed",
-            RUNNERD_CONTENTS_ERROR,
-            *[
-                f"runnerd.runner_packages: {said}"
-                for _, said in RUNNERD_REFUSED_CONTENTS["runner_packages"]
-            ],
-        ],
-        id="runnerd-runner-packages",
-    ),
-    pytest.param(
-        {
-            **RUNNERD_ARGUMENTS,
-            "runnerd": {
-                "runner_prepull_images": [
-                    value
-                    for value, _ in RUNNERD_REFUSED_CONTENTS["runner_prepull_images"]
-                ]
-            },
-        },
-        RUNNERD_CREDENTIALS,
-        [
-            "Resource precondition failed",
-            RUNNERD_CONTENTS_ERROR,
-            "runnerd.runner_prepull_images:",
-            *[said for _, said in RUNNERD_REFUSED_CONTENTS["runner_prepull_images"]],
-        ],
-        id="runnerd-runner-prepull-images",
-    ),
-    pytest.param(
-        {
-            **RUNNERD_ARGUMENTS,
-            "runnerd": {
-                "runner_apt_repositories": [
-                    changed and {**RUNNER_APT_REPOSITORY, **changed}
-                    for changed, _ in RUNNERD_REFUSED_CONTENTS[
-                        "runner_apt_repositories"
+    # What a job finds in its VM: a value that runnerd would refuse fails the plan, which says where it is. One plan for
+    # each input, with every refused value in it.
+    *[
+        pytest.param(
+            {
+                **RUNNERD_ARGUMENTS,
+                "runnerd": {
+                    name: [
+                        (
+                            {**RUNNER_APT_REPOSITORY, **value}
+                            if name == "runner_apt_repositories"
+                            and isinstance(value, dict)
+                            else value
+                        )
+                        for value, _ in refused
                     ]
-                ]
+                },
             },
-        },
-        RUNNERD_CREDENTIALS,
-        [
-            "Resource precondition failed",
-            RUNNERD_CONTENTS_ERROR,
-            "runnerd.runner_apt_repositories:",
-            *[said for _, said in RUNNERD_REFUSED_CONTENTS["runner_apt_repositories"]],
-        ],
-        id="runnerd-runner-apt-repositories",
-    ),
+            RUNNERD_CREDENTIALS,
+            [
+                "Resource precondition failed",
+                RUNNERD_CONTENTS_ERROR,
+                *[
+                    f"runnerd.{name}[{index}]{said}"
+                    for index, (_, said) in enumerate(refused)
+                    if said
+                ],
+            ],
+            id=f"runnerd-{name}".replace("_", "-"),
+        )
+        for name, refused in RUNNERD_REFUSED_CONTENTS.items()
+    ],
     # A repository without some of its six keys.
     pytest.param(
         {
@@ -1557,8 +1569,8 @@ RUNNERD_REFUSALS = [
         [
             "Resource precondition failed",
             RUNNERD_CONTENTS_ERROR,
-            'runnerd.runner_apt_repositories: repository "example" lacks key_fingerprint, key_url.',
-            "runnerd.runner_apt_repositories: repository without a name lacks name.",
+            "runnerd.runner_apt_repositories[0] lacks key_fingerprint, key_url.",
+            "runnerd.runner_apt_repositories[1] lacks name.",
         ],
         id="runnerd-runner-apt-repositories-without-a-key",
     ),
@@ -1583,7 +1595,8 @@ def test_runnerd_invalid_input_fails_at_plan(
     expected_errors: List[str],
 ) -> None:
     """
-    A runnerd pool's input that the mode rejects fails at plan, with the mode's own error, and reads no AWS.
+    A runnerd pool's input that the mode rejects fails at plan, with the mode's own error, and reads no AWS. The error
+    never repeats a secret that is in the input.
 
     :param validation_root: Directory with the initialized validation root.
     :param arguments: The module's arguments.
@@ -1598,6 +1611,7 @@ def test_runnerd_invalid_input_fails_at_plan(
     for other_error in MODULE_INPUT_ERRORS:
         if other_error not in expected_errors:
             assert other_error not in flat_output, flat_output
+    assert RUNNERD_SECRET not in flat_output, flat_output
 
 
 @pytest.fixture(scope="module")

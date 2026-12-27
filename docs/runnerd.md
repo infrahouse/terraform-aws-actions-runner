@@ -137,9 +137,12 @@ runnerd = {
 
 They have the form and the rules of runnerd's own config keys `packages`, `apt_repositories` and `prepull_images`:
 see [Slot contents](https://github.com/infrahouse/runnerd#slot-contents) in its README. The plan refuses what runnerd
-would refuse, with the input's name and the value: also a repository's missing key, a key that runnerd doesn't know,
-such as a misspelled one, and a number where a string belongs. On a host it would only show as a host that never gets
-ready.
+would refuse: also a repository's missing key, a key that runnerd doesn't know, such as a misspelled one, and a number
+where a string belongs. On a host it would only show as a host that never gets ready.
+
+The error says where the value is, such as `runnerd.runner_apt_repositories[0].url`, and what belongs there. It never
+shows the value, which can hold a password: a plan's output goes to CI logs and pull request comments. A URL with a
+password or a token in it is refused, so a repository that needs one can't be used here.
 
 If your own module passes these three on through variables, give those the type `any`. With `list(string)` or a
 `list(object({…}))`, Terraform turns a number into a string, and drops a key that the object type doesn't name, before

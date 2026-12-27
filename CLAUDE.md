@@ -88,6 +88,9 @@ disk. Its resources are in `runnerd.tf` and `runnerd_bucket.tf`:
 - No rule of the mode is a variable `validation`: a pool with the mode off ignores `runnerd`, whatever is in it.
   Terraform works out the mode's locals for such a pool too, so none may fail on a value that the mode refuses:
   `local.runnerd_numbers` has 1 for a number under 1.
+- An error of the contents says where the value is (`runnerd.runner_apt_repositories[0].url`) and the form it must have,
+  never the value: it can hold a password, and plans go to CI logs and pull request comments. The refusal tests put
+  `RUNNERD_SECRET` into every kind of value and look for it in the output.
 - The `runnerd_pool` output's precondition refuses a root volume over gp3's 65536 GB, with `runner_disk_gb` in the
   message. It isn't with the others in `terraform_data.runnerd`, because it needs what EC2 reports, and they must fail
   before Terraform has read that. Terraform checks it whether or not the caller reads the output. A `runner_disk_gb`

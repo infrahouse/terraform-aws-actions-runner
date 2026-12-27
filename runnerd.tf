@@ -99,7 +99,10 @@ locals {
     # No user, query or fragment.
     url = {
       pattern = "^https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~+/-]*)?$"
-      what    = "an https URL: a host, a port if need be, and a path of letters, digits and ._~+/-"
+      what = join("", [
+        "an https URL: a host, a port if need be, and a path of letters, digits and ._~+/-, without a user, a ",
+        "query or a fragment",
+      ])
     }
     word = {
       pattern = "^[A-Za-z0-9][A-Za-z0-9._-]*$"
@@ -141,11 +144,11 @@ locals {
       [],
     )
   }
-  # Each repository that is an object: what the errors call it, its values by key, and its components, none if they
-  # aren't a list. What isn't an object is refused below.
+  # Each repository that is an object: where it is, its values by key, and its components, none if they aren't a list.
+  # What isn't an object is refused below.
   runnerd_repositories = [
-    for repository in local.runnerd_contents_items.runner_apt_repositories : {
-      label  = try("repository ${jsonencode(jsondecode(repository).name)}", "repository without a name")
+    for index, repository in local.runnerd_contents_items.runner_apt_repositories : {
+      where  = "runnerd.runner_apt_repositories[${index}]"
       values = { for key, value in jsondecode(repository) : key => jsonencode(value) }
       components = try(
         [
@@ -161,74 +164,74 @@ locals {
   # Every value of the contents that must be a string of a form, with where it is.
   runnerd_contents = concat(
     [
-      for value in local.runnerd_contents_items.runner_packages :
-      { where = "runner_packages", value = value, form = "package" }
+      for index, value in local.runnerd_contents_items.runner_packages :
+      { where = "runnerd.runner_packages[${index}]", value = value, form = "package" }
     ],
     [
-      for value in local.runnerd_contents_items.runner_prepull_images :
-      { where = "runner_prepull_images", value = value, form = "image" }
+      for index, value in local.runnerd_contents_items.runner_prepull_images :
+      { where = "runnerd.runner_prepull_images[${index}]", value = value, form = "image" }
     ],
     flatten([
       for repository in local.runnerd_repositories : [
         for key, form in local.runnerd_repository_strings :
-        { where = "runner_apt_repositories: ${key}", value = repository.values[key], form = form }
+        { where = "${repository.where}.${key}", value = repository.values[key], form = form }
         if !contains(repository.missing, key)
       ]
     ]),
     flatten([
       for repository in local.runnerd_repositories : [
-        for component in repository.components :
-        { where = "runner_apt_repositories: components", value = component, form = "word" }
+        for index, component in repository.components :
+        { where = "${repository.where}.components[${index}]", value = component, form = "word" }
       ]
     ]),
   )
+  # The name of each repository that has one, as JSON, with where the repository is.
   runnerd_repository_names = [
-    for repository in local.runnerd_repositories : repository.values.name if !contains(repository.missing, "name")
+    for repository in local.runnerd_repositories : { where = repository.where, name = repository.values.name }
+    if !contains(repository.missing, "name")
   ]
-  # What the plan refuses of the contents, each with the rule it breaks.
+  # What the plan refuses of the contents: where it is, as an expression of the caller's own, and the rule it breaks.
+  # Never the value: it can hold a password, as a private repository's URL does, and a plan's output goes to CI logs
+  # and pull request comments. An unknown key is named, without its value.
   runnerd_contents_refused = concat(
     [for input in local.runnerd_contents_not_lists : "runnerd.${input} must be a list."],
     [
-      for item in local.runnerd_contents : "runnerd.${item.where}: ${item.value} isn't a string."
-      if !startswith(item.value, "\"")
+      for item in local.runnerd_contents : "${item.where} isn't a string." if !startswith(item.value, "\"")
     ],
     [
-      for item in local.runnerd_contents :
-      "runnerd.${item.where}: ${item.value} isn't ${local.runnerd_content_forms[item.form].what}."
+      for item in local.runnerd_contents : "${item.where} isn't ${local.runnerd_content_forms[item.form].what}."
       if startswith(item.value, "\"")
       && !can(regex(local.runnerd_content_forms[item.form].pattern, jsondecode(item.value)))
     ],
     [
-      for item in local.runnerd_contents :
-      "runnerd.${item.where}: ${item.value} is over ${local.runnerd_image_length} characters."
+      for item in local.runnerd_contents : "${item.where} is over ${local.runnerd_image_length} characters."
       if item.form == "image" && startswith(item.value, "\"")
       && try(length(jsondecode(item.value)) > local.runnerd_image_length, false)
     ],
     [
-      for repository in local.runnerd_contents_items.runner_apt_repositories :
-      "runnerd.runner_apt_repositories: ${repository} isn't a repository."
-      if !startswith(repository, "{")
+      for index, repository in local.runnerd_contents_items.runner_apt_repositories : join("", [
+        "runnerd.runner_apt_repositories[${index}] isn't a repository, an object with ",
+        "${join(", ", sort(local.runnerd_repository_keys))}.",
+      ]) if !startswith(repository, "{")
     ],
     [
-      for repository in local.runnerd_repositories :
-      "runnerd.runner_apt_repositories: ${repository.label} lacks ${join(", ", repository.missing)}."
+      for repository in local.runnerd_repositories : "${repository.where} lacks ${join(", ", repository.missing)}."
       if length(repository.missing) > 0
     ],
     [
-      for repository in local.runnerd_repositories : join("", [
-        "runnerd.runner_apt_repositories: ${repository.label} has ${join(", ", repository.unknown)}, ",
-        "which runnerd doesn't take.",
-      ]) if length(repository.unknown) > 0
+      for repository in local.runnerd_repositories :
+      "${repository.where} has ${join(", ", repository.unknown)}, which runnerd doesn't take."
+      if length(repository.unknown) > 0
     ],
     [
       for repository in local.runnerd_repositories :
-      "runnerd.runner_apt_repositories: ${repository.label}: components must be a list of one or more."
+      "${repository.where}.components must be a list of one or more."
       if length(repository.components) == 0 && !contains(repository.missing, "components")
     ],
     [
-      for name in distinct(local.runnerd_repository_names) :
-      "runnerd.runner_apt_repositories: two repositories are named ${name}."
-      if length([for other in local.runnerd_repository_names : other if other == name]) > 1
+      for index, repository in local.runnerd_repository_names :
+      "${repository.where}.name is an earlier repository's name too."
+      if contains([for earlier in slice(local.runnerd_repository_names, 0, index) : earlier.name], repository.name)
     ],
   )
 
@@ -281,6 +284,7 @@ resource "terraform_data" "runnerd" {
       error_message = <<-EOT
         runnerd would refuse these contents of a runner's VM, and a host would never get ready:
         ${join("\n", local.runnerd_contents_refused)}
+        The values aren't shown, because one can hold a password.
         See "Slot contents" in runnerd's README: https://github.com/infrahouse/runnerd#slot-contents
       EOT
     }
