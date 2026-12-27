@@ -255,7 +255,7 @@ class RunnerdTestImageBuilder:
         :return: The image's description.
         """
         return (
-            f"For test_runnerd_mode of terraform-aws-actions-runner only (SEC-95), until SEC-93 publishes an image: "
+            f"For test_runnerd_mode of terraform-aws-actions-runner only (SEC-95), until a host makes its own slots: "
             f"runnerd {RunnerdTestImage.COMMIT[:7]}, runner {runner_version}, 3 slots"
         )
 
@@ -347,7 +347,7 @@ class RunnerdTestImageBuilder:
             "Name": self._image_name(runner_version),
             self.BUILD_TAG: self._name,
             "created_by": "infrahouse/terraform-aws-actions-runner",
-            "purpose": "test_runnerd_mode, until SEC-93 publishes the runnerd host's image",
+            "purpose": "test_runnerd_mode, until a runnerd host makes its own slots",
             RunnerdTestImage.COMMIT_TAG: RunnerdTestImage.COMMIT,
             "runner_version": runner_version,
             "multipass_version": multipass_version,

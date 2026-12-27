@@ -941,7 +941,7 @@ class NestedVirtualizationTypes:
 
     FEATURE = "nested-virtualization"
     # The types a runnerd test may launch, smallest first. Each has at least 4 vCPUs and 16 GiB, enough for the test
-    # pool's 3 slots of 2 vCPUs and 4 GiB and the host's own 2 GiB. us-west-2 and us-east-1 had them all, with nested
+    # pool's 3 runners of 2 vCPUs and 4 GiB and the host's own 2 GiB. us-west-2 and us-east-1 had them all, with nested
     # virtualization, on 2026-12-22.
     CANDIDATES = [
         "m7i-flex.xlarge",
@@ -955,6 +955,8 @@ class NestedVirtualizationTypes:
     ]
     # A type without it: SEC-95 names the pools' t3a.large.
     WITHOUT_FEATURE = "t3a.large"
+    # A type with it and half a candidate's memory, 8 GiB: a runner can fit every candidate and not this one.
+    SMALLER = "m7i-flex.large"
 
     def __init__(self, ec2_client: BaseClient):
         self._ec2_client = ec2_client

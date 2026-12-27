@@ -1,14 +1,15 @@
 """
 The image test_runnerd_mode's hosts boot (SEC-95, slice 2): Canonical's Ubuntu 24.04 with Multipass, runnerd and three
-built slots, as SEC-93 asks of the runnerd host's image.
+built slots.
 
-It is temporary. SEC-93's pipeline doesn't publish that image yet, so ``make runnerd-test-image`` makes one by hand,
-in the test account. Once SEC-93 publishes the image, the test takes that one, and this package goes, with its make
-target.
+It is temporary. A runnerd host is to boot an ordinary Ubuntu image and make its own slots, which waits for
+puppet-code (SEC-94, part 3d). Until then the Puppet role takes the slots as the image has them, so
+``make runnerd-test-image`` makes such an image by hand, in the test account. Once a host makes its slots, the test
+boots Canonical's image, and this package goes, with its make target (SEC-95, slice 5).
 
 Until then, make a new image, in both of the tests' regions, when runnerd's ``base.yaml`` moves to a new runner
-version: GitHub wants every runner release installed within 30 days (SEC-93). Set ``RunnerdTestImage.COMMIT`` to the
-runnerd commit with that version, run the target, and delete the old images with their snapshots.
+version: GitHub wants every runner release installed within 30 days. Set ``RunnerdTestImage.COMMIT`` to the runnerd
+commit with that version, run the target, and delete the old images with their snapshots.
 """
 
 import logging

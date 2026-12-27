@@ -4,7 +4,8 @@ Integration checks of a runnerd pool (SEC-95), read from AWS.
 They look at what Terraform and Auto Scaling made: the host and how it was launched, its launch template, its security
 group, what the mode doesn't create, the hooks, the alarms, the user data that SEC-94's Puppet role reads, and the
 host's role. And they follow the group: a host that goes into service, and one that takes another's place. What a host
-says itself is in tests/runnerd_host.py, and what GitHub says in tests/runnerd_job.py.
+says itself is in tests/runnerd_host.py, what GitHub says in tests/runnerd_job.py, and what S3 says of the slot image
+bucket in tests/runnerd_bucket.py.
 """
 
 import base64
@@ -126,6 +127,11 @@ class RunnerdPoolChecks:
         "slots",
         "slot_vcpus",
         "slot_memory_gb",
+        "slot_disk_gb",
+        "slot_image_bucket",
+        "packages",
+        "apt_repositories",
+        "prepull_images",
         "termination_hook_name",
         "asg_name",
         "aws_region",
@@ -139,6 +145,10 @@ class RunnerdPoolChecks:
     LAUNCH_ACTIVITY_TIMEOUT = 120
     NO_LISTENING_RUNNER_ALARM = "RunnerdNoListeningRunner-{asg_name}"
     HOSTS_BELOW_SIZE_ALARM = "RunnerdHostsBelowSize-{asg_name}"
+    #: How long each alarm's condition lasts before it fires, in minutes. A new pool's first host builds the slot
+    #: image before it is in service, and the alarm on the hosts must not take that for a host that is late.
+    NO_LISTENING_RUNNER_MINUTES = 10
+    HOSTS_BELOW_SIZE_MINUTES = 20
     #: The mode-off alarms on the group, none of which a runnerd pool has.
     MODE_OFF_ALARMS = (
         "IdleRunnersTooLow-{asg_name}",
@@ -212,7 +222,7 @@ class RunnerdPoolChecks:
     def assert_alarms(self, topic_arn: str, hosts: int) -> None:
         """
         Fail unless the pool alarms when no runner listens for ten minutes, and when fewer hosts are in service than
-        the group's size for ten minutes, both to the pool's SNS topic.
+        the group's size for twenty minutes, both to the pool's SNS topic.
 
         record_metric counts the pool's online runners on GitHub with the App's token and publishes the idle ones as
         ``GitHubRunners/IdleRunners``: a listening runner is one online and waiting for a job. The host's role can't
@@ -241,8 +251,8 @@ class RunnerdPoolChecks:
             1,
         ), listening
         assert (listening["EvaluationPeriods"], listening["DatapointsToAlarm"]) == (
-            10,
-            10,
+            self.NO_LISTENING_RUNNER_MINUTES,
+            self.NO_LISTENING_RUNNER_MINUTES,
         ), listening
         # No data means nothing counts the runners: as bad as none listening.
         assert listening["TreatMissingData"] == "breaching", listening
@@ -269,20 +279,26 @@ class RunnerdPoolChecks:
             "GreaterThanOrEqualToThreshold",
             1,
         ), below
+        for query_id in ("m_is", "m_dc"):
+            assert queries[query_id]["MetricStat"]["Period"] == 60, below
         assert (below["EvaluationPeriods"], below["DatapointsToAlarm"]) == (
-            10,
-            10,
+            self.HOSTS_BELOW_SIZE_MINUTES,
+            self.HOSTS_BELOW_SIZE_MINUTES,
         ), below
-        assert below["TreatMissingData"] == "breaching", below
+        # A new group has no datapoint for the minutes before it was there. Counted as breaching, they would fire the
+        # alarm at its first real one: twenty real minutes count, and only those.
+        assert below["TreatMissingData"] == "notBreaching", below
         assert topic_arn in below["AlarmActions"], below
         assert self.group["DesiredCapacity"] == hosts, self.group
 
-    def assert_host(self, instance_id: str) -> None:
+    def assert_host(self, instance_id: str, root_volume_gb: int) -> None:
         """
         Fail unless EC2 reports the host with nested virtualization, IMDSv2 required with hop limit 1, and an
-        encrypted gp3 root volume, as the instance runs, not as Terraform's state has it.
+        encrypted gp3 root volume of the size the module worked out, as the instance runs, not as Terraform's state
+        has it.
 
         :param instance_id: The host.
+        :param root_volume_gb: The root volume's size, in GB: the ``runnerd_pool`` output's.
         :raises AssertionError: If the host differs.
         """
         instance = self._instance(instance_id)
@@ -307,14 +323,42 @@ class RunnerdPoolChecks:
         )
         volume = self._ec2.describe_volumes(VolumeIds=[root_volume_id])["Volumes"][0]
         LOG.info(
-            "Host %s root volume %s: %s, encrypted %s",
+            "Host %s root volume %s: %s, %s GB, encrypted %s",
             instance_id,
             root_volume_id,
             volume["VolumeType"],
+            volume["Size"],
             volume["Encrypted"],
         )
         assert volume["VolumeType"] == "gp3", volume
+        assert volume["Size"] == root_volume_gb, volume
         assert volume["Encrypted"] is True, volume
+
+    def assert_hosts_below_size_never_fired(self) -> None:
+        """
+        Fail if the alarm on hosts below the group's size has fired since it was created, even for a moment: a pool
+        whose first host starts in its time, and whose replacement launches before the old host ends, is never short of
+        a host for twenty minutes.
+
+        :raises AssertionError: If it fired, or if CloudWatch hasn't evaluated it, which would prove nothing.
+        """
+        name = self.HOSTS_BELOW_SIZE_ALARM.format(asg_name=self._asg_name)
+        changes = [
+            (
+                item["Timestamp"],
+                json.loads(item["HistoryData"])["newState"]["stateValue"],
+                item["HistorySummary"],
+            )
+            for page in self._cloudwatch.get_paginator(
+                "describe_alarm_history"
+            ).paginate(AlarmName=name, HistoryItemType="StateUpdate")
+            for item in page["AlarmHistoryItems"]
+        ]
+        LOG.info("Alarm %s's changes of state: %s", name, changes)
+        fired = [change for change in changes if change[1] == "ALARM"]
+        assert not fired, f"{name} fired: {fired}"
+        state = self._metric_alarm(name)["StateValue"]
+        assert state == "OK", f"{name} is {state}, not OK"
 
     def assert_launch_hook(self) -> None:
         """
@@ -457,21 +501,28 @@ class RunnerdPoolChecks:
         ), f"Host {instance_id}'s security groups {group_ids} have inbound rules: {inbound}"
 
     def assert_role(
-        self, role_arn: str, key_arn: str, pem_secret_arn: str, token_secret_prefix: str
+        self,
+        role_arn: str,
+        key_arn: str,
+        pem_secret_arn: str,
+        token_secret_prefix: str,
+        bucket: str,
     ) -> None:
         """
-        Fail unless the host's role may do what item 7 lists and nothing else.
+        Fail unless the host's role may do what the ticket lists and nothing else.
 
         The role has two policies: AWS's ``AmazonSSMManagedInstanceCore`` and the module's, whose document must be
-        exactly item 7's statements and the Deny of the registration-token secrets, read from IAM, so that any other
-        grant fails. Then ``iam:SimulatePrincipalPolicy`` checks the decisions: it may sign with the App's key with the
-        Lambdas' algorithm only, and with no other key; complete and extend the lifecycle actions of its own group, of
-        no other; use SSM. It reads no secret, and has no grant of the mode-off role's.
+        exactly the ticket's statements and the Deny of the registration-token secrets, read from IAM, so that any
+        other grant fails. Then ``iam:SimulatePrincipalPolicy`` checks the decisions: it may sign with the App's key
+        with the Lambdas' algorithm only, and with no other key; complete and extend the lifecycle actions of its own
+        group, of no other; read and write the slot images and the locks of its pool's bucket, of no other bucket,
+        and change nothing of the bucket itself; use SSM. It reads no secret, and has no grant of the mode-off role's.
 
         :param role_arn: The host's role, the ``runner_role_arn`` output.
         :param key_arn: The KMS key with the GitHub App's key.
         :param pem_secret_arn: The secret with the App's PEM key.
         :param token_secret_prefix: The pool's ``registration_token_secret_prefix`` output.
+        :param bucket: The pool's slot image bucket, the host's fact ``slot_image_bucket``.
         :raises AssertionError: If a decision differs, or the role has other policies.
         """
         role_name = role_arn.split("/")[-1]
@@ -498,7 +549,7 @@ class RunnerdPoolChecks:
             if ":aws:policy/" not in policy["PolicyArn"]
         )
         self._assert_role_policy_document(
-            module_policy_arn, key_arn, token_secret_prefix
+            module_policy_arn, key_arn, token_secret_prefix, bucket
         )
 
         group_arn = self.group["AutoScalingGroupARN"]
@@ -514,6 +565,8 @@ class RunnerdPoolChecks:
             pem_secret_arn,
         )
         partition_arn = group_arn.split(":autoscaling:")[0]
+        bucket_arn = f"{partition_arn}:s3:::{bucket}"
+        other_bucket_arn = f"{partition_arn}:s3:::another-pools-slot-images"
         expected = [
             ("kms:Sign", key_arn, KMS_SIGNING_ALGORITHM, ("allowed",)),
             ("kms:Sign", key_arn, "RSASSA_PSS_SHA_256", ("implicitDeny",)),
@@ -574,6 +627,57 @@ class RunnerdPoolChecks:
                 None,
                 ("implicitDeny", "explicitDeny"),
             ),
+            # The slot image and its lock, in the pool's bucket: a host looks for them, reads them, and writes them.
+            ("s3:ListBucket", bucket_arn, None, ("allowed",)),
+            *[
+                (action, f"{bucket_arn}/images/an-image", None, ("allowed",))
+                for action in (
+                    "s3:GetObject",
+                    "s3:PutObject",
+                    "s3:AbortMultipartUpload",
+                )
+            ],
+            *[
+                (action, f"{bucket_arn}/locks/a-lock", None, ("allowed",))
+                for action in ("s3:GetObject", "s3:PutObject", "s3:DeleteObject")
+            ],
+            # An image stays until its lifecycle rule expires it: no host deletes one.
+            (
+                "s3:DeleteObject",
+                f"{bucket_arn}/images/an-image",
+                None,
+                ("implicitDeny",),
+            ),
+            (
+                "s3:AbortMultipartUpload",
+                f"{bucket_arn}/locks/a-lock",
+                None,
+                ("implicitDeny",),
+            ),
+            # Nothing outside the two prefixes, and nothing of the bucket itself.
+            *[
+                (action, f"{bucket_arn}/elsewhere", None, ("implicitDeny",))
+                for action in ("s3:GetObject", "s3:PutObject", "s3:DeleteObject")
+            ],
+            *[
+                (action, bucket_arn, None, ("implicitDeny",))
+                for action in (
+                    "s3:DeleteBucket",
+                    "s3:GetBucketPolicy",
+                    "s3:PutBucketPolicy",
+                    "s3:DeleteBucketPolicy",
+                    "s3:PutLifecycleConfiguration",
+                    "s3:PutBucketVersioning",
+                )
+            ],
+            # No other bucket: not another pool's images or locks, and not a list of the account's buckets.
+            ("s3:ListBucket", other_bucket_arn, None, ("implicitDeny",)),
+            *[
+                (action, f"{other_bucket_arn}/{key}", None, ("implicitDeny",))
+                for key in ("images/an-image", "locks/a-lock")
+                for action in ("s3:GetObject", "s3:PutObject", "s3:DeleteObject")
+            ],
+            ("s3:ListAllMyBuckets", "*", None, ("implicitDeny",)),
             # SSM, through AmazonSSMManagedInstanceCore.
             ("ssm:UpdateInstanceInformation", "*", None, ("allowed",)),
         ]
@@ -891,14 +995,16 @@ class RunnerdPoolChecks:
     # --- Private methods ---
 
     def _assert_role_policy_document(
-        self, policy_arn: str, key_arn: str, token_secret_prefix: str
+        self, policy_arn: str, key_arn: str, token_secret_prefix: str, bucket: str
     ) -> None:
         """
-        Fail unless the default version of the host role's own policy holds exactly item 7's statements and the Deny.
+        Fail unless the default version of the host role's own policy holds exactly the ticket's statements and the
+        Deny: the signature, the lifecycle actions, and the slot image bucket's three.
 
         :param policy_arn: The module's policy attached to the host's role.
         :param key_arn: The KMS key with the GitHub App's key.
         :param token_secret_prefix: The pool's ``registration_token_secret_prefix`` output.
+        :param bucket: The pool's slot image bucket.
         :raises AssertionError: If the document has another statement, or one of these differs.
         """
         version = self._iam.get_policy(PolicyArn=policy_arn)["Policy"][
@@ -940,6 +1046,27 @@ class RunnerdPoolChecks:
                 None,
             ),
             self._statement(
+                "ListSlotImageBucket",
+                "Allow",
+                ["s3:ListBucket"],
+                [f"arn:{partition}:s3:::{bucket}"],
+                None,
+            ),
+            self._statement(
+                "SlotImages",
+                "Allow",
+                ["s3:AbortMultipartUpload", "s3:GetObject", "s3:PutObject"],
+                [f"arn:{partition}:s3:::{bucket}/images/*"],
+                None,
+            ),
+            self._statement(
+                "SlotImageLocks",
+                "Allow",
+                ["s3:DeleteObject", "s3:GetObject", "s3:PutObject"],
+                [f"arn:{partition}:s3:::{bucket}/locks/*"],
+                None,
+            ),
+            self._statement(
                 "DenyRegistrationTokenSecrets",
                 "Deny",
                 ["secretsmanager:*"],
@@ -960,7 +1087,7 @@ class RunnerdPoolChecks:
             for statement in statements
         }
         assert actual == expected, (
-            f"Policy {policy_arn} of the host's role isn't item 7's grants and the Deny: "
+            f"Policy {policy_arn} of the host's role isn't the ticket's grants and the Deny: "
             f"extra {sorted(map(str, actual - expected))}, missing {sorted(map(str, expected - actual))}"
         )
 

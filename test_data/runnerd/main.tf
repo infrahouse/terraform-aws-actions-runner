@@ -4,15 +4,19 @@ module "actions-runner" {
   enable_runnerd = true
   ami_id         = var.ami_id
   instance_type  = var.instance_type
-  # The shape of a real pool (SEC-97): one host with 3 slots, and the disk its image was made with.
+  # The shape of a real pool (SEC-97): 3 runners of 2 vCPUs, 4 GiB and 30 GB, which the module puts on one host with
+  # a root volume of 125 GB. The contents reach the host's facts only: until SEC-94's part 3d, Puppet takes the
+  # host's slots as the test's image has them.
   runnerd = {
-    hosts                = 1
-    slots                = 3
-    slot_vcpus           = 2
-    slot_memory_gb       = 4
-    extra_instance_types = var.extra_instance_types
+    runners                 = 3
+    runner_vcpus            = 2
+    runner_memory_gb        = 4
+    runner_disk_gb          = 30
+    runner_packages         = var.runner_packages
+    runner_apt_repositories = var.runner_apt_repositories
+    runner_prepull_images   = var.runner_prepull_images
+    extra_instance_types    = var.extra_instance_types
   }
-  root_volume_size = 60
 
   environment            = "development"
   subnet_ids             = var.subnet_ids

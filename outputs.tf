@@ -88,3 +88,30 @@ output "dashboard_url" {
   description = "URL of the CloudWatch dashboard the module creates for this runner pool."
   value       = "https://${data.aws_region.current.name}.console.aws.amazon.com/cloudwatch/home?region=${data.aws_region.current.name}#dashboards:name=${aws_cloudwatch_dashboard.actions_runner.dashboard_name}"
 }
+
+output "runnerd_pool" {
+  description = <<-EOT
+    What the module worked out for a runnerd pool from runnerd.runners, a runner's size and the instance types:
+    hosts (the group's size), runners_per_host, runners (in all: hosts times runners_per_host, which can be a few more
+    than runnerd.runners) and root_volume_size (a host's root volume, in GB). null with enable_runnerd off.
+  EOT
+  value = var.enable_runnerd ? {
+    hosts            = local.runnerd_hosts
+    runners_per_host = local.runnerd_runners_per_host
+    runners          = local.runnerd_hosts * local.runnerd_runners_per_host
+    root_volume_size = local.runnerd_root_volume_gb
+  } : null
+
+  # EC2 would refuse every host that the group launches. Here, not in terraform_data.runnerd: the volume comes from what
+  # EC2 reports of the instance types and the image, and a check there would hold the mode's other rules back until
+  # Terraform has read that.
+  precondition {
+    condition     = var.enable_runnerd ? local.runnerd_root_volume_gb <= local.runnerd_largest_volume_gb : true
+    error_message = <<-EOT
+      runnerd.runner_disk_gb is too large: a host's runners, ${local.runnerd_runners_per_host} with
+      ${var.runnerd.runner_disk_gb} GB each, need a root volume of ${local.runnerd_root_volume_gb} GB, and EC2's largest
+      gp3 volume has ${local.runnerd_largest_volume_gb}.
+      Set a smaller runnerd.runner_disk_gb. It is in GB, not in MB.
+    EOT
+  }
+}
