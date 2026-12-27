@@ -91,7 +91,8 @@ locals {
   # - From the launch to that heartbeat, the bootstrap: Puppet, which from SEC-94's part 3d also installs Multipass,
   #   gets the slot image or builds it, and makes the slots. The longest that must succeed is a host that waits for a
   #   builder that dies at the end of its build, waits out the lock's lease and builds the image itself: about 860 s
-  #   on an m7i-flex.xlarge (docs/runnerd.md, "The times of a start").
+  #   on an m7i-flex.xlarge with 3 runners (docs/runnerd.md, "The times of a start"). Each runner more adds about 25 s,
+  #   so it holds up to about 40 on a host ("How many runners the times allow").
   # - From that heartbeat, the script's longest wait and every try to complete the hook (tests/test_runnerd_ready.py).
   #   Runners listened 162 s after boot in SEC-91's test; the wait allows for a slot whose first restore fails and is
   #   tried again.
@@ -102,7 +103,8 @@ locals {
   runnerd_ready_script        = "/usr/local/sbin/runnerd-ready"
   # How long the group may have fewer hosts in service than its size before the alarm says so, in minutes. More than
   # an ordinary first start takes: a new pool's first host, which builds the slot image, is in service about
-  # 11 min 40 s after its launch, and the longest start that must succeed takes about 16 min 30 s.
+  # 11 min 40 s after its launch, and the longest start that must succeed takes about 16 min 30 s. Both are for 3
+  # runners on a host. It holds up to about 20 for the first, and about 10 for the second.
   runnerd_hosts_below_size_minutes = 20
   # Memory an instance type keeps for the host itself, besides the runners': the OS, multipassd and each VM's overhead.
   # SEC-91's host ran 3 slots of 4 GB on 16 GB.

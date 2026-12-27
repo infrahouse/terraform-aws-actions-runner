@@ -602,8 +602,8 @@ resource "aws_cloudwatch_metric_alarm" "runnerd_no_listening_runner" {
 }
 
 # Fewer hosts in service than the group's size for twenty minutes: Spot had no capacity, or hosts fail their checks.
-# Twenty, because a new pool's first host isn't late before that: it builds the slot image first (locals.tf). They are
-# twenty minutes with a datapoint: see treat_missing_data.
+# Twenty, because a new pool's first host isn't late before that: it builds the slot image first (locals.tf, also for
+# how many runners on a host that holds). They are twenty minutes with a datapoint: see treat_missing_data.
 resource "aws_cloudwatch_metric_alarm" "runnerd_hosts_below_size" {
   count = var.enable_runnerd ? 1 : 0
 

@@ -82,7 +82,8 @@ New inputs, all optional: `runnerd.runner_packages`, `runnerd.runner_apt_reposit
 - **The root volume becomes what the module works out**, and the hosts' facts gain the slots' disk, the bucket and
   the contents. Both are in the launch template, which the new group's hosts boot.
 - **`RunnerdHostsBelowSize` is updated in place**: twenty minutes, and only minutes with data count, so it no longer
-  fires when a pool is created.
+  fires when a pool is created, up to
+  [about 20 runners per host](runnerd.md#how-many-runners-the-times-allow).
 
 ### New output
 

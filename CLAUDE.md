@@ -129,10 +129,11 @@ disk. Its resources are in `runnerd.tf` and `runnerd_bucket.tf`:
   command. It waits until every slot has a `Listening for Jobs` line in runnerd's journal, then completes the launch
   hook with `CONTINUE`, or with `ABANDON` when its wait runs out. `tests/test_runnerd_ready.py` runs it with stand-ins
   for `aws` and `journalctl`. Its times are in `locals.tf`, and together must stay under the hook's 1800 seconds; "The
-  times of a start" in `docs/runnerd.md` adds up the longest start that must fit.
+  times of a start" in `docs/runnerd.md` adds up the longest start that must fit, for 3 runners per host, and "How many
+  runners the times allow" estimates how far that holds. The plan takes any number.
 - Alarms `RunnerdNoListeningRunner-<asg>` (record_metric's `IdleRunners`, 10 minutes) and `RunnerdHostsBelowSize-<asg>`
-  (20 minutes: a first host that builds the slot image is in service after about 12). The second treats missing data as
-  not breaching: as breaching, a new group's minutes before its first datapoint fired it.
+  (20 minutes: a first host that builds the slot image is in service after about 12, with 3 runners). The second treats
+  missing data as not breaching: as breaching, a new group's minutes before its first datapoint fired it.
 
 In `main.tf`, the launch template gets `cpu_options.nested_virtualization`, hop limit 1, gp3 and the worked-out root
 volume; the group is all Spot through the mixed instances policy, the worked-out hosts in size with max twice that, an

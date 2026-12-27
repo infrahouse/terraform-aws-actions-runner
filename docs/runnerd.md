@@ -213,6 +213,10 @@ How to pick:
 - **Fewer, larger hosts or more, smaller ones.** Every host keeps 2 GiB and 20 GB for itself, so larger hosts carry
   more runners for the money. A Spot interruption takes all of a host's runners at once, and a pool of one host has no
   runner until its replacement listens. `runners = 6` on an xlarge is two hosts of 3, and on a 2xlarge one host of 6.
+- **Not more than about 10 runners on a host.** The module's times are for 3, and don't grow with the number. By an
+  estimate, above 10 [the alarm](#alarms) can fire for a host that is still starting, and above 40 a host can run out
+  of time and be replaced before it is ready: see [How many runners the times allow](#how-many-runners-the-times-allow).
+  The plan doesn't refuse it. `runners_per_host` in the `runnerd_pool` output is the number.
 - **Give `extra_instance_types` the same memory.** The type that fits the fewest runners decides for all of them: an
   xlarge beside a 2xlarge makes every host carry an xlarge's runners, and the 2xlarge's other half is paid for and
   idle. A compute family's type of the same memory, such as a c7i.2xlarge (8 vCPUs, 16 GiB) beside an m7i.xlarge,
@@ -325,8 +329,8 @@ itself and makes its slots. Added up for an m7i-flex.xlarge with 3 slots, in sec
   943. The heartbeat starts them again.
 - **The ready script's 1200 seconds** are for the runners alone: 136 here. With every try to complete the hook, the
   script stays under the hook's 1800.
-- **[The alarm](#alarms) on hosts below the group's size** waits 20 minutes, so it doesn't fire for a new pool's
-  first host, nor for the longest start.
+- **[The alarm](#alarms) on hosts below the group's size** waits 20 minutes, so with 3 runners per host it doesn't
+  fire for a new pool's first host, nor for the longest start.
 
 The steps are SEC-91's measurements of 2026-12-24, on m7i-flex.xlarge hosts, and the first and the last line are the
 module's test of 2026-12-23, on hosts with the slots built in. No host has started this way through the module yet:
@@ -345,6 +349,24 @@ starting with `runnerd-ready:`, and `journalctl -u runnerd` has the slots'.
 Both hooks are part of the group (`initial_lifecycle_hook`), so they hold its first host too, and a destroy ends them
 only with the group. Terraform gives such hooks to a new group only: see
 [Upgrading to 9.0.0](upgrading.md#upgrading-to-900-runnerd-pools).
+
+### How many runners the times allow
+
+[The times of a start](#the-times-of-a-start) are for 3 runners per host. The hook's 1800 seconds and the alarm's 20
+minutes are the same for any number, and the plan takes any number. Three slots took 76 seconds to make, about 25 each.
+With that for every slot more, and the rest unchanged:
+
+| Above this many runners per host | |
+|---|---|
+| About 10 | The longest start takes over 20 minutes: the alarm fires, and the host goes into service after it |
+| About 20 | An ordinary first build takes over 20 minutes too: the alarm fires for a new pool's first host |
+| About 40 | The longest start needs over 1800 seconds to its heartbeat: the group ends the host and launches another |
+| About 50 | An ordinary first build does too. The next host finds the image that the first one uploaded |
+| About 60 | A host that finds the image does too: the group launches one host after another, and each is billed |
+
+This is an estimate, not a measurement: no host has made more than 3 slots yet. A larger type may make them faster, and
+the runners' first start, 136 seconds for 3, may take longer. For more runners in all, take a smaller type, and so more
+hosts.
 
 ## The termination hook
 
@@ -404,12 +426,13 @@ Both go to the pool's SNS topic, like the mode-off alarms (`alarm_emails`, `alar
   from outside the host. No data counts as no runner.
 - **`RunnerdHostsBelowSize-<group>`**: fewer hosts in service than the group's size for twenty minutes: Spot had no
   capacity, or hosts fail their checks. Twenty, because a new pool's first host builds the slot image before it is in
-  service, about 12 minutes after its launch ([The times of a start](#the-times-of-a-start)). Only minutes with data
-  count: a new group has none for the time before it was there, which must not fire the alarm. When a pool's runners
-  are gone, `RunnerdNoListeningRunner` fires, with or without data.
+  service, about 12 minutes after its launch with 3 runners per host ([The times of a start](#the-times-of-a-start)).
+  With more than about 10, it [can fire](#how-many-runners-the-times-allow) for a host that is still starting. Only
+  minutes with data count: a new group has none for the time before it was there, which must not fire the alarm. When
+  a pool's runners are gone, `RunnerdNoListeningRunner` fires, with or without data.
 
-A new pool has no listening runner for those 12 minutes, so `RunnerdNoListeningRunner` fires once when the pool is
-created, and again when a pool of one host loses that host after its image expired.
+A new pool has no listening runner until its first host is in service, so `RunnerdNoListeningRunner` fires once when
+the pool is created, and again when a pool of one host loses that host after its image expired.
 
 The mode-off pool's CPU, zero-in-service and stuck-launch alarms stay. The idle-runner scaling alarms, the
 registration-gap, at-max, saturated and warm-pool alarms, and the alarms of the two Lambdas the mode doesn't create,
