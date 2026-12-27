@@ -8,7 +8,7 @@ before it.
 
 9.0.0 changes runnerd mode ([SEC-95](https://linear.app/infrahouse/issue/SEC-95)): you say what a runner is and how
 many there are, and the module works out the hosts. A host can boot an ordinary Ubuntu image, and the pool gets an S3
-bucket through which its hosts share the image of their slots.
+bucket through which its hosts share the image of their slots, and a CloudWatch log group for its hosts' logs.
 
 **It concerns pools with `enable_runnerd = true` only.** With the mode off, upgrading changes only the value of the
 Auto Scaling group's `module_version` tag, from 7.0.1 as from 8.0.x. `tests/test_upgrade_mode_off.py` checks it.
@@ -77,19 +77,22 @@ New inputs, all optional: `runnerd.runner_packages`, `runnerd.runner_apt_reposit
   the hook `drain` before the group, so jobs that still run on those hosts are lost. Let them finish before you apply.
 - **The bucket is created**, and its policy attached, before the launch template names it. Its lifecycle rules are
   created in the same apply, in no fixed order with the launch template.
-- **The host's role gets its grants on the bucket.** Its policy is replaced: a new one is attached, and the old one
-  deleted.
-- **The root volume becomes what the module works out**, and the hosts' facts gain the slots' disk, the bucket and
-  the contents. Both are in the launch template, which the new group's hosts boot.
+- **The log group is created**, `/runnerd/<group>`, before the launch template names it. It stays empty until
+  puppet-code ships the hosts' logs: see [The hosts' logs](runnerd.md#the-hosts-logs).
+- **The host's role gets its grants on the bucket and on the log group.** Its policy is replaced: a new one is
+  attached, and the old one deleted.
+- **The root volume becomes what the module works out**, and the hosts' facts gain the slots' disk, the bucket, the
+  contents and the log group. Both are in the launch template, which the new group's hosts boot.
 - **`RunnerdHostsBelowSize` is updated in place**: twenty minutes, and only minutes with data count, so it no longer
   fires when a pool is created, up to
   [about 20 runners per host](runnerd.md#how-many-runners-the-times-allow).
 
-### New output
+### New outputs
 
 | Output | Value |
 |--------|-------|
 | `runnerd_pool` | `hosts`, `runners_per_host`, `runners` and `root_volume_size`. `null` with the mode off |
+| `runnerd_log_group` | The log group for the hosts' logs, `/runnerd/<group>`. `null` with the mode off |
 
 ## Upgrading to 8.0.0 (hashicorp/aws 6.33 or later)
 

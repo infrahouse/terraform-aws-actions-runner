@@ -176,6 +176,7 @@ See [Architecture → IAM role naming](architecture.md#iam-role-naming).
 |--------|-------------|
 | `autoscaling_group_name` | ASG name for monitoring queries |
 | `deregistration_log_group` | CloudWatch log group for deregistration Lambda; `null` in runnerd mode |
+| `runnerd_log_group` | CloudWatch log group for [the hosts' logs](runnerd.md#the-hosts-logs), `/runnerd/<autoscaling_group_name>`; `null` with runnerd mode off |
 | `registration_token_secret_prefix` | Deprecated: prefix of the registration-token secrets that earlier versions created; this version delivers the token over SSM |
 | `runner_role_arn` | IAM role ARN for runner instances |
 | `runner_role_name` | Instance role name, `actions-runner-instance-<pool>` |

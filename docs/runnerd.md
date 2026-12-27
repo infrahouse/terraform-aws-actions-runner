@@ -64,6 +64,7 @@ complete root module.
 | Termination hook | `deregistration`, for the deregistration Lambda | `drain`, for the host |
 | Lambdas | Registration, deregistration, record_metric | record_metric, for the no-listening-runner alarm |
 | S3 bucket | None of the pool's own | One, through which the hosts share the image of their slots |
+| Log group for the instances | None | One, for [the hosts' logs](#the-hosts-logs) |
 | Key pair | Generated, or `keypair_name` | None |
 | Security group | SSH from the VPC, ICMP from anywhere, all outbound | All outbound, no inbound |
 | Instance metadata | IMDSv2, the image's hop limit | IMDSv2, hop limit 1 |
@@ -344,7 +345,8 @@ When something goes wrong, the host never takes the place of one that works:
   out 1800 seconds after the launch, with `ABANDON`, and the group ends the host.
 
 Until then the host answers over SSM. `/var/log/cloud-init-output.log` has the bootstrap's output, the script's lines
-starting with `runnerd-ready:`, and `journalctl -u runnerd` has the slots'.
+starting with `runnerd-ready:`, and `journalctl -u runnerd` has the slots'. Both go with the host when the group ends
+it: [the pool's log group](#the-hosts-logs) is for them, and stays empty until Puppet ships them.
 
 Both hooks are part of the group (`initial_lifecycle_hook`), so they hold its first host too, and a destroy ends them
 only with the group. Terraform gives such hooks to a new group only: see
@@ -398,10 +400,12 @@ no Inspector CIS scans. It may:
 - **share the slot image through the pool's bucket:** `s3:ListBucket` on [the bucket](#the-slot-image-bucket);
   `s3:GetObject`, `s3:PutObject` and `s3:AbortMultipartUpload` on `images/*`; `s3:GetObject`, `s3:PutObject` and
   `s3:DeleteObject` on `locks/*`. It can't delete an image, and the bucket's policy lets it write one only once;
+- **write its logs to the pool's log group:** `logs:CreateLogStream` and `logs:PutLogEvents` on the streams of
+  [the hosts' log group](#the-hosts-logs), and on no other group's;
 - **use SSM:** AWS's managed policy `AmazonSSMManagedInstanceCore`, as in a mode-off pool.
 
-Nothing else: it can't describe instances or groups, protect itself from scale-in, publish metrics, read a secret, or
-reach another bucket.
+Nothing else: it can't describe instances or groups, protect itself from scale-in, publish metrics, read a secret,
+reach another bucket, or do anything else in CloudWatch: it can't read, delete or expire what is in its log group.
 The explicit Deny of the pool's registration-token secrets stays. A job runs in a VM that can't reach the host's
 instance metadata, so it can't use the role.
 
@@ -414,6 +418,42 @@ one role, not `actions-runner-instance-*`: a mode-off pool's instance role is on
 that controls the organization's runners, on a host that runs every repository's jobs. Its grants are the module's,
 checked by the module's test, and a grant the host needs goes into the module, scoped and tested, rather than into
 each caller.
+
+## The hosts' logs
+
+A host keeps its logs on its own disk: the bootstrap's output, and the journal with runnerd's lines. It is a Spot
+instance, and when the group ends it, they are gone. That is worst for a host that never gets ready: the launch hook
+abandons it, and nobody can say why.
+
+So the pool has a CloudWatch log group for its hosts, `/runnerd/<group>`, with the Auto Scaling group's name. The
+`runnerd_log_group` output has the log group's name.
+
+!!! note "Empty until puppet-code ships the logs"
+    The module makes the group, lets the hosts write to it, and names it in their facts. Sending the logs is the
+    Puppet role's, in a later part of [SEC-94](https://linear.app/infrahouse/issue/SEC-94). Until then the group stays
+    empty, and you look on the host over SSM, while it is there: see [The launch hook](#the-launch-hook).
+
+- **Retention:** `cloudwatch_log_group_retention`, 365 days by default, as for the Lambdas' log groups.
+- **Encryption:** CloudWatch Logs' own, as for the Lambdas' log groups. There is no input for a KMS key.
+- **It is there before the first host launches**, and `terraform destroy` deletes it after the last one ended, **with
+  the logs in it**. To keep them, export them first.
+
+**The contract with Puppet:**
+
+- **The fact** `runnerd.cloudwatch_log_group` has the group's name, and `runnerd.aws_region` its region.
+- **The grants** are `logs:CreateLogStream` and `logs:PutLogEvents`, on that group's streams only. The host can't create
+  a log group or change its retention, so the CloudWatch agent's config must set no `retention_in_days`. The role can't
+  publish a metric or read EC2's tags either, so the config must have no `metrics` section.
+- **The streams' names are Puppet's.** The module makes none, and expects none.
+
+**What will be in it, and who can read it.** The bootstrap's output and the journal name the jobs of every repository
+that runs on the pool. Whoever may read logs in the AWS account can read them, also someone who can't see those
+repositories on GitHub. If that is too many people, limit `logs:GetLogEvents`, `logs:FilterLogEvents` and
+`logs:StartQuery` on `/runnerd/*` in their policies.
+
+**Every host of the pool can write into every stream of the group**, another host's too: IAM can't hold a host to a
+stream of its own. So a stream's name says which host should have written it, and doesn't prove it. No host can delete
+a stream or an event. A job can't write there: it runs in a VM that can't reach the host's role.
 
 ## Alarms
 
@@ -462,12 +502,13 @@ a runner's VM.
 | `runnerd.prepull_images` | list of strings | `["postgres:18"]` | Images to pull into the slots: `runnerd.runner_prepull_images`, as runnerd's `prepull_images`. |
 | `runnerd.termination_hook_name` | string | `drain` | The termination hook whose action the host completes, after heartbeats while its slots finish their jobs. |
 | `runnerd.asg_name` | string | `actions-runner-runnerd-AbC123` | The host's group, for its lifecycle actions. The role can't look it up. |
-| `runnerd.aws_region` | string | `us-west-1` | The region of the group and of the KMS key's calls. |
+| `runnerd.aws_region` | string | `us-west-1` | The region of the group, of the KMS key's calls and of the log group. |
+| `runnerd.cloudwatch_log_group` | string | `/runnerd/actions-runner-runnerd-AbC123` | The log group for [the hosts' logs](#the-hosts-logs). |
 
 **Puppet doesn't read `slot_disk_gb`, `slot_image_bucket`, `packages`, `apt_repositories` and `prepull_images` before
 SEC-94's part 3d.** Until then the role checks the keys it knows, ignores these five, and takes the slots as the
 host's image has them, named `runnerd-1` and up. `slots`, `slot_vcpus` and `slot_memory_gb` it reads today, for
-runnerd's config.
+runnerd's config. It doesn't read `cloudwatch_log_group` either, before the part of SEC-94 that ships the logs.
 
 Besides `runnerd`, the cloud-init module sets `puppet_role` (`runnerd_host`) and `puppet_environment`
 (`environment`), and the module sets `instance_role_name`, which Puppet doesn't need: a new instance role changes the

@@ -93,13 +93,15 @@ types. The module then creates:
   before the host it replaces ends.
 - **The slot image bucket**, through which the pool's hosts share the image their VMs are made from: one host builds
   it, the others download it. Its policy lets nobody replace an image that is there.
+- **A log group for the hosts' logs**, which each host may write to. Puppet ships the logs in a later part of
+  [SEC-94](https://linear.app/infrahouse/issue/SEC-94).
 - **The launch hook `ready`**, with the default result `ABANDON`. It holds a new host in `Pending:Wait` until the
   host completes it, which it does once every slot's runner has listened for a job. A host whose runners don't listen
   in time is ended and replaced, and never takes the place of one that works.
 - **The termination hook `drain`**, which a host holds by heartbeats while its slots finish their jobs, up to 48 hours.
 - **The host's role**: `kms:Sign` on the GitHub App's key with RS256's algorithm, the lifecycle actions on its own
-  group, the slot images and locks of its pool's bucket, SSM. Nothing else. A job can't reach it: the host's rules
-  drop a slot's packets to the instance metadata, and its hop limit is 1.
+  group, the slot images and locks of its pool's bucket, writing to its pool's log group, SSM. Nothing else. A job
+  can't reach it: the host's rules drop a slot's packets to the instance metadata, and its hop limit is 1.
 - **record_metric**, which counts the pool's listening runners on GitHub for the no-listening-runner alarm, and the
   alarm on hosts in service.
 

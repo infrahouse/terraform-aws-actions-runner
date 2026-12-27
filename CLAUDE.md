@@ -72,7 +72,7 @@ Each sub-module contains a Python Lambda function and EventBridge trigger:
 and how many there are (`runners`, `runner_vcpus`, `runner_memory_gb`, `runner_disk_gb`, the VM's contents
 `runner_packages`, `runner_apt_repositories`, `runner_prepull_images`, and `extra_instance_types`), and picks
 `instance_type`. The module works out the hosts; there is no input for them, for the runners of a host, or for a host's
-disk. Its resources are in `runnerd.tf` and `runnerd_bucket.tf`:
+disk. Its resources are in `runnerd.tf`, `runnerd_bucket.tf` and `runnerd_logs.tf`:
 - The arithmetic, in `runnerd.tf`'s locals, from what `data.aws_ec2_instance_type.runnerd` reports: runners that fit on
   a host = min((memory − 2 GiB) / `runner_memory_gb`, 2 × vCPUs / `runner_vcpus`), rounded down, the smallest over all
   types; hosts = `runners` / that, rounded up; runners per host = `runners` / hosts, rounded up; root volume = 20 +
@@ -113,18 +113,24 @@ disk. Its resources are in `runnerd.tf` and `runnerd_bucket.tf`:
   locks 1, unfinished uploads 1. `time_sleep.runnerd_bucket_policy_gone` sits between the policy and the bucket (the
   policy's document reads the bucket's ARN from it), so a destroy deletes the policy, waits 60 s, then empties the
   bucket: the policy refuses the plain delete of a lock that `force_destroy` sends.
+- The hosts' log group (`runnerd_logs.tf`), `/runnerd/<asg name>`, in runnerd mode only:
+  `cloudwatch_log_group_retention`, CloudWatch's own encryption, and a destroy deletes it with its events. The role's
+  policy and the user data read the resource, so it is there before the first host and goes after the last. The module
+  gives the group, the grant and the fact `cloudwatch_log_group`; Puppet ships the logs, in a later part of SEC-94.
 - The host's role (`aws_iam_role.runnerd`, its policy `data.aws_iam_policy_document.runnerd`,
   `aws_iam_instance_profile.runnerd`): `kms:Sign` with RS256 on the App's key,
   `CompleteLifecycleAction`/`RecordLifecycleActionHeartbeat` on its own group, `s3:ListBucket` on the pool's bucket,
   `GetObject`/`PutObject`/`AbortMultipartUpload` on `images/*`, `GetObject`/`PutObject`/`DeleteObject` on `locks/*`,
-  SSM's managed policy, the registration-token-secrets Deny. Nothing else. Not `module.instance-profile`, which adds
-  `ec2:DescribeTags` and Inspector CIS actions to every role it makes; that module has `count` (mode off only).
-  `test_runnerd_mode` compares the role's policy document with these statements exactly.
+  `logs:CreateLogStream`/`logs:PutLogEvents` on the streams of its pool's log group, SSM's managed policy, the
+  registration-token-secrets Deny. Nothing else. Not `module.instance-profile`, which adds `ec2:DescribeTags` and
+  Inspector CIS actions to every role it makes; that module has `count` (mode off only). `test_runnerd_mode` compares
+  the role's policy document with these statements exactly.
 - `module.runnerd_userdata`: Puppet role `runnerd_host` with one structured fact, `runnerd` (the contract with SEC-94,
   tabled in `docs/runnerd.md`), and the ready script, always gzipped (plain, it is over EC2's 16 KB). The fact's
   `slots`, `slot_vcpus`, `slot_memory_gb` keep their names and carry the worked-out runners per host and the runner's
   size; `slot_disk_gb`, `slot_image_bucket`, `packages`, `apt_repositories` and `prepull_images` are new, and Puppet
-  reads them only from SEC-94's part 3d. Until then a host needs an image with its slots built in, through `ami_id`.
+  reads them only from SEC-94's part 3d. `cloudwatch_log_group` is new too. Until then a host needs an image with its
+  slots built in, through `ami_id`.
 - The ready script, `files/runnerd-ready.sh.tftpl` (a Terraform template, shellcheck-clean): the bootstrap's last
   command. It waits until every slot has a `Listening for Jobs` line in runnerd's journal, then completes the launch
   hook with `CONTINUE`, or with `ABANDON` when its wait runs out. `tests/test_runnerd_ready.py` runs it with stand-ins
@@ -194,9 +200,11 @@ Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure live
   resources, the hooks, the alarms, that the one on hosts below size never fired (its history), the facts, the host's
   role by its policy document and by IAM policy simulation; the slot image bucket on S3 itself
   (`tests/runnerd_bucket.py`): its lifecycle, no public access, and its policy, tried as the test's own administrator
-  role; the host over SSM (`tests/runnerd_host.py`); and GitHub (`tests/runnerd_job.py`): a runner listens the whole
-  time. It leaves an image and a lock in the bucket, which the destroy must take. Its log marks each proof `11a:` to
-  `11k:`. Instance types come from `NestedVirtualizationTypes` (conftest), which asks EC2 in the test's region.
+  role; the log group (`tests/runnerd_logs.py`): its settings, and writes that the host tries with its own role; the
+  host over SSM (`tests/runnerd_host.py`); and GitHub (`tests/runnerd_job.py`): a runner listens the whole time. It
+  leaves an image and a lock in the bucket, and a line in the log group, which the destroy must take. Its log marks each
+  proof `11a:` to `11l:`. Instance types come from `NestedVirtualizationTypes` (conftest), which asks EC2 in the test's
+  region.
 - Its hosts boot an image made by hand with `make runnerd-test-image REGION=<region>` (`tests/runnerd_image/`), one per
   region, through `ami_id`, until a host makes its own slots (slice 5, after SEC-94's part 3d). Without one the test
   fails. Make it again when the runnerd commit in `tests/runnerd_image/__init__.py` moves, or runnerd's `base.yaml` gets
@@ -206,4 +214,5 @@ Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure live
   `test_runnerd_volume_over_the_largest_refused_at_plan`, `test_runnerd_refused_numbers_break_no_arithmetic`,
   `test_runnerd_pool_worked_out_at_plan` and `test_runnerd_root_volume_is_no_smaller_than_the_images`, which read
   instance types and images with the test role and create nothing. The last two plan with `-target` on the data sources
-  that the `runnerd_pool` output reads, so they need no subnet.
+  that the `runnerd_pool` output reads, so they need no subnet. `test_runnerd_log_group_at_plan` and
+  `test_no_runnerd_log_group_with_the_mode_off` need the test role too: they plan with `-target` on the log group.
