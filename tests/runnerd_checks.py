@@ -4,8 +4,8 @@ Integration checks of a runnerd pool (SEC-95), read from AWS.
 They look at what Terraform and Auto Scaling made: the host and how it was launched, its launch template, its security
 group, what the mode doesn't create, the hooks, the alarms, the user data that SEC-94's Puppet role reads, and the
 host's role. And they follow the group: a host that goes into service, and one that takes another's place. What a host
-says itself is in tests/runnerd_host.py, what GitHub says in tests/runnerd_job.py, and what S3 says of the slot image
-bucket in tests/runnerd_bucket.py.
+says itself is in tests/runnerd_host.py, what GitHub says in tests/runnerd_job.py, what S3 says of the slot image bucket
+in tests/runnerd_bucket.py, and what CloudWatch Logs says of the hosts' log group in tests/runnerd_logs.py.
 """
 
 import base64
@@ -135,6 +135,7 @@ class RunnerdPoolChecks:
         "termination_hook_name",
         "asg_name",
         "aws_region",
+        "cloudwatch_log_group",
     }
     #: Both hooks' time. A host holds its launch and its end by heartbeats; a dead one's action times out after this.
     HEARTBEAT_TIMEOUT = 1800
@@ -161,6 +162,18 @@ class RunnerdPoolChecks:
     #: The mode-off Lambdas, none of which a runnerd pool has. record_metric stays: it counts the listening runners.
     MODE_OFF_FUNCTIONS = ("{asg_name}_registration", "{asg_name}_deregistration")
     RECORD_METRIC_FUNCTION = "{asg_name}_record_metric"
+    #: What the host's role may not do to its own log group.
+    LOG_ACTIONS_NOT_GRANTED = (
+        "logs:CreateLogGroup",
+        "logs:DeleteLogGroup",
+        "logs:DeleteLogStream",
+        "logs:DeleteRetentionPolicy",
+        "logs:DescribeLogStreams",
+        "logs:FilterLogEvents",
+        "logs:GetLogEvents",
+        "logs:PutRetentionPolicy",
+        "logs:StartQuery",
+    )
     #: Resource types the mode doesn't create, by their Terraform type.
     MODE_OFF_RESOURCE_TYPES = (
         "tls_private_key",
@@ -507,6 +520,7 @@ class RunnerdPoolChecks:
         pem_secret_arn: str,
         token_secret_prefix: str,
         bucket: str,
+        log_group: str,
     ) -> None:
         """
         Fail unless the host's role may do what the ticket lists and nothing else.
@@ -516,13 +530,16 @@ class RunnerdPoolChecks:
         other grant fails. Then ``iam:SimulatePrincipalPolicy`` checks the decisions: it may sign with the App's key
         with the Lambdas' algorithm only, and with no other key; complete and extend the lifecycle actions of its own
         group, of no other; read and write the slot images and the locks of its pool's bucket, of no other bucket,
-        and change nothing of the bucket itself; use SSM. It reads no secret, and has no grant of the mode-off role's.
+        and change nothing of the bucket itself; create streams in its pool's log group and write to them, in no other
+        group, and neither read nor remove what is there; use SSM. It reads no secret, publishes no metric, and has no
+        grant of the mode-off role's.
 
         :param role_arn: The host's role, the ``runner_role_arn`` output.
         :param key_arn: The KMS key with the GitHub App's key.
         :param pem_secret_arn: The secret with the App's PEM key.
         :param token_secret_prefix: The pool's ``registration_token_secret_prefix`` output.
         :param bucket: The pool's slot image bucket, the host's fact ``slot_image_bucket``.
+        :param log_group: The pool's log group, the host's fact ``cloudwatch_log_group``.
         :raises AssertionError: If a decision differs, or the role has other policies.
         """
         role_name = role_arn.split("/")[-1]
@@ -549,7 +566,7 @@ class RunnerdPoolChecks:
             if ":aws:policy/" not in policy["PolicyArn"]
         )
         self._assert_role_policy_document(
-            module_policy_arn, key_arn, token_secret_prefix, bucket
+            module_policy_arn, key_arn, token_secret_prefix, bucket, log_group
         )
 
         group_arn = self.group["AutoScalingGroupARN"]
@@ -567,6 +584,21 @@ class RunnerdPoolChecks:
         partition_arn = group_arn.split(":autoscaling:")[0]
         bucket_arn = f"{partition_arn}:s3:::{bucket}"
         other_bucket_arn = f"{partition_arn}:s3:::another-pools-slot-images"
+        logs_arn = group_arn.split(":autoScalingGroup:")[0].replace(
+            ":autoscaling:", ":logs:"
+        )
+        log_group_arn = f"{logs_arn}:log-group:{log_group}"
+        # Another pool's group; one whose name starts with this one's, and one whose name this one's starts with, which
+        # a pattern would let in; and a Lambda's.
+        other_log_group_arns = [
+            f"{logs_arn}:log-group:{name}"
+            for name in (
+                f"{log_group[:-6]}AbC123",
+                f"{log_group}-another",
+                log_group[:-1],
+                f"/aws/lambda/{self.RECORD_METRIC_FUNCTION.format(asg_name=self._asg_name)}",
+            )
+        ]
         expected = [
             ("kms:Sign", key_arn, KMS_SIGNING_ALGORITHM, ("allowed",)),
             ("kms:Sign", key_arn, "RSASSA_PSS_SHA_256", ("implicitDeny",)),
@@ -678,6 +710,29 @@ class RunnerdPoolChecks:
                 for action in ("s3:GetObject", "s3:PutObject", "s3:DeleteObject")
             ],
             ("s3:ListAllMyBuckets", "*", None, ("implicitDeny",)),
+            # The host's logs: it writes to any stream of its pool's log group.
+            *[
+                (action, f"{log_group_arn}:log-stream:a-stream", None, ("allowed",))
+                for action in ("logs:CreateLogStream", "logs:PutLogEvents")
+            ],
+            # And to no other group's.
+            *[
+                (action, f"{arn}:log-stream:a-stream", None, ("implicitDeny",))
+                for arn in other_log_group_arns
+                for action in ("logs:CreateLogStream", "logs:PutLogEvents")
+            ],
+            # It can neither read nor remove what it or another host has sent, nor change the group. On the group's ARN
+            # in both of its forms, and on a stream's.
+            *[
+                (action, resource_arn, None, ("implicitDeny",))
+                for resource_arn in (
+                    log_group_arn,
+                    f"{log_group_arn}:*",
+                    f"{log_group_arn}:log-stream:a-stream",
+                )
+                for action in self.LOG_ACTIONS_NOT_GRANTED
+            ],
+            ("logs:DescribeLogGroups", "*", None, ("implicitDeny",)),
             # SSM, through AmazonSSMManagedInstanceCore.
             ("ssm:UpdateInstanceInformation", "*", None, ("allowed",)),
         ]
@@ -995,16 +1050,22 @@ class RunnerdPoolChecks:
     # --- Private methods ---
 
     def _assert_role_policy_document(
-        self, policy_arn: str, key_arn: str, token_secret_prefix: str, bucket: str
+        self,
+        policy_arn: str,
+        key_arn: str,
+        token_secret_prefix: str,
+        bucket: str,
+        log_group: str,
     ) -> None:
         """
         Fail unless the default version of the host role's own policy holds exactly the ticket's statements and the
-        Deny: the signature, the lifecycle actions, and the slot image bucket's three.
+        Deny: the signature, the lifecycle actions, the slot image bucket's three, and the log group's.
 
         :param policy_arn: The module's policy attached to the host's role.
         :param key_arn: The KMS key with the GitHub App's key.
         :param token_secret_prefix: The pool's ``registration_token_secret_prefix`` output.
         :param bucket: The pool's slot image bucket.
+        :param log_group: The pool's log group.
         :raises AssertionError: If the document has another statement, or one of these differs.
         """
         version = self._iam.get_policy(PolicyArn=policy_arn)["Policy"][
@@ -1064,6 +1125,15 @@ class RunnerdPoolChecks:
                 "Allow",
                 ["s3:DeleteObject", "s3:GetObject", "s3:PutObject"],
                 [f"arn:{partition}:s3:::{bucket}/locks/*"],
+                None,
+            ),
+            self._statement(
+                "WriteHostLogs",
+                "Allow",
+                ["logs:CreateLogStream", "logs:PutLogEvents"],
+                [
+                    f"arn:{partition}:logs:{region}:{account}:log-group:{log_group}:log-stream:*"
+                ],
                 None,
             ),
             self._statement(

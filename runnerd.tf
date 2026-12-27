@@ -317,8 +317,8 @@ resource "terraform_data" "runnerd" {
       error_message = <<-EOT
         enable_runnerd takes no extra_policies or extra_instance_profile_permissions. The host's role may sign as the
         GitHub App that controls the organization's runners; it has that, its own group's lifecycle actions, the
-        pool's slot image bucket and SSM, and nothing else, so a grant can't widen what a host that runs every
-        repository's jobs holds.
+        pool's slot image bucket, writing to the pool's log group and SSM, and nothing else, so a grant can't widen
+        what a host that runs every repository's jobs holds.
         Remove both inputs.
       EOT
     }
@@ -373,9 +373,9 @@ data "aws_ec2_instance_type" "runnerd" {
 }
 
 # The host's role: sign the GitHub App's JWT, end its own lifecycle actions, share the slot image through the pool's
-# bucket, and SSM (AmazonSSMManagedInstanceCore). Nothing else. Its own resources, not instance-profile's: that module
-# adds ec2:DescribeTags and Amazon Inspector's CIS session actions to every role it makes. Named as the mode-off
-# pool's instance role is.
+# bucket, write its logs to the pool's log group, and SSM (AmazonSSMManagedInstanceCore). Nothing else. Its own
+# resources, not instance-profile's: that module adds ec2:DescribeTags and Amazon Inspector's CIS session actions to
+# every role it makes. Named as the mode-off pool's instance role is.
 data "aws_iam_policy_document" "runnerd" {
   count = var.enable_runnerd ? 1 : 0
 
@@ -437,6 +437,17 @@ data "aws_iam_policy_document" "runnerd" {
     ]
     resources = ["${local.runnerd_bucket_arn}/${local.runnerd_locks_prefix}*"]
   }
+  # The host's logs, in the pool's own log group (runnerd_logs.tf). Any of its streams: IAM can't hold a host to one of
+  # its own. No read, no delete and no change of the group: a host can't see or remove what any host has sent. The
+  # group's exact name and then :log-stream:, which no log group's name can contain, so this matches no other group.
+  statement {
+    sid = "WriteHostLogs"
+    actions = [
+      "logs:CreateLogStream",
+      "logs:PutLogEvents",
+    ]
+    resources = ["${aws_cloudwatch_log_group.runnerd[0].arn}:log-stream:*"]
+  }
   # As in the mode-off role (data_sources.tf): no grant can give the role the pool's registration-token secrets.
   statement {
     sid       = "DenyRegistrationTokenSecrets"
@@ -461,7 +472,7 @@ data "aws_iam_policy_document" "runnerd_assume" {
 resource "aws_iam_role" "runnerd" {
   count              = var.enable_runnerd ? 1 : 0
   name               = local.instance_role_name
-  description        = "A runnerd host's role: the GitHub App's JWT, its lifecycle actions, the slot image bucket, SSM"
+  description        = "A runnerd host's role: the GitHub App's JWT, its hooks, the slot image bucket, log group, SSM"
   assume_role_policy = data.aws_iam_policy_document.runnerd_assume[0].json
   tags = merge(
     { module_version = local.module_version },
@@ -472,7 +483,7 @@ resource "aws_iam_role" "runnerd" {
 resource "aws_iam_policy" "runnerd" {
   count       = var.enable_runnerd ? 1 : 0
   name_prefix = "${local.instance_role_name}-"
-  description = "A runnerd host's grants (SEC-95): kms:Sign with the App's key, its group's hooks, its pool's bucket"
+  description = "A runnerd host's grants (SEC-95): kms:Sign, its group's hooks, its pool's bucket and log group"
   policy      = data.aws_iam_policy_document.runnerd[0].json
   tags        = local.default_module_tags
 }
@@ -573,6 +584,8 @@ module "runnerd_userdata" {
       termination_hook_name = local.runnerd_termination_hookname
       asg_name              = local.runnerd_asg_name
       aws_region            = data.aws_region.current.region
+      # Where Puppet sends the host's logs. The key is the one of a mode-off pool's contract (SEC-124).
+      cloudwatch_log_group = one(aws_cloudwatch_log_group.runnerd[*].name)
     }
     # Not for Puppet: a new instance role gives the hosts a new launch template version, so they roll (main.tf).
     instance_role_name = local.instance_role_name

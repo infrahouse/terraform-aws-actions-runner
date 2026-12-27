@@ -8,6 +8,11 @@ output "runner_role_arn" {
   value       = module.actions_runner.runner_role_arn
 }
 
+output "runnerd_log_group" {
+  description = "CloudWatch log group for the hosts' logs."
+  value       = module.actions_runner.runnerd_log_group
+}
+
 output "runnerd_pool" {
   description = "What the module worked out: the hosts, the runners of each and in all, and a host's root volume."
   value       = module.actions_runner.runnerd_pool
