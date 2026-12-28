@@ -480,18 +480,28 @@ resource "aws_iam_role" "runnerd" {
   )
 }
 
+# IAM can't change a policy's description, so another text replaces the policy, where another document only updates it.
+# Leave the description as it is when a grant changes. If the policy is replaced all the same, as it is from 8.0.x, the
+# new one is attached before the old one is detached: running hosts sign and send heartbeats with it all the while, and
+# an apply that fails halfway leaves them one or the other.
 resource "aws_iam_policy" "runnerd" {
   count       = var.enable_runnerd ? 1 : 0
   name_prefix = "${local.instance_role_name}-"
-  description = "A runnerd host's grants (SEC-95): kms:Sign, its group's hooks, its pool's bucket and log group"
+  description = "A runnerd host's grants (SEC-95): kms:Sign with the App's key, its group's hooks, its pool's bucket"
   policy      = data.aws_iam_policy_document.runnerd[0].json
   tags        = local.default_module_tags
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "aws_iam_role_policy_attachment" "runnerd" {
   count      = var.enable_runnerd ? 1 : 0
   role       = aws_iam_role.runnerd[0].name
   policy_arn = aws_iam_policy.runnerd[0].arn
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 # SSM, through the AWS managed policy a mode-off pool's role has too.

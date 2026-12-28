@@ -125,6 +125,9 @@ disk. Its resources are in `runnerd.tf`, `runnerd_bucket.tf` and `runnerd_logs.t
   registration-token-secrets Deny. Nothing else. Not `module.instance-profile`, which adds `ec2:DescribeTags` and
   Inspector CIS actions to every role it makes; that module has `count` (mode off only). `test_runnerd_mode` compares
   the role's policy document with these statements exactly.
+  The policy's description stays as it is when a grant changes: another text replaces the policy, where another
+  document updates it. `create_before_destroy` on the policy and its attachment keeps the hosts' grants if it is
+  replaced all the same, as it is from 8.0.x.
 - `module.runnerd_userdata`: Puppet role `runnerd_host` with one structured fact, `runnerd` (the contract with SEC-94,
   tabled in `docs/runnerd.md`), and the ready script, always gzipped (plain, it is over EC2's 16 KB). The fact's
   `slots`, `slot_vcpus`, `slot_memory_gb` keep their names and carry the worked-out runners per host and the runner's
