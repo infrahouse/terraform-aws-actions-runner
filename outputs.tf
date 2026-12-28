@@ -94,7 +94,7 @@ output "runnerd_log_group" {
     CloudWatch log group for the logs of a runnerd pool's hosts: /runnerd/<autoscaling_group_name>. It stays empty
     until puppet-code ships the logs (SEC-94). null with enable_runnerd off.
   EOT
-  value       = one(aws_cloudwatch_log_group.runnerd[*].name)
+  value       = one(aws_cloudwatch_log_group.this[*].name)
 }
 
 output "runnerd_pool" {

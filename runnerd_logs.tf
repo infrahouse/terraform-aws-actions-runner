@@ -11,7 +11,7 @@
 #
 # A destroy takes the group with its events, as it takes the Lambdas' log groups. No host can bring it back: its role
 # may not create a log group.
-resource "aws_cloudwatch_log_group" "runnerd" {
+resource "aws_cloudwatch_log_group" "this" {
   # checkov:skip=CKV_AWS_158: CloudWatch Logs encrypts the group with its own key, as it does the Lambdas' log groups.
   # InfraHouse's standard for application logs is AWS's keys, and a KMS key here would need a policy for the service.
   count             = var.enable_runnerd ? 1 : 0

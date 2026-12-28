@@ -446,7 +446,7 @@ data "aws_iam_policy_document" "runnerd" {
       "logs:CreateLogStream",
       "logs:PutLogEvents",
     ]
-    resources = ["${aws_cloudwatch_log_group.runnerd[0].arn}:log-stream:*"]
+    resources = ["${aws_cloudwatch_log_group.this[0].arn}:log-stream:*"]
   }
   # As in the mode-off role (data_sources.tf): no grant can give the role the pool's registration-token secrets.
   statement {
@@ -585,7 +585,7 @@ module "runnerd_userdata" {
       asg_name              = local.runnerd_asg_name
       aws_region            = data.aws_region.current.region
       # Where Puppet sends the host's logs. The key is the one of a mode-off pool's contract (SEC-124).
-      cloudwatch_log_group = one(aws_cloudwatch_log_group.runnerd[*].name)
+      cloudwatch_log_group = one(aws_cloudwatch_log_group.this[*].name)
     }
     # Not for Puppet: a new instance role gives the hosts a new launch template version, so they roll (main.tf).
     instance_role_name = local.instance_role_name
