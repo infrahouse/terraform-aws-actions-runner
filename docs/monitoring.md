@@ -154,7 +154,7 @@ increase the function's `memory_size`.
 
 ## Log Retention
 
-All logs are retained in CloudWatch with configurable retention:
+CloudWatch keeps the events that reach the log groups below for a configurable time:
 
 ```hcl
 module "actions-runner" {
