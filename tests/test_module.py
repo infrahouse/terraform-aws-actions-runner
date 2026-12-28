@@ -2035,149 +2035,238 @@ def test_runnerd_pool_worked_out_at_plan(
     assert planned == pool.output, (pool, planned)
 
 
+class RunnerdLogGroupRoot:
+    """
+    A root module that passes the module's ``runnerd_log_group`` output on, and its plans of the log group.
+
+    The pool's random name is in the root's state, so that a plan knows the names made from it. A random string is
+    Terraform's own: AWS gets nothing.
+
+    :param root_dir: The root module's directory, which is empty.
+    :param aws_region: The test's region.
+    :param aws_credentials: The test account's credentials: the group's tags have the account.
+    """
+
+    _MODULE = "module.actions-runner"
+    _GROUP = "aws_cloudwatch_log_group.this"
+
+    def __init__(
+        self, root_dir: str, aws_region: str, aws_credentials: Dict[str, str]
+    ) -> None:
+        self._root_dir = root_dir
+        self._aws_region = aws_region
+        self._aws_credentials = aws_credentials
+        self._write(RUNNERD_ARGUMENTS, RUNNERD_CREDENTIALS)
+        self._run("init", "-input=false", "-no-color")
+        self._run(
+            "apply",
+            "-input=false",
+            "-no-color",
+            "-auto-approve",
+            f"-target={self._MODULE}.random_string.asg_name",
+        )
+        state = json.loads((Path(root_dir) / "terraform.tfstate").read_text())
+        managed = [
+            resource for resource in state["resources"] if resource["mode"] == "managed"
+        ]
+        assert [resource["type"] for resource in managed] == ["random_string"], managed
+        #: The pool's random name.
+        self.pool: str = managed[0]["instances"][0]["attributes"]["result"]
+
+    # --- Public methods ---
+
+    @staticmethod
+    def changes(plan: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """
+        :param plan: A plan of the root.
+        :return: Every resource the plan would create or change.
+        """
+        return [
+            change
+            for change in plan["resource_changes"]
+            if change["change"]["actions"] not in (["no-op"], ["read"])
+        ]
+
+    @classmethod
+    def fact_references(cls, plan: Dict[str, Any]) -> List[str]:
+        """
+        :param plan: A plan of the root.
+        :return: What the facts of the hosts' user data are made from, as the module's configuration names it.
+        """
+        userdata = cls._module(plan)["module_calls"]["runnerd_userdata"]
+        return userdata["expressions"]["custom_facts"]["references"]
+
+    @classmethod
+    def grant(cls, plan: Dict[str, Any], sid: str) -> Dict[str, Any]:
+        """
+        :param plan: A plan of the root.
+        :param sid: The ``Sid`` of a statement of the host's role.
+        :return: The statement, as the module's configuration has it.
+        :raises AssertionError: Unless the policy document has one such statement.
+        """
+        documents = [
+            resource
+            for resource in cls._module(plan)["resources"]
+            if resource["address"] == "data.aws_iam_policy_document.runnerd"
+        ]
+        assert len(documents) == 1, documents
+        statements = [
+            statement
+            for statement in documents[0]["expressions"]["statement"]
+            if statement.get("sid") == {"constant_value": sid}
+        ]
+        assert len(statements) == 1, documents
+        return statements[0]
+
+    def plan(
+        self, arguments: Dict[str, Any], credentials: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """
+        Plan the pool's log group, and nothing else.
+
+        :param arguments: The module's arguments besides the required ones.
+        :param credentials: The GitHub credential inputs. None for a token secret.
+        :return: The plan, as JSON. Its configuration is the whole module's.
+        :raises AssertionError: If the plan fails.
+        """
+        self._write(arguments, credentials)
+        plan_file = osp.join(self._root_dir, "log-group.tfplan")
+        self._run(
+            "plan",
+            "-input=false",
+            "-no-color",
+            f"-out={plan_file}",
+            f"-target={self._MODULE}.{self._GROUP}",
+        )
+        return json.loads(self._run("show", "-json", plan_file))
+
+    # --- Private methods ---
+
+    @staticmethod
+    def _module(plan: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        :param plan: A plan of the root.
+        :return: The configuration of this module.
+        """
+        return plan["configuration"]["root_module"]["module_calls"]["actions-runner"][
+            "module"
+        ]
+
+    def _run(self, *args: str) -> str:
+        """
+        :param args: Terraform's arguments.
+        :return: What Terraform prints on stdout.
+        :raises AssertionError: If it fails.
+        """
+        result = _terraform(list(args), self._root_dir, self._aws_credentials)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    def _write(
+        self, arguments: Dict[str, Any], credentials: Optional[Dict[str, Any]]
+    ) -> None:
+        """
+        :param arguments: The module's arguments besides the required ones.
+        :param credentials: The GitHub credential inputs. None for a token secret.
+        """
+        _write_validation_root(
+            self._root_dir,
+            arguments,
+            credentials,
+            aws_region=self._aws_region,
+            outputs=["runnerd_log_group"],
+        )
+
+
 @pytest.fixture(scope="module")
 def runnerd_log_group_root(
     tmp_path_factory: pytest.TempPathFactory,
     boto3_session: boto3.Session,
     aws_region: str,
-) -> Tuple[str, str]:
+) -> RunnerdLogGroupRoot:
     """
-    Initialize a root module that passes the module's ``runnerd_log_group`` output on, and make the pool's random name
-    in its state, so that a plan knows the names made from it. A random string is Terraform's own: AWS gets nothing.
-
     :param tmp_path_factory: Pytest's temporary directories.
     :param boto3_session: Session with the test role's credentials.
     :param aws_region: The test's region.
-    :return: Path to the root module directory, and the pool's random name.
+    :return: The initialized root module.
     """
-    root_dir = str(tmp_path_factory.mktemp("runnerd-log-group"))
-    credentials = RunnerdInputs(boto3_session, aws_region).aws_credentials
-    _write_validation_root(
-        root_dir,
-        RUNNERD_ARGUMENTS,
-        RUNNERD_CREDENTIALS,
-        aws_region=aws_region,
-        outputs=["runnerd_log_group"],
+    return RunnerdLogGroupRoot(
+        str(tmp_path_factory.mktemp("runnerd-log-group")),
+        aws_region,
+        RunnerdInputs(boto3_session, aws_region).aws_credentials,
     )
-    for args in (
-        ["init", "-input=false", "-no-color"],
-        [
-            "apply",
-            "-input=false",
-            "-no-color",
-            "-auto-approve",
-            "-target=module.actions-runner.random_string.asg_name",
-        ],
-    ):
-        result = _terraform(args, root_dir, credentials)
-        assert result.returncode == 0, result.stdout + result.stderr
-    state = json.loads((Path(root_dir) / "terraform.tfstate").read_text())
-    managed = [
-        resource for resource in state["resources"] if resource["mode"] == "managed"
-    ]
-    assert [resource["type"] for resource in managed] == ["random_string"], managed
-    return root_dir, managed[0]["instances"][0]["attributes"]["result"]
-
-
-def _planned_log_group(
-    root_dir: str, aws_credentials: Dict[str, str]
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """
-    Plan the runnerd pool's log group, and nothing else, in a root that passes ``runnerd_log_group`` on.
-
-    :param root_dir: Directory with the initialized root module.
-    :param aws_credentials: The test account's credentials: the group's tags have the account.
-    :return: Every resource the plan would create or change, and the planned output's change.
-    :raises AssertionError: If the plan fails.
-    """
-    plan_file = osp.join(root_dir, "log-group.tfplan")
-    result = _terraform(
-        [
-            "plan",
-            "-input=false",
-            "-no-color",
-            f"-out={plan_file}",
-            "-target=module.actions-runner.aws_cloudwatch_log_group.runnerd",
-        ],
-        root_dir,
-        aws_credentials,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    shown = _terraform(["show", "-json", plan_file], root_dir, aws_credentials)
-    assert shown.returncode == 0, shown.stdout + shown.stderr
-    plan = json.loads(shown.stdout)
-    changes = [
-        change
-        for change in plan["resource_changes"]
-        if change["change"]["actions"] not in (["no-op"], ["read"])
-    ]
-    return changes, plan["output_changes"]["runnerd_log_group"]
 
 
 @pytest.mark.parametrize("retention", [None, 90], ids=["default", "90-days"])
 def test_runnerd_log_group_at_plan(
-    runnerd_log_group_root: Tuple[str, str],
+    runnerd_log_group_root: RunnerdLogGroupRoot,
     boto3_session: boto3.Session,
-    aws_region: str,
     retention: Optional[int],
 ) -> None:
     """
     SEC-95, slice 3: a runnerd pool gets one log group for its hosts, named after its Auto Scaling group, which keeps
-    events for ``cloudwatch_log_group_retention`` days and goes with the pool. The ``runnerd_log_group`` output has
-    its name.
+    events for ``cloudwatch_log_group_retention`` days, has the module's tags and the caller's, and goes with the
+    pool. The ``runnerd_log_group`` output has its name.
 
-    :param runnerd_log_group_root: The initialized root module, and the pool's random name.
+    The hosts' role may do two things, on what is made from this group's ARN, and their facts are made from the group
+    too. The plan doesn't know the ARN or the user data yet: ``test_runnerd_mode`` checks both as AWS has them.
+
+    :param runnerd_log_group_root: The initialized root module.
     :param boto3_session: Session with the test role's credentials.
-    :param aws_region: The test's region.
     :param retention: ``cloudwatch_log_group_retention``, or None for its default.
     """
-    root_dir, pool = runnerd_log_group_root
-    arguments = dict(RUNNERD_ARGUMENTS)
+    arguments = {**RUNNERD_ARGUMENTS, "tags": {"team": "platform"}}
     if retention is not None:
         arguments["cloudwatch_log_group_retention"] = retention
-    _write_validation_root(
-        root_dir,
-        arguments,
-        RUNNERD_CREDENTIALS,
-        aws_region=aws_region,
-        outputs=["runnerd_log_group"],
-    )
-    changes, output = _planned_log_group(
-        root_dir, RunnerdInputs(boto3_session, aws_region).aws_credentials
-    )
+    plan = runnerd_log_group_root.plan(arguments, RUNNERD_CREDENTIALS)
+    changes = runnerd_log_group_root.changes(plan)
     assert [(change["type"], change["change"]["actions"]) for change in changes] == [
         ("aws_cloudwatch_log_group", ["create"])
     ], changes
     group = changes[0]["change"]["after"]
-    name = f"{HostLogGroup.NAME_PREFIX}actions-runner-runnerd-{pool}"
+    name = f"{HostLogGroup.NAME_PREFIX}actions-runner-runnerd-{runnerd_log_group_root.pool}"
     assert group["name"] == name, group
     assert group["retention_in_days"] == (retention or 365), group
     assert group["kms_key_id"] is None, group
     assert group["skip_destroy"] is False, group
-    assert group["tags"]["created_by_module"] == "infrahouse/actions-runner/aws", group
+    assert group["tags"] == {
+        "environment": "development",
+        "service": "actions-runner",
+        "account": boto3_session.client("sts").get_caller_identity()["Account"],
+        "created_by_module": "infrahouse/actions-runner/aws",
+        "team": "platform",
+    }, group
+    output = plan["output_changes"]["runnerd_log_group"]
     assert output["after"] == name, output
+
+    grant = runnerd_log_group_root.grant(plan, "WriteHostLogs")
+    assert set(grant) == {"sid", "actions", "resources"}, grant
+    assert grant["actions"] == {
+        "constant_value": ["logs:CreateLogStream", "logs:PutLogEvents"]
+    }, grant
+    assert grant["resources"] == {
+        "references": [
+            "aws_cloudwatch_log_group.this[0].arn",
+            "aws_cloudwatch_log_group.this[0]",
+            "aws_cloudwatch_log_group.this",
+        ]
+    }, grant
+    facts = runnerd_log_group_root.fact_references(plan)
+    assert "aws_cloudwatch_log_group.this" in facts, facts
 
 
 def test_no_runnerd_log_group_with_the_mode_off(
-    runnerd_log_group_root: Tuple[str, str],
-    boto3_session: boto3.Session,
-    aws_region: str,
+    runnerd_log_group_root: RunnerdLogGroupRoot,
 ) -> None:
     """
     SEC-95, slice 3: a pool with the mode off gets no log group for hosts, and its ``runnerd_log_group`` is null.
 
-    :param runnerd_log_group_root: The initialized root module, and the pool's random name.
-    :param boto3_session: Session with the test role's credentials.
-    :param aws_region: The test's region.
+    :param runnerd_log_group_root: The initialized root module.
     """
-    root_dir, _ = runnerd_log_group_root
-    _write_validation_root(
-        root_dir, {}, aws_region=aws_region, outputs=["runnerd_log_group"]
-    )
-    changes, output = _planned_log_group(
-        root_dir, RunnerdInputs(boto3_session, aws_region).aws_credentials
-    )
+    plan = runnerd_log_group_root.plan({})
+    changes = runnerd_log_group_root.changes(plan)
     assert not changes, changes
+    output = plan["output_changes"]["runnerd_log_group"]
     assert output["after"] is None and output["after_unknown"] is False, output
 
 
