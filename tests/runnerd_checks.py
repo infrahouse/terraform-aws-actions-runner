@@ -17,7 +17,7 @@ import re
 import subprocess
 from datetime import datetime, timezone
 from time import monotonic, sleep
-from typing import Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 from urllib.parse import unquote
 
 import boto3
@@ -1146,12 +1146,14 @@ class RunnerdPoolChecks:
         }
         statements = document["Statement"]
         statements = statements if isinstance(statements, list) else [statements]
+        for statement in statements:
+            self._assert_statement_shape(statement)
         actual = {
             self._statement(
                 statement.get("Sid"),
                 statement["Effect"],
-                statement.get("Action"),
-                statement.get("Resource"),
+                statement["Action"],
+                statement["Resource"],
                 statement.get("Condition"),
             )
             for statement in statements
@@ -1160,6 +1162,30 @@ class RunnerdPoolChecks:
             f"Policy {policy_arn} of the host's role isn't the ticket's grants and the Deny: "
             f"extra {sorted(map(str, actual - expected))}, missing {sorted(map(str, expected - actual))}"
         )
+
+    @classmethod
+    def _assert_statement_shape(cls, statement: Any) -> None:
+        """
+        Fail unless a statement has the shape IAM gives one, before ``_statement`` normalizes it: a set made of an
+        object's keys, or a condition dropped because it is empty, would look like the statement it isn't.
+
+        :param statement: The statement, as the policy document has it.
+        :raises AssertionError: If a part is missing, is one that no statement of the role has, or has another shape.
+        """
+        said = f"Not a statement of the host's role: {json.dumps(statement)}"
+        assert isinstance(statement, dict), said
+        required = {"Effect", "Action", "Resource"}
+        assert required <= set(statement) <= required | {"Sid", "Condition"}, said
+        for key in {"Sid", "Effect"} & set(statement):
+            assert isinstance(statement[key], str) and statement[key], said
+        for key in ("Action", "Resource"):
+            assert cls._is_one_or_more_strings(statement[key]), said
+        if "Condition" in statement:
+            condition = statement["Condition"]
+            assert isinstance(condition, dict) and condition, said
+            for keys in condition.values():
+                assert isinstance(keys, dict) and keys, said
+                assert all(map(cls._is_one_or_more_strings, keys.values())), said
 
     def _function_exists(self, function_name: str) -> bool:
         """
@@ -1199,6 +1225,15 @@ class RunnerdPoolChecks:
         return self._ec2.describe_instances(InstanceIds=[instance_id])["Reservations"][
             0
         ]["Instances"][0]
+
+    @staticmethod
+    def _is_one_or_more_strings(value: Any) -> bool:
+        """
+        :param value: A part of a policy statement.
+        :return: Whether it is a string or a list of them, IAM's two forms, and not empty.
+        """
+        values = value if isinstance(value, list) else [value]
+        return bool(values) and all(isinstance(one, str) and one for one in values)
 
     def _lifecycle_hooks(self) -> List[Dict]:
         """

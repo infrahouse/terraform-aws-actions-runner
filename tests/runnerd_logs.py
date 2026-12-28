@@ -7,10 +7,11 @@ them is in tests/runnerd_checks.py.
 """
 
 import logging
+import re
 import shlex
 from datetime import datetime
 from time import monotonic, sleep
-from typing import Dict, List
+from typing import Dict, List, Optional
 from uuid import uuid4
 
 from botocore.client import BaseClient
@@ -44,8 +45,9 @@ class HostLogGroup:
     def exists(self) -> bool:
         """
         :return: Whether CloudWatch Logs has the group.
+        :raises AssertionError: If the answer isn't one that proves either.
         """
-        return bool(self._found)
+        return self._found is not None
 
     # --- Public methods ---
 
@@ -61,17 +63,20 @@ class HostLogGroup:
         :param hosts_since: When the pool's Auto Scaling group was created.
         :raises AssertionError: If the group is missing or differs, or the answer lacks one of these.
         """
-        found = self._found
-        assert found, f"There is no log group {self._name}"
-        group = found[0]
+        group = self._found
+        assert group is not None, f"There is no log group {self._name}"
         LOG.info("Log group: %s", group)
-        for key in (
-            "logGroupArn",
-            "logGroupClass",
-            "creationTime",
-            "retentionInDays",
+        for key, expected in (
+            ("logGroupArn", str),
+            ("logGroupClass", str),
+            ("creationTime", int),
+            ("retentionInDays", int),
         ):
-            assert key in group, f"CloudWatch Logs reports no {key}: {group}"
+            # Not isinstance: False is an int.
+            assert (
+                type(group.get(key)) is expected
+            ), f"CloudWatch Logs reports no valid {key}: {group}"
+        assert group["creationTime"] > 0, group
         assert group["retentionInDays"] == retention_days, group
         assert group["logGroupClass"] == "STANDARD", group
         # DescribeLogGroups names a group's key only when it has one.
@@ -84,6 +89,7 @@ class HostLogGroup:
             "tags"
         ]
         LOG.info("Tags of %s: %s", self._name, actual)
+        assert isinstance(actual, dict), f"Not the tags of {self._name}: {actual}"
         assert (
             tags.items() <= actual.items()
         ), f"{self._name} has the tags {actual}, expected {tags}"
@@ -99,7 +105,8 @@ class HostLogGroup:
         :param host: The host, whose AWS CLI makes the calls.
         :param aws_region: The group's region.
         :return: The line that the host wrote and the test read back.
-        :raises AssertionError: If a call has another result, or the line doesn't arrive.
+        :raises AssertionError: If a call has another result, the line doesn't arrive, or the other group can't be
+            deleted. If a check failed before that, its failure is the one raised.
         """
         run = uuid4().hex[:12]
         stream = f"test-{run}"
@@ -133,25 +140,47 @@ class HostLogGroup:
                 ]
             ]
             assert streams == [stream], f"{other} has the streams {streams}"
-        finally:
-            self._logs.delete_log_group(logGroupName=other)
+        except BaseException as failure:
+            self._delete(other, failure)
+            raise
+        self._delete(other)
         return line
 
     # --- Private properties ---
 
     @property
-    def _found(self) -> List[Dict]:
+    def _found(self) -> Optional[Dict]:
         """
-        :return: The group as ``DescribeLogGroups`` reports it, in a list, which is empty if there is none. A group
-            whose name only starts with this one's is another.
+        Look the group up by its exact name, on every page of the answer: a group whose name only starts with this
+        one's is another.
+
+        :return: The group as ``DescribeLogGroups`` reports it, or None if a whole and valid answer doesn't have it.
+        :raises AssertionError: If the answer isn't a list of named groups, or has the group twice.
         """
-        return [
-            group
-            for group in self._logs.describe_log_groups(logGroupNamePrefix=self._name)[
-                "logGroups"
-            ]
-            if group["logGroupName"] == self._name
-        ]
+        groups: List[Dict] = []
+        page: Dict[str, str] = {}
+        while True:
+            answer = self._logs.describe_log_groups(
+                logGroupNamePrefix=self._name, **page
+            )
+            listed = answer.get("logGroups")
+            assert isinstance(listed, list), f"Not a list of log groups: {answer}"
+            for group in listed:
+                name = group.get("logGroupName") if isinstance(group, dict) else None
+                assert (
+                    isinstance(name, str) and name
+                ), f"A log group without a name: {answer}"
+            groups += listed
+            if "nextToken" not in answer:
+                break
+            token = answer["nextToken"]
+            assert (
+                isinstance(token, str) and token and token != page.get("nextToken")
+            ), f"No valid next page: {answer}"
+            page = {"nextToken": token}
+        found = [group for group in groups if group["logGroupName"] == self._name]
+        assert len(found) <= 1, f"{self._name} is listed more than once: {found}"
+        return found[0] if found else None
 
     # --- Private methods ---
 
@@ -189,9 +218,9 @@ class HostLogGroup:
         :raises AssertionError: If the call fails.
         """
         output = cls._call(host, aws_region, arguments)
-        assert output.splitlines()[-1:] == [
-            "exit=0"
-        ], f"{host.instance_id}: aws logs {arguments}: {output}"
+        assert (
+            cls._exit_code(output) == 0
+        ), f"{host.instance_id}: aws logs {arguments}: {output}"
 
     @classmethod
     def _assert_refused(
@@ -208,9 +237,11 @@ class HostLogGroup:
         refusal = (
             f"(AccessDeniedException) when calling the {operation} operation" in output
         )
-        assert refusal and output.splitlines()[-1:] != [
-            "exit=0"
-        ], f"{host.instance_id} wasn't refused: aws logs {arguments}: {output}"
+        # None is an answer without its end: it doesn't say how the call went.
+        assert refusal and cls._exit_code(output) not in (
+            None,
+            0,
+        ), f"{host.instance_id} wasn't refused: aws logs {arguments}: {output}"
         LOG.info("%s: %s refused: %s", host.instance_id, operation, arguments)
 
     @staticmethod
@@ -236,6 +267,33 @@ class HostLogGroup:
             f"--log-group-name={group}",
             f"--log-stream-name={stream}",
         ]
+
+    def _delete(self, group: str, failure: Optional[BaseException] = None) -> None:
+        """
+        Delete the test's own log group.
+
+        :param group: The group.
+        :param failure: What failed before, if anything did. It stays the test's failure: if the group can't be
+            deleted either, that is a note on it.
+        :raises AssertionError: If the group can't be deleted, and nothing had failed before.
+        """
+        try:
+            self._logs.delete_log_group(logGroupName=group)
+        except Exception as error:
+            left = f"The test's log group {group} is left, delete it by hand: {error}"
+            LOG.error(left)
+            if failure is None:
+                raise AssertionError(left) from error
+            failure.add_note(left)
+
+    @staticmethod
+    def _exit_code(output: str) -> Optional[int]:
+        """
+        :param output: What ``_call`` returned.
+        :return: The AWS CLI's exit code, or None if the last line isn't a whole ``exit=`` line.
+        """
+        status = re.fullmatch(r"exit=([0-9]{1,3})", (output.splitlines() or [""])[-1])
+        return int(status[1]) if status else None
 
     @staticmethod
     def _get(group: str, stream: str) -> List[str]:
