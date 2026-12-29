@@ -46,17 +46,16 @@ SPOT_RECLAIM_CODE = "Server.SpotInstanceTermination"
 
 class RunnerdInputs:
     """
-    What the runnerd tests take from the test account: credentials for a plan, and an image for a host.
+    What the runnerd tests take from the test account: credentials for a plan, and an image with a large volume.
 
     :param boto3_session: Session with the test role's credentials.
     :param aws_region: The test's region.
     """
 
-    #: Canonical's Ubuntu 24.04 (noble) images. The runnerd test's image is made from one (tests/runnerd_image).
-    UBUNTU_OWNER = "099720109477"
-    UBUNTU_NOBLE_IMAGE_NAME = (
-        "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"
-    )
+    #: Amazon's images for ECS, whose root volume of 30 GB is larger than that of a host of one small runner. No test
+    #: boots one.
+    LARGE_IMAGE_OWNER = "amazon"
+    LARGE_IMAGE_NAME = "al2023-ami-ecs-hvm-2023.*-kernel-6.1-x86_64"
 
     def __init__(self, boto3_session: boto3.Session, aws_region: str):
         self._boto3_session = boto3_session
@@ -79,28 +78,30 @@ class RunnerdInputs:
         return environment
 
     @property
-    def ubuntu_noble_image_id(self) -> str:
+    def large_image(self) -> Tuple[str, int]:
         """
-        :return: The ID of Canonical's latest Ubuntu 24.04 amd64 image in the region.
+        :return: The ID of the latest of Amazon's images for ECS in the region, and its root volume's size, in GB.
         """
         images = self._boto3_session.client(
             "ec2", region_name=self._aws_region
         ).describe_images(
-            Owners=[self.UBUNTU_OWNER],
+            Owners=[self.LARGE_IMAGE_OWNER],
             Filters=[
-                {"Name": "name", "Values": [self.UBUNTU_NOBLE_IMAGE_NAME]},
-                {"Name": "architecture", "Values": ["x86_64"]},
+                {"Name": "name", "Values": [self.LARGE_IMAGE_NAME]},
                 {"Name": "state", "Values": ["available"]},
             ],
         )[
             "Images"
         ]
-        assert (
-            images
-        ), f"No image named {self.UBUNTU_NOBLE_IMAGE_NAME} in {self._aws_region}"
+        assert images, f"No image named {self.LARGE_IMAGE_NAME} in {self._aws_region}"
         image = max(images, key=lambda image: image["CreationDate"])
-        LOG.info("Ubuntu noble image: %s (%s)", image["ImageId"], image["Name"])
-        return image["ImageId"]
+        size = next(
+            mapping["Ebs"]["VolumeSize"]
+            for mapping in image["BlockDeviceMappings"]
+            if mapping["DeviceName"] == image["RootDeviceName"]
+        )
+        LOG.info("%s (%s) has %d GB", image["ImageId"], image["Name"], size)
+        return image["ImageId"], size
 
 
 class RunnerdPoolChecks:
@@ -115,6 +116,8 @@ class RunnerdPoolChecks:
     #: The contract with SEC-94's Puppet role: the role's name, the termination hook's, and the facts it reads.
     PUPPET_ROLE = "runnerd_host"
     TERMINATION_HOOK_NAME = "drain"
+    #: Canonical's account.
+    UBUNTU_OWNER = "099720109477"
     #: The hook a new host completes once its runners listen.
     LAUNCH_HOOK_NAME = "ready"
     #: EC2's limit for user data, before base64.
@@ -303,6 +306,21 @@ class RunnerdPoolChecks:
         assert below["TreatMissingData"] == "notBreaching", below
         assert topic_arn in below["AlarmActions"], below
         assert self.group["DesiredCapacity"] == hosts, self.group
+
+    def assert_canonical_image(self, instance_id: str) -> str:
+        """
+        Fail unless a host booted an image of Canonical's, by its owner's account, of Ubuntu 24.04.
+
+        :param instance_id: The host.
+        :return: The image's ID.
+        :raises AssertionError: If it booted another image.
+        """
+        image_id = self._instance(instance_id)["ImageId"]
+        image = self._ec2.describe_images(ImageIds=[image_id])["Images"][0]
+        LOG.info("%s boots %s, %s", instance_id, image_id, image["Name"])
+        assert image["OwnerId"] == self.UBUNTU_OWNER, image
+        assert "ubuntu-noble-24.04-amd64" in image["Name"], image
+        return image_id
 
     def assert_host(self, instance_id: str, root_volume_gb: int) -> None:
         """
@@ -938,12 +956,13 @@ class RunnerdPoolChecks:
             modules.extend(module.get("child_modules", []))
         return addresses
 
-    def image_id(self, instance_id: str) -> str:
+    def launched_and_in_service(self, instance_id: str) -> Tuple[datetime, datetime]:
         """
-        :param instance_id: A host.
-        :return: The image it booted.
+        :param instance_id: A host that is in service.
+        :return: When EC2 launched it, and when the group's activity that launched it ended, with it in service.
         """
-        return self._instance(instance_id)["ImageId"]
+        activity = self._wait_for_launch_activity(instance_id)
+        return self._instance(instance_id)["LaunchTime"], activity["EndTime"]
 
     def log_hosts(self) -> None:
         """
@@ -1331,11 +1350,12 @@ class RunnerdPoolChecks:
                     return write_file["content"]
         raise AssertionError(f"The user data writes no {path}")
 
-    def _wait_for_launch_activity(self, instance_id: str) -> None:
+    def _wait_for_launch_activity(self, instance_id: str) -> Dict:
         """
         Wait until the group's activity that launched the host is ``Successful``.
 
         :param instance_id: The host.
+        :return: The activity.
         :raises AssertionError: If the activity is ``Failed`` or ``Cancelled``, or isn't ``Successful`` after
             ``LAUNCH_ACTIVITY_TIMEOUT`` seconds, or the group has no activity that launched the host.
         """
@@ -1354,7 +1374,7 @@ class RunnerdPoolChecks:
                 "%s's activity launching %s: %s", self._asg_name, instance_id, statuses
             )
             if "Successful" in statuses:
-                return
+                return activities[statuses.index("Successful")]
             assert not {"Failed", "Cancelled"} & set(
                 statuses
             ), f"{self._asg_name}'s activity launching {instance_id} ended {statuses}: {activities}"

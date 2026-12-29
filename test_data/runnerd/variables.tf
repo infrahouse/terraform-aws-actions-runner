@@ -29,8 +29,8 @@ variable "subnet_ids" {
   type        = list(string)
 }
 
-variable "ami_id" {
-  description = "ID of the image the host boots."
+variable "host_marker" {
+  description = "What the hosts have in /etc/runnerd-test-marker. Another one makes the group replace its hosts."
   type        = string
 }
 

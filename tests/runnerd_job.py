@@ -1,6 +1,6 @@
 """
-What test_runnerd_mode needs on GitHub, and the second image ID (SEC-95, slice 2): a job that runs in a slot of its
-pool, a watch of the pool's listening runners, and another ID for the content of the test's image.
+What test_runnerd_mode needs on GitHub (SEC-95, slices 2 and 5): a job that runs in a slot of its pool, with what it
+says about that slot, and a watch of the pool's listening runners.
 """
 
 import logging
@@ -15,13 +15,13 @@ from typing import Dict, List, Optional, Set
 from uuid import uuid4
 
 import requests
-from botocore.client import BaseClient
 from infrahouse_core.github import GitHubActionsRunner
 from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException
 from urllib3.util import Retry
 
 from tests.conftest import PoolRunners
+from tests.runnerd_slot_checks import Checks
 
 LOG = logging.getLogger(__name__)
 
@@ -40,7 +40,11 @@ class SlotJob:
     API = "https://api.github.com/repos/infrahouse/terraform-aws-actions-runner"
     WORKFLOW = ".github/workflows/runnerd-slot-job.yml"
     BRANCH_PREFIX = "runnerd-slot-job-"
+    #: The step that holds the slot, once the job has checked it.
+    HOLD_STEP = "Hold the slot while the group replaces its host"
+    LOG_TIMEOUT = 120
     POLL_SECONDS = 10
+    ADDRESS_RE = re.compile(r"\b\d{1,3}(\.\d{1,3}){3}\b")
 
     def __init__(self, github_token: str):
         self._session = requests.Session()
@@ -92,7 +96,49 @@ class SlotJob:
         jobs = self._get(f"/actions/runs/{self._run_id}/jobs")["jobs"]
         return jobs[0] if jobs else {}
 
+    @property
+    def log(self) -> str:
+        """
+        :return: The job's log. GitHub has it once the job is over, a little later than that.
+        :raises requests.exceptions.HTTPError: If GitHub has none after ``LOG_TIMEOUT`` seconds, or refuses.
+        """
+        deadline = monotonic() + self.LOG_TIMEOUT
+        while True:
+            response = self._session.get(
+                f"{self.API}/actions/jobs/{self.job['id']}/logs", timeout=30
+            )
+            if response.status_code != 404 or monotonic() >= deadline:
+                break
+            sleep(self.POLL_SECONDS)
+        response.raise_for_status()
+        return response.text
+
     # --- Public methods ---
+
+    def assert_checked(self, names: List[str]) -> None:
+        """
+        Fail unless the job's own log has each of its checks of the slot, each right, and no address in what they say.
+
+        :param names: The checks' names, in order.
+        :raises AssertionError: If one is missing or wrong, there is another, or a line has an address.
+        """
+        results = Checks.parse(self.log)
+        for name, result in results.items():
+            LOG.info("The slot job: %s: %s", name, result)
+        assert list(results) == names, f"The job checked {list(results)}, not {names}"
+        wrong = {
+            name: result
+            for name, result in results.items()
+            if not result.startswith(f"{Checks.RIGHT}: ")
+        }
+        assert not wrong, wrong
+        # A package's version may look like one.
+        addresses = {
+            name: result
+            for name, result in results.items()
+            if not name.startswith("package ") and self.ADDRESS_RE.search(result)
+        }
+        assert not addresses, addresses
 
     def delete_branch(self) -> None:
         """
@@ -152,6 +198,30 @@ class SlotJob:
             timeout=30,
         ).raise_for_status()
         LOG.info("Branch %s: made on %s", self._branch, commit)
+
+    def wait_until_checked(self, timeout: int = 600) -> Dict:
+        """
+        Wait until the job has checked its slot and holds it. A check that goes wrong fails the job.
+
+        :param timeout: How long to wait, in seconds.
+        :return: The job.
+        :raises AssertionError: If it isn't there after ``timeout`` seconds, or the job is over. GitHub shows a running
+            job's log on its page only, so the message has the job's address.
+        """
+        deadline = monotonic() + timeout
+        while True:
+            job = self.job
+            steps = {step["name"]: step for step in job.get("steps", [])}
+            assert job.get("status") != "completed", (
+                f"The slot job is over, before the group replaced its host. Its log says why: {job.get('html_url')}. "
+                f"Its steps: { {name: step['conclusion'] for name, step in steps.items()} }"
+            )
+            if steps.get(self.HOLD_STEP, {}).get("status") == "in_progress":
+                return job
+            assert (
+                monotonic() < deadline
+            ), f"The slot job hasn't checked its slot in {timeout} seconds: {job.get('html_url')}"
+            sleep(self.POLL_SECONDS)
 
     def wait_until_running(self, timeout: int = 600) -> Dict:
         """
@@ -420,71 +490,3 @@ class ListeningWatch(Thread):
             len(names) >= self._slots and names - {job_runner}
             for names in busy.values()
         )
-
-
-class SecondImage:
-    """
-    Another image ID for the content of the test's image, so that the group has something to replace its host for.
-
-    ``RegisterImage`` on the image's own snapshot gives one in seconds. It hasn't the tag the tests find their image by,
-    so no other run takes it, and it goes without the snapshot, which the first image uses.
-
-    :param ec2_client: Boto3 EC2 client, in the test's region.
-    :param image: The test's image, as ``DescribeImages`` has it.
-    """
-
-    def __init__(self, ec2_client: BaseClient, image: Dict):
-        self._ec2_client = ec2_client
-        self._image = image
-        self._image_id: Optional[str] = None
-
-    def register(self) -> str:
-        """
-        :return: The new ID.
-        """
-        root = next(
-            mapping
-            for mapping in self._image["BlockDeviceMappings"]
-            if mapping["DeviceName"] == self._image["RootDeviceName"]
-        )
-        # Encrypted can't be given with a snapshot's ID.
-        ebs = {key: value for key, value in root["Ebs"].items() if key != "Encrypted"}
-        optional = {
-            key: self._image[key]
-            for key in ("BootMode", "ImdsSupport", "SriovNetSupport")
-            if key in self._image
-        }
-        name = f"{self._image['Name']}-again-{uuid4().hex[:8]}"
-        self._image_id = self._ec2_client.register_image(
-            Name=name,
-            Description=f"{self._image['ImageId']} under another ID, for one run of test_runnerd_mode",
-            Architecture=self._image["Architecture"],
-            VirtualizationType=self._image["VirtualizationType"],
-            EnaSupport=self._image["EnaSupport"],
-            RootDeviceName=self._image["RootDeviceName"],
-            BlockDeviceMappings=[{"DeviceName": root["DeviceName"], "Ebs": ebs}],
-            TagSpecifications=[
-                {
-                    "ResourceType": "image",
-                    "Tags": [
-                        {"Key": "Name", "Value": name},
-                        {
-                            "Key": "created_by",
-                            "Value": "infrahouse/terraform-aws-actions-runner",
-                        },
-                        {"Key": "purpose", "Value": "one run of test_runnerd_mode"},
-                    ],
-                }
-            ],
-            **optional,
-        )["ImageId"]
-        LOG.info("%s is %s again", self._image_id, self._image["ImageId"])
-        return self._image_id
-
-    def deregister(self) -> None:
-        """Deregister the ID, if there is one. The snapshot stays."""
-        if self._image_id is None:
-            return
-        self._ec2_client.deregister_image(ImageId=self._image_id)
-        LOG.info("Deregistered %s", self._image_id)
-        self._image_id = None

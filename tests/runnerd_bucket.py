@@ -1,5 +1,5 @@
 """
-Integration checks of a runnerd pool's slot image bucket (SEC-95, slice 4), on S3 itself.
+Integration checks of a runnerd pool's slot image bucket (SEC-95, slices 4 and 5), on S3 itself.
 
 The pool's hosts share the image of their slots through the bucket: one host builds it and writes it under ``images/``,
 under a lock that is an object under ``locks/``, and the others download it. The bucket's policy binds everybody, so
@@ -7,6 +7,7 @@ the test tries it with its own role, an administrator's: what the policy refuses
 """
 
 import logging
+import re
 from typing import Callable, Dict, List, Tuple
 from uuid import uuid4
 
@@ -44,6 +45,8 @@ class SlotImageBucket:
     OK = "ok"
     #: A multipart upload's one part. S3 takes a last part of any size.
     PART = b"slot image, part 1\n" * 64
+    #: The keys that this class writes. A host's have the image's ID there.
+    _TESTS_OWN_RE = re.compile(r"^(images|locks)/(test|left-by-the-test)-")
 
     def __init__(self, s3_client: BaseClient, bucket: str) -> None:
         self._s3 = s3_client
@@ -68,6 +71,39 @@ class SlotImageBucket:
         return True
 
     # --- Public methods ---
+
+    def assert_host_image(self, image_id: str, size: int, sha256: str) -> None:
+        """
+        Fail unless the bucket has what a host that built the slot image leaves in it: the image, whose checksum is
+        with it, and no lock. What the test itself wrote doesn't count: a kept pool's bucket has that.
+
+        :param image_id: The image's ID.
+        :param size: The size of the host's own copy, in bytes.
+        :param sha256: The SHA-256 of that copy.
+        :raises AssertionError: If something differs.
+        """
+        listed = [
+            item["Key"]
+            for item in self._s3.list_objects_v2(Bucket=self._bucket).get(
+                "Contents", []
+            )
+            if not self._TESTS_OWN_RE.match(item["Key"])
+        ]
+        key = f"{self.IMAGES_PREFIX}{image_id}.qcow2"
+        assert listed == [key], f"{self._bucket} holds {listed}, not only {key}"
+        head = self._s3.head_object(Bucket=self._bucket, Key=key)
+        stored = (head["ContentLength"], head["Metadata"].get("sha256"))
+        assert stored == (
+            size,
+            sha256,
+        ), f"{key}: {stored}, and the host's copy: {(size, sha256)}"
+        LOG.info(
+            "%s holds %s, %d bytes with SHA-256 %s, and no lock",
+            self._bucket,
+            key,
+            size,
+            sha256,
+        )
 
     def assert_lifecycle(self) -> None:
         """

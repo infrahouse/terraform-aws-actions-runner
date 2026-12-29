@@ -1,18 +1,26 @@
 """
-A runnerd host from the inside, over SSM (SEC-95, slice 2): that it converged as SEC-94's role should make it, what its
-journals say, and how it drains. The steps are those of the acceptance run in infrahouse/puppet-code#312.
+A runnerd host from the inside, over SSM (SEC-95, slices 2 and 5): that it converged as SEC-94's role should make it,
+how it started, the slots it made, what its journals say, and how it drains. The steps are those of the acceptance run
+in infrahouse/puppet-code#312.
 """
 
+import base64
+import gzip
 import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from time import monotonic, sleep
 from typing import Dict, List, Set, Tuple
 
 import boto3
 from botocore.exceptions import ClientError
 from infrahouse_core.aws.ec2_instance import EC2Instance
+
+from tests import runnerd_slot_checks
+from tests.runnerd_slot_checks import Checks, Requests, SlotReach
+from tests.runnerd_start import HostStart
 
 LOG = logging.getLogger(__name__)
 
@@ -28,6 +36,12 @@ class RunnerdHost:
 
     UNITS = ("runnerd-slot-rules.service", "runnerd.service", "runnerd-drain.service")
     CLOUD_INIT_LOG = "/var/log/cloud-init-output.log"
+    #: Where the host keeps the slot image that its slots are made from.
+    SLOT_IMAGE = "/var/snap/multipass/common/slot-cache/slot.qcow2"
+    #: How much less than its config says a slot may have, by its own count: the kernel keeps some of the memory, and
+    #: the file system some of the disk.
+    SLOT_OVERHEAD = 0.1
+    SLOTS_TIMEOUT = 300
     PUPPET_TIMEOUT = 900
     #: The drain records a heartbeat every 30 polls of 10 seconds, and each poll takes a little longer than its sleep.
     HEARTBEAT_INTERVAL = timedelta(minutes=5)
@@ -134,7 +148,59 @@ class RunnerdHost:
             )
         }
 
+    @property
+    def slot_image_file(self) -> Tuple[int, str]:
+        """
+        :return: The size in bytes and the SHA-256 of the image that the host's slots are made from.
+        """
+        size, sha256 = self.output(
+            f"stat --format=%s {self.SLOT_IMAGE} && sha256sum < {self.SLOT_IMAGE} | cut -d' ' -f1",
+            execution_timeout=300,
+        ).split()
+        return int(size), sha256
+
+    @property
+    def slots(self) -> Dict[str, Dict]:
+        """
+        :return: The host's VMs as Multipass has them, by name. AppArmor keeps Multipass from SSM's own input and
+            output, hence the pipes.
+        """
+        return json.loads(
+            self.output(
+                "true | /snap/bin/multipass info --format json 2>&1 | cat",
+            )
+        )["info"]
+
+    @property
+    def start(self) -> HostStart:
+        """
+        :return: How the host started, by its bootstrap's log.
+        """
+        booted, _, log = self.output(
+            f"awk '/^btime/ {{ print $2 }}' /proc/stat; grep -E '{HostStart.LINES}' {self.CLOUD_INIT_LOG}"
+        ).partition("\n")
+        return HostStart(log, datetime.fromtimestamp(int(booted), tz=timezone.utc))
+
     # --- Public methods ---
+
+    def assert_control(self) -> None:
+        """
+        Fail unless each request that a job's slot must get no answer to is answered when the host itself asks. Without
+        that, a slot's silence would prove nothing.
+
+        :raises AssertionError: If one isn't answered.
+        """
+        script = Path(runnerd_slot_checks.__file__).read_bytes()
+        packed = base64.b64encode(gzip.compress(script)).decode()
+        code, stdout, stderr = self._instance.execute_command(
+            f"echo {packed} | base64 --decode | gunzip | python3 - control",
+            execution_timeout=300,
+        )
+        results = Checks.parse(stdout)
+        for name, result in results.items():
+            LOG.info("%s, from the host itself: %s: %s", self.instance_id, name, result)
+        assert code == 0, f"{self.instance_id}: exit {code}: {results}: {stderr}"
+        assert list(results) == SlotReach([], Requests()).control.names, results
 
     def assert_converged(self, facts: Dict) -> None:
         """
@@ -160,6 +226,7 @@ class RunnerdHost:
             "slots": facts["slots"],
             "cpus": facts["slot_vcpus"],
             "memory": f"{facts['slot_memory_gb']}G",
+            "disk": f"{facts['slot_disk_gb']}G",
             "runner_prefix": self.instance_id,
         }
         actual = {key: config.get(key) for key in expected}
@@ -241,6 +308,47 @@ class RunnerdHost:
         places = ("journal lines", "processes", "files in /etc/runnerd and /var/log")
         LOG.info("%s: tokens in %s", self.instance_id, dict(zip(places, counts)))
         assert counts == ["0", "0", "0"], dict(zip(places, counts))
+
+    def assert_slots(self, facts: Dict) -> None:
+        """
+        Fail unless the host's VMs are the pool's slots and no other, each running, with a slot's vCPUs, and by its own
+        count a slot's memory and disk, less what the kernel and the file system keep.
+
+        :param facts: The ``runnerd`` fact of the pool's user data.
+        :raises AssertionError: If something differs. A slot that is being restored after a job isn't running: it gets
+            ``SLOTS_TIMEOUT`` seconds.
+        """
+        names = {f"runnerd-{number}" for number in range(1, facts["slots"] + 1)}
+        deadline = monotonic() + self.SLOTS_TIMEOUT
+        while True:
+            slots = self.slots
+            assert (
+                set(slots) == names
+            ), f"{self.instance_id} has the VMs {sorted(slots)}"
+            states = {name: slot["state"] for name, slot in slots.items()}
+            if set(states.values()) == {"Running"}:
+                break
+            assert monotonic() < deadline, states
+            sleep(10)
+        sizes = {
+            name: (
+                int(slot["cpu_count"]),
+                int(slot["memory"]["total"]) / 2**30,
+                max(int(disk["total"]) for disk in slot["disks"].values()) / 2**30,
+            )
+            for name, slot in slots.items()
+        }
+        LOG.info(
+            "%s: each slot's vCPUs, and GiB of memory and disk: %s",
+            self.instance_id,
+            sizes,
+        )
+        least = 1 - self.SLOT_OVERHEAD
+        memory_gb, disk_gb = facts["slot_memory_gb"], facts["slot_disk_gb"]
+        for name, (vcpus, memory, disk) in sizes.items():
+            assert vcpus == facts["slot_vcpus"], f"{name}: {vcpus} vCPUs"
+            assert least * memory_gb < memory <= memory_gb, f"{name}: {memory} GiB"
+            assert least * disk_gb < disk <= disk_gb, f"{name}: a disk of {disk} GiB"
 
     def assert_utc_and_sources(self) -> None:
         """

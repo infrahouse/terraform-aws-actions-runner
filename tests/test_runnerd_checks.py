@@ -1,18 +1,20 @@
 """
-The runnerd test's own judgement, without AWS or GitHub (SEC-95, slices 2 to 4): what its watch of the listening
-runners, its reading of the drain's journal, its tries of the slot image bucket's policy and its checks of the hosts'
-log group let through, and what they refuse.
+The runnerd test's own judgement, without AWS or GitHub (SEC-95, slices 2 to 5): what its watch of the listening
+runners, its reading of a host's start and of the drain's journal, its checks of the slot image bucket, of the slots, of
+the job's log and of the hosts' log group let through, and what they refuse.
 """
 
 import json
 import shlex
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from unittest import mock
 
 import boto3
 import pytest
+import yaml
 from botocore.awsrequest import AWSRequest, AWSResponse
 from botocore.exceptions import ClientError, ReadTimeoutError
 from botocore.stub import Stubber
@@ -23,8 +25,9 @@ from tests.registration_delivery import PoolRegistrationChecks
 from tests.runnerd_bucket import SlotImageBucket
 from tests.runnerd_checks import RunnerdPoolChecks
 from tests.runnerd_host import RunnerdHost
-from tests.runnerd_job import ListeningAnswer, ListeningWatch
+from tests.runnerd_job import ListeningAnswer, ListeningWatch, SlotJob
 from tests.runnerd_logs import HostLogGroup
+from tests.runnerd_start import HostStart
 
 OLD, NEW = "i-0aaaaaaaaaaaaaaaa", "i-0bbbbbbbbbbbbbbbb"
 JOB = f"{OLD}-1-00000001"
@@ -1589,3 +1592,364 @@ def test_a_policy_with_another_statement_for_the_logs(change: Dict) -> None:
     """
     with pytest.raises(AssertionError):
         HostPolicy.check({**HostPolicy.WRITE_HOST_LOGS, **change})
+
+
+class StartLog:
+    """The lines of a host's bootstrap log that a start is read from, as a test says them."""
+
+    IMAGE_ID = "0123456789abcdef" * 4
+    PUPPET = "\x1b[1;33mWarning: /Stage[main]/Profile::Runnerd_host/Exec[runnerd-host]/returns: "
+    TIME = "2026-12-22 18:05:00,123: INFO: root:runnerd_host._step():290: "
+    BUILT = (
+        "built here and uploaded, 3000000000 bytes. "
+        "Steps: asked for the ID in 1.2 s, built in 200.5 s, uploaded in 30.0 s"
+    )
+    DOWNLOADED = "downloaded, 3000000000 bytes. Steps: asked for the ID in 1.1 s, downloaded in 13.9 s"
+
+    @classmethod
+    def of(cls, how: str, image_seconds: int, *more: str) -> HostStart:
+        """
+        :param how: How the host got its image, as the command's last line has it.
+        :param image_seconds: How long the step took that got it.
+        :param more: More lines of Puppet's command.
+        :return: The start of a host that booted at ``START``.
+        """
+        said = [
+            "install the Multipass snap: begins",
+            "install the Multipass snap: done (41 s)",
+            "clone runnerd: nothing to do (0 s)",
+            *more,
+            f"  | The slot image {cls.IMAGE_ID} is at /var/snap/slot.qcow2: {how}.",
+            f"get the slot image: done ({image_seconds} s)",
+        ]
+        lines = [f"{cls.PUPPET}{cls.TIME}{line}\x1b[0m" for line in said]
+        lines += [
+            "2026-12-22 18:09:20,001: INFO: root:__init__._run_apply():195: The run succeeded, and some resources "
+            "were changed.",
+            "runnerd-ready: waiting up to 1200 s for the runners of 3 slots to listen",
+            "runnerd-ready: every slot's runner has listened, 12 s after this script began, 573 s after boot",
+        ]
+        return HostStart("\n".join(lines), START)
+
+
+def test_a_start_that_built_and_one_that_downloaded() -> None:
+    """The two starts as they should be, with their steps' times and the three from the launch."""
+    first = StartLog.of(StartLog.BUILT, 242)
+    second = StartLog.of(StartLog.DOWNLOADED, 16)
+    built = first.assert_built()
+    assert built.image_id == StartLog.IMAGE_ID
+    assert built.size == 3000000000
+    assert built.seconds == {"asked for the ID": 1.2, "built": 200.5, "uploaded": 30.0}
+    assert second.assert_downloaded(first).seconds["downloaded"] == 13.9
+    assert first.steps == {
+        "install the Multipass snap": 41,
+        "clone runnerd": 0,
+        "get the slot image": 242,
+    }
+    assert first.times(
+        START - timedelta(seconds=6), START + timedelta(seconds=580)
+    ) == {"Puppet's end": 566, "the ready script's start": 567, "in service": 586}
+
+
+@pytest.mark.parametrize(
+    "start, error",
+    [
+        pytest.param(
+            StartLog.of(StartLog.BUILT, 242),
+            "built here and uploaded",
+            id="built-again",
+        ),
+        pytest.param(
+            StartLog.of(StartLog.DOWNLOADED, 200), "hardly a difference", id="slow"
+        ),
+        pytest.param(
+            StartLog.of(StartLog.DOWNLOADED.replace("3000000000", "2999999999"), 16),
+            "the first host built",
+            id="another-image",
+        ),
+        pytest.param(
+            StartLog.of(
+                StartLog.DOWNLOADED,
+                16,
+                "  | This host has the lock: building the slot image with runnerd.",
+            ),
+            "building the slot image",
+            id="built-first",
+        ),
+        pytest.param(HostStart("", START), "0 reports of a slot image", id="no-report"),
+    ],
+)
+def test_a_start_that_didnt_download(start: HostStart, error: str) -> None:
+    """What the log of a replacement says that didn't get the first host's image from the bucket."""
+    with pytest.raises(AssertionError, match=error):
+        start.assert_downloaded(StartLog.of(StartLog.BUILT, 242))
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        StartLog.DOWNLOADED,
+        StartLog.BUILT.replace(
+            "and uploaded", ", and not uploaded, because the upload failed"
+        ),
+    ],
+    ids=["downloaded", "not-uploaded"],
+)
+def test_a_first_start_that_left_no_image(how: str) -> None:
+    """A first host that built no image, or kept it for itself, isn't what the pool needs."""
+    with pytest.raises(AssertionError):
+        StartLog.of(how, 242).assert_built()
+
+
+def test_a_start_whose_puppet_failed() -> None:
+    """ih-puppet's last line tells a failed run from a good one."""
+    log = "2026-12-22 18:09:20,001: ERROR: root:__init__._run_apply():193: The run failed."
+    with pytest.raises(AssertionError, match="The run failed"):
+        _ = HostStart(log, START).puppet_ended
+    with pytest.raises(AssertionError, match="didn't end"):
+        _ = HostStart("", START).puppet_ended
+
+
+class ImageS3:
+    """
+    A bucket's objects, as a test says them.
+
+    :param keys: The keys.
+    :param size: The size of each.
+    :param metadata: The metadata of each.
+    """
+
+    def __init__(self, keys: List[str], size: int, metadata: Dict[str, str]) -> None:
+        self._keys = keys
+        self._head = {"ContentLength": size, "Metadata": metadata}
+
+    def head_object(self, **_: str) -> Dict:
+        """
+        :return: What S3 says of an object.
+        """
+        return self._head
+
+    def list_objects_v2(self, **_: str) -> Dict:
+        """
+        :return: The objects.
+        """
+        return {"Contents": [{"Key": key} for key in self._keys]}
+
+
+IMAGE_KEY = f"images/{StartLog.IMAGE_ID}.qcow2"
+
+
+@pytest.mark.parametrize(
+    "keys, size, metadata, error",
+    [
+        ([IMAGE_KEY], 5, {"sha256": "abc"}, None),
+        # A kept pool's bucket, which an earlier run of the test wrote to.
+        (
+            [IMAGE_KEY, "images/left-by-the-test-0a", "locks/left-by-the-test-0a"],
+            5,
+            {"sha256": "abc"},
+            None,
+        ),
+        ([], 5, {"sha256": "abc"}, "holds"),
+        ([IMAGE_KEY, f"locks/{StartLog.IMAGE_ID}"], 5, {"sha256": "abc"}, "locks/"),
+        ([IMAGE_KEY], 4, {"sha256": "abc"}, "the host's copy"),
+        ([IMAGE_KEY], 5, {"sha256": "abd"}, "the host's copy"),
+        ([IMAGE_KEY], 5, {}, "the host's copy"),
+    ],
+)
+def test_the_image_that_a_host_uploaded(
+    keys: List[str], size: int, metadata: Dict[str, str], error: Optional[str]
+) -> None:
+    """The bucket has the host's image with its checksum and no lock, or the check fails."""
+    bucket = SlotImageBucket(ImageS3(keys, size, metadata), "bucket")
+    if error is None:
+        bucket.assert_host_image(StartLog.IMAGE_ID, 5, "abc")
+        return
+    with pytest.raises(AssertionError, match=error):
+        bucket.assert_host_image(StartLog.IMAGE_ID, 5, "abc")
+
+
+class MultipassSlots:
+    """What ``multipass info`` says of a host's slots, as a test says it."""
+
+    FACTS = {"slots": 2, "slot_vcpus": 2, "slot_memory_gb": 4, "slot_disk_gb": 30}
+
+    @staticmethod
+    def slot(
+        vcpus: int = 2, memory: float = 3.82, disk: float = 28.9, state: str = "Running"
+    ) -> Dict:
+        """
+        :param vcpus: Its vCPUs.
+        :param memory: Its memory, in GiB.
+        :param disk: Its disk, in GiB.
+        :param state: Its state.
+        :return: The slot.
+        """
+        return {
+            "cpu_count": str(vcpus),
+            "memory": {"total": int(memory * 2**30)},
+            "disks": {"sda1": {"total": str(int(disk * 2**30))}},
+            "state": state,
+        }
+
+
+def test_slots_of_a_runners_size(host: RunnerdHost) -> None:
+    """The slots as they should be, one of which is still being restored at first."""
+    slot = MultipassSlots.slot
+    answers = [
+        {"runnerd-1": slot(state="Stopped"), "runnerd-2": slot()},
+        {"runnerd-1": slot(), "runnerd-2": slot()},
+    ]
+    with mock.patch.object(
+        RunnerdHost, "slots", new_callable=mock.PropertyMock, side_effect=answers
+    ):
+        with mock.patch("tests.runnerd_host.sleep"):
+            host.assert_slots(MultipassSlots.FACTS)
+
+
+@pytest.mark.parametrize(
+    "slots, error",
+    [
+        ({"runnerd-1": MultipassSlots.slot()}, "has the VMs"),
+        (
+            {
+                "runnerd-1": MultipassSlots.slot(),
+                "runnerd-2": MultipassSlots.slot(),
+                "build": MultipassSlots.slot(),
+            },
+            "has the VMs",
+        ),
+        *(
+            (
+                {"runnerd-1": MultipassSlots.slot(), "runnerd-2": slot},
+                f"runnerd-2: {error}",
+            )
+            for slot, error in (
+                (MultipassSlots.slot(vcpus=1), "1 vCPUs"),
+                (MultipassSlots.slot(memory=1.9), ".* GiB"),
+                (MultipassSlots.slot(memory=7.8), ".* GiB"),
+                # The image's own disk, which wasn't grown.
+                (MultipassSlots.slot(disk=9.6), "a disk of"),
+            )
+        ),
+    ],
+)
+def test_slots_of_another_size(
+    host: RunnerdHost, slots: Dict[str, Dict], error: str
+) -> None:
+    """A slot too many or too few, or one that isn't a runner's size."""
+    with mock.patch.object(
+        RunnerdHost, "slots", new_callable=mock.PropertyMock, return_value=slots
+    ):
+        with pytest.raises(AssertionError, match=error):
+            host.assert_slots(MultipassSlots.FACTS)
+
+
+@pytest.mark.parametrize(
+    "code, lines, error",
+    [
+        (0, 5, None),
+        (1, 5, "exit 1"),
+        # Python never ran, or it said less than it should have.
+        (0, 0, "{}"),
+        (0, 4, "SSH"),
+    ],
+)
+def test_the_control_of_the_jobs_checks(
+    host: RunnerdHost, code: int, lines: int, error: Optional[str]
+) -> None:
+    """The host answers for each of the control's checks, or its slots' silence proves nothing."""
+    names = [
+        "a metadata token",
+        "SSH on the host",
+        "the VPC's resolver, link-local",
+        "the VPC's resolver, private",
+        "SSH on another slot",
+    ]
+    output = "\n".join(
+        f"runnerd-slot: {name}: ok: 1 answered" for name in names[:lines]
+    )
+    with mock.patch.object(
+        host._instance, "execute_command", return_value=(code, output, "")
+    ) as execute:
+        if error is None:
+            host.assert_control()
+        else:
+            with pytest.raises(AssertionError, match=error):
+                host.assert_control()
+    # SSM takes a command of up to 64 KB, with the rest of the document.
+    assert len(execute.call_args.args[0]) < 32768
+
+
+@pytest.mark.parametrize(
+    "log, error",
+    [
+        ("runnerd-slot: one: ok: fine\nrunnerd-slot: two: ok: 3 answered", None),
+        ("runnerd-slot: one: ok: fine", "not \\['one', 'two'\\]"),
+        ("runnerd-slot: one: ok: fine\nrunnerd-slot: two: WRONG: no", "WRONG: no"),
+        (
+            "runnerd-slot: one: ok: fine\nrunnerd-slot: two: ok: 10.0.0.1 answered",
+            "10.0.0.1",
+        ),
+    ],
+)
+def test_what_the_job_says_of_its_slot(log: str, error: Optional[str]) -> None:
+    """Each check is there and right, and none names an address."""
+    with mock.patch.object(
+        SlotJob, "log", new_callable=mock.PropertyMock, return_value=log
+    ):
+        if error is None:
+            SlotJob("token").assert_checked(["one", "two"])
+            return
+        with pytest.raises(AssertionError, match=error):
+            SlotJob("token").assert_checked(["one", "two"])
+
+
+def test_wait_until_the_job_holds_its_slot() -> None:
+    """The job runs its checks before the step that holds the slot, and one that fails is over before it."""
+
+    def job(status: str, step: str, conclusion: Optional[str] = None) -> Dict:
+        return {
+            "status": status,
+            "html_url": "https://github.com/job",
+            "steps": [
+                {"name": "Checkout", "status": "completed", "conclusion": "success"},
+                {
+                    "name": step,
+                    "status": "completed" if conclusion else "in_progress",
+                    "conclusion": conclusion,
+                },
+            ],
+        }
+
+    holding = job("in_progress", SlotJob.HOLD_STEP)
+    with mock.patch("tests.runnerd_job.sleep"):
+        with mock.patch.object(
+            SlotJob,
+            "job",
+            new_callable=mock.PropertyMock,
+            side_effect=[job("in_progress", "Check"), holding],
+        ):
+            assert SlotJob("token").wait_until_checked() == holding
+        with mock.patch.object(
+            SlotJob,
+            "job",
+            new_callable=mock.PropertyMock,
+            return_value=job("completed", "Check", "failure"),
+        ):
+            with pytest.raises(AssertionError, match="'Check': 'failure'"):
+                SlotJob("token").wait_until_checked()
+
+
+def test_the_job_has_the_step_that_the_test_waits_for() -> None:
+    """The workflow and the test name the step alike, and the job checks its slot before it."""
+    workflow = yaml.safe_load(
+        (Path(__file__).resolve().parent.parent / SlotJob.WORKFLOW).read_text(
+            encoding="utf-8"
+        )
+    )
+    steps = [step["name"] for step in workflow["jobs"]["slot-job"]["steps"]]
+    assert steps[-1] == SlotJob.HOLD_STEP
+    commands = [step.get("run") for step in workflow["jobs"]["slot-job"]["steps"]]
+    for what in ("contents", "reach"):
+        assert f"python3 tests/runnerd_slot_checks.py {what}" in commands[:-1]
