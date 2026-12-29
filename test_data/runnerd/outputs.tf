@@ -38,6 +38,11 @@ output "alarm_topic_arn" {
   value       = module.actions-runner.alarm_topic_arn
 }
 
+output "runnerd_log_group" {
+  description = "CloudWatch log group for the hosts' logs."
+  value       = module.actions-runner.runnerd_log_group
+}
+
 output "runnerd_pool" {
   description = "What the module worked out: the hosts, the runners of each and in all, and a host's root volume."
   value       = module.actions-runner.runnerd_pool

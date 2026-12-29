@@ -89,6 +89,14 @@ output "dashboard_url" {
   value       = "https://${data.aws_region.current.name}.console.aws.amazon.com/cloudwatch/home?region=${data.aws_region.current.name}#dashboards:name=${aws_cloudwatch_dashboard.actions_runner.dashboard_name}"
 }
 
+output "runnerd_log_group" {
+  description = <<-EOT
+    CloudWatch log group for the logs of a runnerd pool's hosts: /runnerd/<autoscaling_group_name>. It stays empty
+    until puppet-code ships the logs (SEC-94). null with enable_runnerd off.
+  EOT
+  value       = one(aws_cloudwatch_log_group.this[*].name)
+}
+
 output "runnerd_pool" {
   description = <<-EOT
     What the module worked out for a runnerd pool from runnerd.runners, a runner's size and the instance types:

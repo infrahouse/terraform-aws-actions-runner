@@ -15,11 +15,13 @@ See [runnerd mode](https://infrahouse.github.io/terraform-aws-actions-runner/run
 - An S3 bucket through which the hosts share the image of their runners' VMs: one host builds it, the others download
   it. Its policy lets nobody replace an image that is there, and its lifecycle rules delete an image after a week.
 - The host's role: `kms:Sign` on the App's key with RS256's algorithm, the lifecycle actions on its own group, the
-  images and locks of that bucket, and SSM. Nothing else.
+  images and locks of that bucket, writing to the pool's log group, and SSM. Nothing else.
 - The launch hook `ready`, which the host completes once every runner listens, and the termination hook `drain`,
   which it holds by heartbeats while its runners finish their jobs.
 - The record_metric Lambda, which counts the pool's listening runners, alarms on no listening runner and on fewer
   hosts in service than two, an SNS topic subscribed to `alarm_emails`, and a CloudWatch dashboard.
+- A CloudWatch log group for the hosts' logs, in the `runnerd_log_group` output. It stays empty until puppet-code ships
+  them (a later part of [SEC-94](https://linear.app/infrahouse/issue/SEC-94)).
 
 The `runnerd_pool` output has what the module worked out: `hosts = 2`, `runners_per_host = 3`, `runners = 6` and
 `root_volume_size = 125`.

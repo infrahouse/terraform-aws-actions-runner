@@ -1,13 +1,14 @@
 """
-The runnerd test's own judgement, without AWS or GitHub (SEC-95, slices 2 and 4): what its watch of the listening
-runners, its reading of the drain's journal and its tries of the slot image bucket's policy let through, and what they
-refuse.
+The runnerd test's own judgement, without AWS or GitHub (SEC-95, slices 2 to 4): what its watch of the listening
+runners, its reading of the drain's journal, its tries of the slot image bucket's policy and its checks of the hosts'
+log group let through, and what they refuse.
 """
 
 import json
+import shlex
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from unittest import mock
 
 import boto3
@@ -23,6 +24,7 @@ from tests.runnerd_bucket import SlotImageBucket
 from tests.runnerd_checks import RunnerdPoolChecks
 from tests.runnerd_host import RunnerdHost
 from tests.runnerd_job import ListeningAnswer, ListeningWatch
+from tests.runnerd_logs import HostLogGroup
 
 OLD, NEW = "i-0aaaaaaaaaaaaaaaa", "i-0bbbbbbbbbbbbbbbb"
 JOB = f"{OLD}-1-00000001"
@@ -1058,3 +1060,532 @@ def test_other_lifecycle_rules(change: Dict[str, Optional[Dict]]) -> None:
         SlotImageBucket(
             PolicyS3(rules=rules.values()), "runnerd-slot-images-test"
         ).assert_lifecycle()
+
+
+class HostLogs:
+    """
+    CloudWatch Logs with a runnerd pool's log group, and a host whose AWS CLI writes to it.
+
+    It is the client of the test's own role, which may do anything, and the host, whose role has the given grants.
+
+    :param grants: What the host's role may do, each as an operation and the group it is for: ``own`` or ``other``.
+    :param loses_lines: Whether a line that the host writes never arrives.
+    :param group: What ``DescribeLogGroups`` says otherwise of the pool's group, by key: None for a key it lacks.
+    :param status: What the host prints after a refused call, in place of its ``exit=`` line.
+    :param keeps_groups: Whether a log group can't be deleted.
+    """
+
+    NAME = "/runnerd/actions-runner-runnerd-AbC123"
+    TAGS = {"service": "actions-runner", "created_by": "somebody"}
+    MODULE_GRANTS = frozenset({("CreateLogStream", "own"), ("PutLogEvents", "own")})
+
+    def __init__(
+        self,
+        grants: Iterable[Tuple[str, str]] = MODULE_GRANTS,
+        loses_lines: bool = False,
+        group: Optional[Dict[str, object]] = None,
+        status: str = "exit=254\n",
+        keeps_groups: bool = False,
+    ) -> None:
+        self._status = status
+        self._keeps_groups = keeps_groups
+        self._grants: Set[Tuple[str, str]] = set(grants)
+        self._loses_lines = loses_lines
+        self._group = {
+            "logGroupName": self.NAME,
+            "logGroupArn": f"arn:aws:logs:{REGION}:123456789012:log-group:{self.NAME}",
+            "logGroupClass": "STANDARD",
+            "creationTime": int(START.timestamp() * 1000),
+            "retentionInDays": 365,
+            **(group or {}),
+        }
+        #: Each group's streams, and each stream's lines.
+        self.groups: Dict[str, Dict[str, List[str]]] = {self.NAME: {}}
+
+    # --- Public properties ---
+
+    @property
+    def instance_id(self) -> str:
+        """
+        :return: The host's instance ID.
+        """
+        return NEW
+
+    # --- Public methods ---
+
+    def check_settings(self) -> None:
+        """
+        Run the check of the group's settings, for a pool whose Auto Scaling group is a minute younger.
+
+        :raises AssertionError: As the check does.
+        """
+        HostLogGroup(self, self.NAME).assert_settings(
+            365, {"service": "actions-runner"}, START + timedelta(minutes=1)
+        )
+
+    def check_writes(self) -> str:
+        """
+        Run the check of what the host may write.
+
+        :return: The line the host wrote.
+        :raises AssertionError: As the check does.
+        """
+        with (
+            mock.patch.object(HostLogGroup, "READ_TIMEOUT", 0),
+            mock.patch("tests.runnerd_logs.sleep"),
+        ):
+            return HostLogGroup(self, self.NAME).assert_written_by(self, REGION)
+
+    def create_log_group(self, logGroupName: str) -> None:
+        """
+        :param logGroupName: The new group.
+        """
+        self.groups[logGroupName] = {}
+
+    def create_log_stream(self, logGroupName: str, logStreamName: str) -> None:
+        """
+        :param logGroupName: A group.
+        :param logStreamName: The new stream.
+        """
+        self.groups[logGroupName][logStreamName] = []
+
+    def delete_log_group(self, logGroupName: str) -> None:
+        """
+        :param logGroupName: The group to delete.
+        :raises ClientError: If groups can't be deleted.
+        """
+        if self._keeps_groups:
+            raise ClientError(
+                {"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"}},
+                "DeleteLogGroup",
+            )
+        del self.groups[logGroupName]
+
+    def describe_log_groups(self, logGroupNamePrefix: str) -> Dict:
+        """
+        :param logGroupNamePrefix: What the groups' names start with.
+        :return: Those groups.
+        """
+        return {
+            "logGroups": [
+                {
+                    key: value
+                    for key, value in {**self._group, "logGroupName": name}.items()
+                    if value is not None
+                }
+                for name in self.groups
+                if name.startswith(logGroupNamePrefix)
+            ]
+        }
+
+    def describe_log_streams(self, logGroupName: str) -> Dict:
+        """
+        :param logGroupName: A group.
+        :return: Its streams.
+        """
+        return {
+            "logStreams": [
+                {"logStreamName": stream} for stream in self.groups[logGroupName]
+            ]
+        }
+
+    def get_log_events(
+        self, logGroupName: str, logStreamName: str, startFromHead: bool
+    ) -> Dict:
+        """
+        :param logGroupName: A group.
+        :param logStreamName: One of its streams.
+        :param startFromHead: Whether to start with the oldest line.
+        :return: The stream's lines.
+        """
+        assert startFromHead
+        return {
+            "events": [
+                {"message": line} for line in self.groups[logGroupName][logStreamName]
+            ]
+        }
+
+    def list_tags_for_resource(self, resourceArn: str) -> Dict:
+        """
+        :param resourceArn: The group's ARN.
+        :return: Its tags.
+        """
+        assert resourceArn == self._group["logGroupArn"]
+        return {"tags": self.TAGS}
+
+    def output(self, command: str) -> str:
+        """
+        Run the AWS CLI on the host.
+
+        :param command: The command, as the check gives it to the host.
+        :return: What the host prints.
+        """
+        call, ending = command.split(" 2>&1; ")
+        assert ending == 'echo "exit=$?"', command
+        program, service, name, *arguments = shlex.split(call)
+        assert (program, service) == ("aws", "logs"), command
+        operation = name.title().replace("-", "")
+        options = dict(
+            argument.split("=", 1)
+            for argument in arguments
+            if argument.startswith("--log-") and "=" in argument
+        )
+        group, stream = options["--log-group-name"], options["--log-stream-name"]
+        if (operation, "own" if group == self.NAME else "other") not in self._grants:
+            return (
+                f"\naws: [ERROR]: An error occurred (AccessDeniedException) when calling the {operation} operation: "
+                f"not authorized\n{self._status}"
+            )
+        if operation == "CreateLogStream":
+            self.create_log_stream(group, stream)
+        elif operation == "PutLogEvents" and not self._loses_lines:
+            event = arguments[arguments.index("--log-events") + 1]
+            self.groups[group][stream].append(event.split(",message=")[1])
+        return "exit=0\n"
+
+    def put_retention_policy(self, logGroupName: str, retentionInDays: int) -> None:
+        """
+        :param logGroupName: A group.
+        :param retentionInDays: How long it keeps its lines.
+        """
+        assert logGroupName in self.groups and retentionInDays == 1
+
+
+def test_a_log_group_as_the_module_makes_it() -> None:
+    """The settings pass, the host writes its line, and the test leaves no group of its own."""
+    logs = HostLogs()
+    logs.check_settings()
+    line = logs.check_writes()
+    assert NEW in line
+    assert list(logs.groups) == [logs.NAME]
+    assert list(logs.groups[logs.NAME].values()) == [[line]]
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        {"retentionInDays": 30},
+        # A group that keeps its events forever has no such key.
+        {"retentionInDays": None},
+        {"kmsKeyId": "arn:aws:kms:us-east-1:123456789012:key/k"},
+        {"logGroupClass": "INFREQUENT_ACCESS"},
+        {"logGroupClass": None},
+        {"creationTime": int((START + timedelta(hours=1)).timestamp() * 1000)},
+        {"creationTime": None},
+        {"logGroupArn": None},
+    ],
+    ids=lambda group: "-".join(f"{key}-{value}" for key, value in group.items())[:40],
+)
+def test_a_log_group_with_other_settings(group: Dict[str, object]) -> None:
+    """
+    A setting that differs fails the check, and so does an answer without it.
+
+    :param group: What CloudWatch Logs says otherwise.
+    """
+    with pytest.raises(AssertionError):
+        HostLogs(group=group).check_settings()
+
+
+def test_a_log_group_without_its_tags() -> None:
+    """A group that lacks a tag of the module's, or has another value of it, fails the check."""
+    for tags in ({}, {"service": "another"}):
+        with mock.patch.object(HostLogs, "TAGS", tags):
+            with pytest.raises(AssertionError, match="has the tags"):
+                HostLogs().check_settings()
+
+
+def test_no_log_group() -> None:
+    """A group whose name only starts with the pool's isn't the pool's."""
+    logs = HostLogs()
+    logs.groups = {f"{logs.NAME}-another": {}}
+    assert not HostLogGroup(logs, logs.NAME).exists
+    with pytest.raises(AssertionError, match="There is no log group"):
+        logs.check_settings()
+
+
+@pytest.mark.parametrize(
+    "missing", sorted(HostLogs.MODULE_GRANTS), ids=lambda grant: grant[0]
+)
+def test_a_host_that_may_not_write(missing: Tuple[str, str]) -> None:
+    """
+    A host that lacks one of the two grants fails the check.
+
+    :param missing: The grant.
+    """
+    with pytest.raises(AssertionError, match="AccessDeniedException"):
+        HostLogs(grants=HostLogs.MODULE_GRANTS - {missing}).check_writes()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [("CreateLogStream", "other"), ("PutLogEvents", "other"), ("GetLogEvents", "own")],
+    ids="-".join,
+)
+def test_a_host_that_may_do_more(extra: Tuple[str, str]) -> None:
+    """
+    A host that can write to another group, or read its own, fails the check, which still deletes its own group.
+
+    :param extra: The grant that the role shouldn't have.
+    """
+    logs = HostLogs(grants=HostLogs.MODULE_GRANTS | {extra})
+    with pytest.raises(AssertionError, match="wasn't refused"):
+        logs.check_writes()
+    assert list(logs.groups) == [logs.NAME]
+
+
+def test_a_line_that_never_arrives() -> None:
+    """A write that CloudWatch Logs accepted and doesn't give back fails the check."""
+    with pytest.raises(AssertionError, match="Nothing arrived"):
+        HostLogs(loses_lines=True).check_writes()
+
+
+class LogGroupPages:
+    """
+    CloudWatch Logs that gives the pages of ``DescribeLogGroups`` a test says.
+
+    :param pages: The answers, in order. Each but the first is for the ``nextToken`` of the one before.
+    """
+
+    def __init__(self, *pages: Dict) -> None:
+        self._pages = list(pages)
+        self._token: Optional[str] = None
+
+    @property
+    def group_exists(self) -> bool:
+        """
+        :return: What the check says of the pool's group.
+        :raises AssertionError: As the check does.
+        """
+        return HostLogGroup(self, HostLogs.NAME).exists
+
+    def describe_log_groups(
+        self, logGroupNamePrefix: str, nextToken: Optional[str] = None
+    ) -> Dict:
+        """
+        :param logGroupNamePrefix: What the groups' names start with.
+        :param nextToken: The page to give.
+        :return: The next page.
+        """
+        assert logGroupNamePrefix == HostLogs.NAME and nextToken == self._token
+        page = self._pages.pop(0)
+        self._token = page.get("nextToken")
+        return page
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {},
+        {"logGroups": None},
+        {"logGroups": {}},
+        {"logGroups": [None]},
+        {"logGroups": [{}]},
+        {"logGroups": [{"logGroupName": None}]},
+        {"logGroups": [{"logGroupName": ""}]},
+        {"logGroups": [], "nextToken": None},
+        {"logGroups": [{"logGroupName": HostLogs.NAME}] * 2},
+    ],
+    ids=json.dumps,
+)
+def test_an_answer_that_proves_no_absence(answer: Dict) -> None:
+    """
+    A malformed answer isn't the absence of the group, which the destroy must prove.
+
+    :param answer: What ``DescribeLogGroups`` answers.
+    """
+    with pytest.raises(AssertionError):
+        _ = LogGroupPages(answer).group_exists
+
+
+def test_a_log_group_on_another_page() -> None:
+    """The whole answer counts, not its first page."""
+    another = {"logGroups": [{"logGroupName": f"{HostLogs.NAME}-another"}]}
+    first = {**another, "nextToken": "2"}
+    assert LogGroupPages(
+        first, {"logGroups": [{"logGroupName": HostLogs.NAME}]}
+    ).group_exists
+    assert not LogGroupPages(first, another).group_exists
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        {"creationTime": False},
+        {"creationTime": 0},
+        {"creationTime": "1"},
+        {"retentionInDays": 365.0},
+        {"retentionInDays": "365"},
+        {"logGroupArn": ["arn"]},
+    ],
+    ids=str,
+)
+def test_a_log_group_with_settings_of_another_type(group: Dict[str, object]) -> None:
+    """
+    A setting that isn't of its type is no evidence.
+
+    :param group: What CloudWatch Logs says otherwise.
+    """
+    with pytest.raises(AssertionError):
+        HostLogs(group=group).check_settings()
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["", "exit=", "exit=unknown", "exit=0", "exit=2540", "exit=-1", "exit=254 or so"],
+    ids=lambda status: status or "none",
+)
+def test_a_refusal_without_its_exit_code(status: str) -> None:
+    """
+    AccessDenied in the output is a refusal only with a whole last line that says that the call failed.
+
+    :param status: The last line.
+    """
+    logs = HostLogs(status=status)
+    with pytest.raises(AssertionError, match="wasn't refused"):
+        logs.check_writes()
+
+
+def test_a_test_group_that_stays() -> None:
+    """A group of the test's own that can't be deleted fails the check, which names it."""
+    logs = HostLogs(keeps_groups=True)
+    with pytest.raises(AssertionError, match=f"{logs.NAME}-another-.* is left"):
+        logs.check_writes()
+
+
+def test_a_test_group_that_stays_after_a_failure() -> None:
+    """If a check has failed already, that is the failure, with a note of the group that is left."""
+    logs = HostLogs(
+        grants=HostLogs.MODULE_GRANTS | {("PutLogEvents", "other")}, keeps_groups=True
+    )
+    with pytest.raises(AssertionError, match="wasn't refused") as failure:
+        logs.check_writes()
+    (note,) = failure.value.__notes__
+    assert f"{logs.NAME}-another-" in note and "is left" in note, note
+
+
+class HostPolicy:
+    """The policy document of a runnerd host's role, as IAM gives it, and the check of it."""
+
+    ACCOUNT = "123456789012"
+    KEY = f"arn:aws:kms:{REGION}:{ACCOUNT}:key/k"
+    WRITE_HOST_LOGS = {
+        "Sid": "WriteHostLogs",
+        "Effect": "Allow",
+        "Action": ["logs:PutLogEvents", "logs:CreateLogStream"],
+        "Resource": f"arn:aws:logs:{REGION}:{ACCOUNT}:log-group:{HostLogs.NAME}:log-stream:*",
+    }
+    OTHERS = [
+        {
+            "Sid": "SignGitHubAppJWT",
+            "Effect": "Allow",
+            "Action": "kms:Sign",
+            "Resource": KEY,
+            "Condition": {
+                "StringEquals": {"kms:SigningAlgorithm": "RSASSA_PKCS1_V1_5_SHA_256"}
+            },
+        },
+        {
+            "Sid": "OwnGroupLifecycleActions",
+            "Effect": "Allow",
+            "Action": [
+                "autoscaling:RecordLifecycleActionHeartbeat",
+                "autoscaling:CompleteLifecycleAction",
+            ],
+            "Resource": f"arn:aws:autoscaling:{REGION}:{ACCOUNT}:autoScalingGroup:*:autoScalingGroupName/group",
+        },
+        {
+            "Sid": "ListSlotImageBucket",
+            "Effect": "Allow",
+            "Action": "s3:ListBucket",
+            "Resource": "arn:aws:s3:::bucket",
+        },
+        {
+            "Sid": "SlotImages",
+            "Effect": "Allow",
+            "Action": ["s3:PutObject", "s3:GetObject", "s3:AbortMultipartUpload"],
+            "Resource": "arn:aws:s3:::bucket/images/*",
+        },
+        {
+            "Sid": "SlotImageLocks",
+            "Effect": "Allow",
+            "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
+            "Resource": "arn:aws:s3:::bucket/locks/*",
+        },
+        {
+            "Sid": "DenyRegistrationTokenSecrets",
+            "Effect": "Deny",
+            "Action": "secretsmanager:*",
+            "Resource": "arn:aws:secretsmanager:*:*:secret:tokens-*",
+        },
+    ]
+
+    @classmethod
+    def check(cls, statement: object) -> None:
+        """
+        Run the check of the role's policy.
+
+        :param statement: The document's statement for the log group.
+        :raises AssertionError: As the check does.
+        """
+        checks = RunnerdPoolChecks(
+            boto3.Session("access-key", "secret-key", region_name=REGION),
+            REGION,
+            "group",
+        )
+        document = {"Version": "2012-10-17", "Statement": [*cls.OTHERS, statement]}
+        checks._iam = mock.Mock()
+        checks._iam.get_policy.return_value = {"Policy": {"DefaultVersionId": "v1"}}
+        checks._iam.get_policy_version.return_value = {
+            "PolicyVersion": {"Document": document}
+        }
+        group = {
+            "AutoScalingGroupARN": f"arn:aws:autoscaling:{REGION}:{cls.ACCOUNT}:autoScalingGroup:u:"
+            "autoScalingGroupName/group"
+        }
+        with mock.patch.object(
+            RunnerdPoolChecks, "group", mock.PropertyMock(return_value=group)
+        ):
+            checks._assert_role_policy_document(
+                "arn:aws:iam::123456789012:policy/p",
+                cls.KEY,
+                "tokens",
+                "bucket",
+                HostLogs.NAME,
+            )
+
+
+def test_the_host_roles_policy() -> None:
+    """IAM gives one value as a string or as a list, and a list in any order."""
+    statement = HostPolicy.WRITE_HOST_LOGS
+    HostPolicy.check(statement)
+    HostPolicy.check({**statement, "Resource": [statement["Resource"]]})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"Action": dict.fromkeys(HostPolicy.WRITE_HOST_LOGS["Action"], True)},
+        {"Action": []},
+        {"Action": [*HostPolicy.WRITE_HOST_LOGS["Action"], "logs:GetLogEvents"]},
+        {"Action": [HostPolicy.WRITE_HOST_LOGS["Action"]]},
+        {"Resource": {HostPolicy.WRITE_HOST_LOGS["Resource"]: True}},
+        {"Resource": HostPolicy.WRITE_HOST_LOGS["Resource"].replace(":log-", "*:log-")},
+        {"Resource": None},
+        {"Condition": []},
+        {"Condition": {}},
+        {"Condition": None},
+        {"Condition": {"StringEquals": {}}},
+        {"Condition": {"StringEquals": {"aws:PrincipalArn": {ROLE: True}}}},
+        {"NotAction": "logs:PutLogEvents"},
+        {"Effect": ["Allow"]},
+    ],
+    ids=lambda change: json.dumps(change)[:60],
+)
+def test_a_policy_with_another_statement_for_the_logs(change: Dict) -> None:
+    """
+    A statement that differs, or that only looks like the module's once normalized, fails the check.
+
+    :param change: What the statement has otherwise.
+    """
+    with pytest.raises(AssertionError):
+        HostPolicy.check({**HostPolicy.WRITE_HOST_LOGS, **change})

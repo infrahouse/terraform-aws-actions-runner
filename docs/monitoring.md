@@ -154,7 +154,7 @@ increase the function's `memory_size`.
 
 ## Log Retention
 
-All logs are retained in CloudWatch with configurable retention:
+CloudWatch keeps the events that reach the log groups below for a configurable time:
 
 ```hcl
 module "actions-runner" {
@@ -170,6 +170,10 @@ module "actions-runner" {
 - `/aws/lambda/{asg-name}_registration`
 - `/aws/lambda/{asg-name}_deregistration`
 - `/aws/lambda/{asg-name}_record_metric`
+- `/runnerd/{asg-name}`, in runnerd mode only, for the hosts' own logs. It stays empty until puppet-code ships them: see
+  [The hosts' logs](runnerd.md#the-hosts-logs)
+
+In runnerd mode there are no registration and deregistration Lambdas, and no log groups of theirs.
 
 ## Compliance Considerations
 

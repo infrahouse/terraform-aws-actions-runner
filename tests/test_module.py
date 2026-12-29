@@ -54,6 +54,7 @@ from tests.runnerd_job import (
     SecondImage,
     SlotJob,
 )
+from tests.runnerd_logs import HostLogGroup
 
 
 @pytest.mark.parametrize("aws_provider_version", ["~> 6.0"], ids=["aws-6"])
@@ -349,7 +350,7 @@ def test_runnerd_mode(
     aws_provider_version: str,
 ) -> None:
     """
-    SEC-95, slices 2 and 4: a runnerd host takes jobs, and the group replaces it without a gap and without losing one.
+    SEC-95, slices 2 to 4: a runnerd host takes jobs, and the group replaces it without a gap and without losing one.
     The pool is the one the module works out for 3 runners of 2 vCPUs, 4 GiB and 30 GB: one host, with 125 GB.
 
     The host boots the test's own image (tests/runnerd_image), with three built slots, through ``ami_id``: no host
@@ -359,7 +360,8 @@ def test_runnerd_mode(
     b. What Terraform and Auto Scaling made: the group's size and the ``runnerd_pool`` output, Spot from the group's
        mixed instances policy, nested virtualization, IMDS, the root volume and its size, no inbound rule, nothing of a
        mode-off pool, the hooks, no warmup, the alarms, the user data with SEC-94's facts, the host's role, and the
-       slot image bucket: its lifecycle, no public access, and its policy, tried as the test's own role.
+       slot image bucket: its lifecycle, no public access, and its policy, tried as the test's own role. And the hosts'
+       log group: its name, retention, tags and encryption, and that it is older than the Auto Scaling group.
     c. The host converged as SEC-94's Puppet role should make it, and no GitHub token is anywhere on it.
     d. A job runs in a slot.
     e. A Puppet run during the job leaves runnerd as it was.
@@ -371,6 +373,8 @@ def test_runnerd_mode(
     i. The two hosts, of one image, leave each other's runners alone.
     j. After the destroy, no runner of the pool is left.
     k. The destroy took the bucket, with an image and a lock that the test left in it.
+    l. The destroy took the log group, with a line in it that the new host wrote, with its own role, just before the
+       destroy. The same write to a log group of the test's own was refused.
 
     :param service_network: The outputs of pytest-infrahouse's network, with the pool's subnets.
     :param test_role_arn: The role the test's AWS provider assumes, if any.
@@ -408,6 +412,7 @@ def test_runnerd_mode(
     }
     s3_client = boto3_session.client("s3", region_name=aws_region)
     bucket: Optional[SlotImageBucket] = None
+    log_group: Optional[HostLogGroup] = None
     ec2_client = boto3_session.client("ec2", region_name=aws_region)
     # Up to six types: more Spot capacity for the group, each with nested virtualization and room for the slots.
     instance_types = NestedVirtualizationTypes(ec2_client).supported[:6]
@@ -544,6 +549,8 @@ def test_runnerd_mode(
                 LOG.info("The host's facts: %s", json.dumps(facts, indent=4))
                 runnerd_facts = facts["runnerd"]
                 assert set(runnerd_facts) == RunnerdPoolChecks.FACT_NAMES, runnerd_facts
+                log_group_name = f"{HostLogGroup.NAME_PREFIX}{asg_name}"
+                assert tf_output["runnerd_log_group"]["value"] == log_group_name
                 bucket_name = runnerd_facts["slot_image_bucket"]
                 assert bucket_name.startswith(SlotImageBucket.NAME_PREFIX), bucket_name
                 assert runnerd_facts == {
@@ -561,6 +568,7 @@ def test_runnerd_mode(
                     "termination_hook_name": RunnerdPoolChecks.TERMINATION_HOOK_NAME,
                     "asg_name": asg_name,
                     "aws_region": aws_region,
+                    "cloudwatch_log_group": log_group_name,
                 }, runnerd_facts
                 checks.assert_role(
                     tf_output["runner_role_arn"]["value"],
@@ -568,6 +576,22 @@ def test_runnerd_mode(
                     github_app_pem_secret_arn,
                     tf_output["registration_token_secret_prefix"]["value"],
                     bucket_name,
+                    log_group_name,
+                )
+                log_group = HostLogGroup(
+                    boto3_session.client("logs", region_name=aws_region), log_group_name
+                )
+                group = checks.group
+                log_group.assert_settings(
+                    retention_days=365,
+                    tags={
+                        "environment": "development",
+                        "service": "actions-runner",
+                        "account": group["AutoScalingGroupARN"].split(":")[4],
+                        "created_by": "infrahouse/terraform-aws-actions-runner",
+                        "created_by_module": "infrahouse/actions-runner/aws",
+                    },
+                    hosts_since=group["CreatedTime"],
                 )
                 bucket = SlotImageBucket(s3_client, bucket_name)
                 bucket.assert_lifecycle()
@@ -577,10 +601,11 @@ def test_runnerd_mode(
                 left_in_bucket = bucket.leave_an_image_and_a_lock()
                 LOG.info(
                     "11b: slice 1's checks passed, with both hooks, and slice 4's: %s, and the bucket %s, which now "
-                    "holds %s",
+                    "holds %s, and slice 3's: the log group %s, and the role's grant to write to it",
                     pool,
                     bucket_name,
                     left_in_bucket,
+                    log_group_name,
                 )
 
                 old_host.assert_converged(runnerd_facts)
@@ -669,6 +694,14 @@ def test_runnerd_mode(
                 watch.assert_registered(old_runners, until=in_service)
                 new_host.assert_leaves_runners_alone(old_id)
                 LOG.info("11i: neither host took the other's runners")
+
+                line = log_group.assert_written_by(new_host, aws_region)
+                LOG.info(
+                    "11l: the host wrote %r into %s with its own role, and was refused another log group and the "
+                    "reading of its own",
+                    line,
+                    log_group_name,
+                )
             except BaseException as error:
                 checks.log_hosts()
                 reclaim = checks.spot_reclaim()
@@ -684,6 +717,10 @@ def test_runnerd_mode(
             LOG.info(
                 "11k: the destroy took the bucket, with the image and the lock in it"
             )
+            assert (
+                log_group is not None and not log_group.exists
+            ), "The log group is still there"
+            LOG.info("11l: the destroy took the log group, with the host's line in it")
     finally:
         # Each of these, whatever happened before it. The pool uses the second image until it is destroyed.
         try:
@@ -1996,6 +2033,241 @@ def test_runnerd_pool_worked_out_at_plan(
         runnerd_pool_root, RunnerdInputs(boto3_session, aws_region).aws_credentials
     )
     assert planned == pool.output, (pool, planned)
+
+
+class RunnerdLogGroupRoot:
+    """
+    A root module that passes the module's ``runnerd_log_group`` output on, and its plans of the log group.
+
+    The pool's random name is in the root's state, so that a plan knows the names made from it. A random string is
+    Terraform's own: AWS gets nothing.
+
+    :param root_dir: The root module's directory, which is empty.
+    :param aws_region: The test's region.
+    :param aws_credentials: The test account's credentials: the group's tags have the account.
+    """
+
+    _MODULE = "module.actions-runner"
+    _GROUP = "aws_cloudwatch_log_group.this"
+
+    def __init__(
+        self, root_dir: str, aws_region: str, aws_credentials: Dict[str, str]
+    ) -> None:
+        self._root_dir = root_dir
+        self._aws_region = aws_region
+        self._aws_credentials = aws_credentials
+        self._write(RUNNERD_ARGUMENTS, RUNNERD_CREDENTIALS)
+        self._run("init", "-input=false", "-no-color")
+        self._run(
+            "apply",
+            "-input=false",
+            "-no-color",
+            "-auto-approve",
+            f"-target={self._MODULE}.random_string.asg_name",
+        )
+        state = json.loads((Path(root_dir) / "terraform.tfstate").read_text())
+        managed = [
+            resource for resource in state["resources"] if resource["mode"] == "managed"
+        ]
+        assert [resource["type"] for resource in managed] == ["random_string"], managed
+        #: The pool's random name.
+        self.pool: str = managed[0]["instances"][0]["attributes"]["result"]
+
+    # --- Public methods ---
+
+    @staticmethod
+    def changes(plan: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """
+        :param plan: A plan of the root.
+        :return: Every resource the plan would create or change.
+        """
+        return [
+            change
+            for change in plan["resource_changes"]
+            if change["change"]["actions"] not in (["no-op"], ["read"])
+        ]
+
+    @classmethod
+    def fact_references(cls, plan: Dict[str, Any]) -> List[str]:
+        """
+        :param plan: A plan of the root.
+        :return: What the facts of the hosts' user data are made from, as the module's configuration names it.
+        """
+        userdata = cls._module(plan)["module_calls"]["runnerd_userdata"]
+        return userdata["expressions"]["custom_facts"]["references"]
+
+    @classmethod
+    def grant(cls, plan: Dict[str, Any], sid: str) -> Dict[str, Any]:
+        """
+        :param plan: A plan of the root.
+        :param sid: The ``Sid`` of a statement of the host's role.
+        :return: The statement, as the module's configuration has it.
+        :raises AssertionError: Unless the policy document has one such statement.
+        """
+        documents = [
+            resource
+            for resource in cls._module(plan)["resources"]
+            if resource["address"] == "data.aws_iam_policy_document.runnerd"
+        ]
+        assert len(documents) == 1, documents
+        statements = [
+            statement
+            for statement in documents[0]["expressions"]["statement"]
+            if statement.get("sid") == {"constant_value": sid}
+        ]
+        assert len(statements) == 1, documents
+        return statements[0]
+
+    def plan(
+        self, arguments: Dict[str, Any], credentials: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """
+        Plan the pool's log group, and nothing else.
+
+        :param arguments: The module's arguments besides the required ones.
+        :param credentials: The GitHub credential inputs. None for a token secret.
+        :return: The plan, as JSON. Its configuration is the whole module's.
+        :raises AssertionError: If the plan fails.
+        """
+        self._write(arguments, credentials)
+        plan_file = osp.join(self._root_dir, "log-group.tfplan")
+        self._run(
+            "plan",
+            "-input=false",
+            "-no-color",
+            f"-out={plan_file}",
+            f"-target={self._MODULE}.{self._GROUP}",
+        )
+        return json.loads(self._run("show", "-json", plan_file))
+
+    # --- Private methods ---
+
+    @staticmethod
+    def _module(plan: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        :param plan: A plan of the root.
+        :return: The configuration of this module.
+        """
+        return plan["configuration"]["root_module"]["module_calls"]["actions-runner"][
+            "module"
+        ]
+
+    def _run(self, *args: str) -> str:
+        """
+        :param args: Terraform's arguments.
+        :return: What Terraform prints on stdout.
+        :raises AssertionError: If it fails.
+        """
+        result = _terraform(list(args), self._root_dir, self._aws_credentials)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    def _write(
+        self, arguments: Dict[str, Any], credentials: Optional[Dict[str, Any]]
+    ) -> None:
+        """
+        :param arguments: The module's arguments besides the required ones.
+        :param credentials: The GitHub credential inputs. None for a token secret.
+        """
+        _write_validation_root(
+            self._root_dir,
+            arguments,
+            credentials,
+            aws_region=self._aws_region,
+            outputs=["runnerd_log_group"],
+        )
+
+
+@pytest.fixture(scope="module")
+def runnerd_log_group_root(
+    tmp_path_factory: pytest.TempPathFactory,
+    boto3_session: boto3.Session,
+    aws_region: str,
+) -> RunnerdLogGroupRoot:
+    """
+    :param tmp_path_factory: Pytest's temporary directories.
+    :param boto3_session: Session with the test role's credentials.
+    :param aws_region: The test's region.
+    :return: The initialized root module.
+    """
+    return RunnerdLogGroupRoot(
+        str(tmp_path_factory.mktemp("runnerd-log-group")),
+        aws_region,
+        RunnerdInputs(boto3_session, aws_region).aws_credentials,
+    )
+
+
+@pytest.mark.parametrize("retention", [None, 90], ids=["default", "90-days"])
+def test_runnerd_log_group_at_plan(
+    runnerd_log_group_root: RunnerdLogGroupRoot,
+    boto3_session: boto3.Session,
+    retention: Optional[int],
+) -> None:
+    """
+    SEC-95, slice 3: a runnerd pool gets one log group for its hosts, named after its Auto Scaling group, which keeps
+    events for ``cloudwatch_log_group_retention`` days, has the module's tags and the caller's, and goes with the
+    pool. The ``runnerd_log_group`` output has its name.
+
+    The hosts' role may do two things, on what is made from this group's ARN, and their facts are made from the group
+    too. The plan doesn't know the ARN or the user data yet: ``test_runnerd_mode`` checks both as AWS has them.
+
+    :param runnerd_log_group_root: The initialized root module.
+    :param boto3_session: Session with the test role's credentials.
+    :param retention: ``cloudwatch_log_group_retention``, or None for its default.
+    """
+    arguments = {**RUNNERD_ARGUMENTS, "tags": {"team": "platform"}}
+    if retention is not None:
+        arguments["cloudwatch_log_group_retention"] = retention
+    plan = runnerd_log_group_root.plan(arguments, RUNNERD_CREDENTIALS)
+    changes = runnerd_log_group_root.changes(plan)
+    assert [(change["type"], change["change"]["actions"]) for change in changes] == [
+        ("aws_cloudwatch_log_group", ["create"])
+    ], changes
+    group = changes[0]["change"]["after"]
+    name = f"{HostLogGroup.NAME_PREFIX}actions-runner-runnerd-{runnerd_log_group_root.pool}"
+    assert group["name"] == name, group
+    assert group["retention_in_days"] == (retention or 365), group
+    assert group["kms_key_id"] is None, group
+    assert group["skip_destroy"] is False, group
+    assert group["tags"] == {
+        "environment": "development",
+        "service": "actions-runner",
+        "account": boto3_session.client("sts").get_caller_identity()["Account"],
+        "created_by_module": "infrahouse/actions-runner/aws",
+        "team": "platform",
+    }, group
+    output = plan["output_changes"]["runnerd_log_group"]
+    assert output["after"] == name, output
+
+    grant = runnerd_log_group_root.grant(plan, "WriteHostLogs")
+    assert set(grant) == {"sid", "actions", "resources"}, grant
+    assert grant["actions"] == {
+        "constant_value": ["logs:CreateLogStream", "logs:PutLogEvents"]
+    }, grant
+    assert grant["resources"] == {
+        "references": [
+            "aws_cloudwatch_log_group.this[0].arn",
+            "aws_cloudwatch_log_group.this[0]",
+            "aws_cloudwatch_log_group.this",
+        ]
+    }, grant
+    facts = runnerd_log_group_root.fact_references(plan)
+    assert "aws_cloudwatch_log_group.this" in facts, facts
+
+
+def test_no_runnerd_log_group_with_the_mode_off(
+    runnerd_log_group_root: RunnerdLogGroupRoot,
+) -> None:
+    """
+    SEC-95, slice 3: a pool with the mode off gets no log group for hosts, and its ``runnerd_log_group`` is null.
+
+    :param runnerd_log_group_root: The initialized root module.
+    """
+    plan = runnerd_log_group_root.plan({})
+    changes = runnerd_log_group_root.changes(plan)
+    assert not changes, changes
+    output = plan["output_changes"]["runnerd_log_group"]
+    assert output["after"] is None and output["after_unknown"] is False, output
 
 
 def test_runnerd_root_volume_is_no_smaller_than_the_images(
