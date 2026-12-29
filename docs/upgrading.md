@@ -12,7 +12,9 @@ and the pool gets an S3 bucket through which its hosts share the image of their 
 its hosts' logs.
 
 **It concerns pools with `enable_runnerd = true` only.** With the mode off, upgrading changes only the value of the
-Auto Scaling group's `module_version` tag, from 7.0.1 as from 8.0.x. `tests/test_upgrade_mode_off.py` checks it.
+Auto Scaling group's `module_version` tag, from 7.0.1 as from 8.0.x. `tests/test_upgrade_mode_off.py` checks it. From
+7.0.1, the AWS provider must be 6.33 or later first, whatever the mode: see
+[Upgrading to 8.0.0](#upgrading-to-800-hashicorpaws-633-or-later).
 
 ### What you need to change
 
@@ -90,7 +92,7 @@ New inputs, all optional: `runnerd.runner_packages`, `runnerd.runner_apt_reposit
   contents and the log group. Both are in the launch template, which the new group's hosts boot.
 - **`RunnerdHostsBelowSize` is updated in place**: twenty minutes, and only minutes with data count, so it no longer
   fires when a pool is created, up to
-  [about 18 runners per host](runnerd.md#how-many-runners-the-times-allow).
+  [about 17 runners per host](runnerd.md#how-many-runners-the-times-allow).
 
 ### New outputs
 

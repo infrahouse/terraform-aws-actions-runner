@@ -90,9 +90,9 @@ locals {
   # The launch hook's time, in seconds, from the launch or from the ready script's heartbeat.
   # - From the launch to that heartbeat, the bootstrap: Puppet, which also installs Multipass, gets the slot image or
   #   builds it, and makes the slots. The longest that must succeed is a host that waits for other hosts' image as long
-  #   as the Puppet role lets it, 900 s, and then builds it itself: about 1510 s on an m7i-flex.xlarge with 3 runners
-  #   (docs/runnerd.md, "The times of a start"). Without a wait a first build took 531 s. Each runner more adds about
-  #   26 s, so it holds up to about 14 on a host ("How many runners the times allow").
+  #   as the Puppet role lets it, 900 s, and then builds it itself: about 1520 s on an m7i-flex.xlarge with 3 runners
+  #   (docs/runnerd.md, "The times of a start"). Without a wait, a first host needed 553 s. Each runner more adds about
+  #   27 s, so it holds up to about 13 on a host ("How many runners the times allow").
   # - From that heartbeat, the script's longest wait and every try to complete the hook (tests/test_runnerd_ready.py).
   #   Runners listened about 30 s after that heartbeat; the wait allows for a slot whose first restore fails and is
   #   tried again.
@@ -104,7 +104,7 @@ locals {
   # How long the group may have fewer hosts in service than its size before the alarm says so, in minutes. More than
   # an ordinary first start takes: a new pool's first host, which builds the slot image, is in service about 10 min
   # after its launch, and a host that takes over from one that died at the end of its build after about 15 min. Both
-  # are for 3 runners on a host. It holds up to about 18 for the first, and about 11 for the second.
+  # are for 3 runners on a host. It holds up to about 17 for the first, and about 10 for the second.
   runnerd_hosts_below_size_minutes = 20
   # Memory an instance type keeps for the host itself, besides the runners': the OS, multipassd and each VM's overhead.
   # SEC-91's host ran 3 slots of 4 GB on 16 GB.
