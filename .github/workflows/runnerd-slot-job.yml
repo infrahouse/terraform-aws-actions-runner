@@ -39,8 +39,8 @@ jobs:
         run: python3 tests/runnerd_slot_checks.py reach
 
       # While this runs, the test runs Puppet on the host, changes the hosts' user data, waits until the new host's
-      # runners listen, and then watches the old host drain for at least 5 minutes. The drain began 7 minutes after the
-      # job when this was measured, so a new host may take 8 minutes longer than that one did. The job ends within the
-      # 30 minutes that deleting the group may take, so a test that fails meanwhile still cleans up.
+      # runners listen, and then watches the old host drain for at least 5 minutes. The drain began 10 minutes after the
+      # hold when this was measured, so a new host may take almost 5 minutes longer than that one did. The job ends
+      # within the 30 minutes that deleting the group may take, so a test that fails meanwhile still cleans up.
       - name: "Hold the slot while the group replaces its host"
         run: sleep 1200

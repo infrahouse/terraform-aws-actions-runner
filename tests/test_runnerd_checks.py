@@ -1599,7 +1599,7 @@ class StartLog:
 
     IMAGE_ID = "0123456789abcdef" * 4
     PUPPET = "\x1b[1;33mWarning: /Stage[main]/Profile::Runnerd_host/Exec[runnerd-host]/returns: "
-    TIME = "2026-12-22 18:05:00,123: INFO: root:runnerd_host._step():290: "
+    TIME = "2026-12-22 18:{}:00,123: INFO: root:runnerd_host._step():290: "
     BUILT = (
         "built here and uploaded, 3000000000 bytes. "
         "Steps: asked for the ID in 1.2 s, built in 200.5 s, uploaded in 30.0 s"
@@ -1615,14 +1615,23 @@ class StartLog:
         :return: The start of a host that booted at ``START``.
         """
         said = [
-            "install the Multipass snap: begins",
-            "install the Multipass snap: done (41 s)",
-            "clone runnerd: nothing to do (0 s)",
-            *more,
-            f"  | The slot image {cls.IMAGE_ID} is at /var/snap/slot.qcow2: {how}.",
-            f"get the slot image: done ({image_seconds} s)",
+            ("02", "look at the host: begins"),
+            ("03", "install the Multipass snap: begins"),
+            ("04", "install the Multipass snap: done (41 s)"),
+            ("04", "clone runnerd: nothing to do (0 s)"),
+            ("05", "get the slot image: begins"),
+            *(("06", line) for line in more),
+            (
+                "07",
+                f"  | The slot image {cls.IMAGE_ID} is at /var/snap/slot.qcow2: {how}.",
+            ),
+            ("07", f"get the slot image: done ({image_seconds} s)"),
+            ("09", "runnerd is started."),
         ]
-        lines = [f"{cls.PUPPET}{cls.TIME}{line}\x1b[0m" for line in said]
+        lines = [
+            f"{cls.PUPPET}{cls.TIME.format(minute)}{line}\x1b[0m"
+            for minute, line in said
+        ]
         lines += [
             "2026-12-22 18:09:20,001: INFO: root:__init__._run_apply():195: The run succeeded, and some resources "
             "were changed.",
@@ -1633,7 +1642,7 @@ class StartLog:
 
 
 def test_a_start_that_built_and_one_that_downloaded() -> None:
-    """The two starts as they should be, with their steps' times and the three from the launch."""
+    """The two starts as they should be, with their steps' times and the six from the launch."""
     first = StartLog.of(StartLog.BUILT, 242)
     second = StartLog.of(StartLog.DOWNLOADED, 16)
     built = first.assert_built()
@@ -1648,7 +1657,14 @@ def test_a_start_that_built_and_one_that_downloaded() -> None:
     }
     assert first.times(
         START - timedelta(seconds=6), START + timedelta(seconds=580)
-    ) == {"Puppet's end": 566, "the ready script's start": 567, "in service": 586}
+    ) == {
+        "the host command's start": 126,
+        "the slot image's step": 306,
+        "the host command's end": 546,
+        "Puppet's end": 566,
+        "the ready script's start": 567,
+        "in service": 586,
+    }
 
 
 @pytest.mark.parametrize(
@@ -1708,6 +1724,14 @@ def test_a_start_whose_puppet_failed() -> None:
         _ = HostStart(log, START).puppet_ended
     with pytest.raises(AssertionError, match="didn't end"):
         _ = HostStart("", START).puppet_ended
+
+
+def test_a_command_that_didnt_begin_or_end() -> None:
+    """A log without the host command's first line, or its last one, gives no time for it."""
+    with pytest.raises(AssertionError, match="didn't begin"):
+        HostStart("", START).step_began("get the slot image")
+    with pytest.raises(AssertionError, match="didn't start runnerd"):
+        _ = HostStart("", START).command_ended
 
 
 class ImageS3:

@@ -43,7 +43,7 @@ class HostStart:
     #: What finds the lines that this reads, as grep's extended expression. The whole log is more than SSM returns.
     LINES = (
         "runnerd-ready: |: The run |: begins|: done \\(|: nothing to do \\(|: failed after "
-        "|image came with its slots|has to make its slots"
+        "|image came with its slots|has to make its slots|: runnerd is started"
         "|The slot image |building the slot image|waiting for another host"
     )
     BUILT = "built here and uploaded"
@@ -54,6 +54,13 @@ class HostStart:
     _COLOR_RE = re.compile(r"\x1b\[[0-9;]*m")
     _STEP_RE = re.compile(
         r": (?P<name>[^:]+): (?:done|nothing to do) \((?P<seconds>\d+) s\)$"
+    )
+    #: A step's first line, and the line after the last step, each with its time, in UTC as ih-puppet's.
+    _BEGAN_RE = re.compile(
+        r"returns: (?P<time>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+: \w+: .*: (?P<name>[^:]+): begins$"
+    )
+    _STARTED_RE = re.compile(
+        r"returns: (?P<time>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+: \w+: .*: runnerd is started\.$"
     )
     _IMAGE_RE = re.compile(
         r"The slot image (?P<id>[0-9a-f]{64}) is at \S+: (?P<how>.+), (?P<size>\d+) bytes\. Steps: (?P<steps>.*)\.$"
@@ -76,6 +83,25 @@ class HostStart:
     # --- Public properties ---
 
     @property
+    def command_began(self) -> datetime:
+        """
+        :return: When ``ih-github runnerd-host`` began its first step.
+        :raises AssertionError: If it didn't.
+        """
+        return self.step_began()
+
+    @property
+    def command_ended(self) -> datetime:
+        """
+        :return: When ``ih-github runnerd-host`` had started runnerd, its last step.
+        :raises AssertionError: If it didn't.
+        """
+        for line in self._lines:
+            if match := self._STARTED_RE.search(line):
+                return self._utc(match["time"])
+        raise AssertionError(f"The host command didn't start runnerd: {self._lines}")
+
+    @property
     def puppet_ended(self) -> datetime:
         """
         :return: When the bootstrap's Puppet run ended.
@@ -86,9 +112,7 @@ class HostStart:
         assert runs[-1]["result"].startswith(
             "succeeded, and some resources were changed"
         ) or runs[-1]["result"].startswith("succeeded with no changes"), runs[-1][0]
-        return datetime.strptime(runs[-1]["time"], "%Y-%m-%d %H:%M:%S").replace(
-            tzinfo=timezone.utc
-        )
+        return self._utc(runs[-1]["time"])
 
     @property
     def ready_began(self) -> datetime:
@@ -186,17 +210,44 @@ class HostStart:
         ), f"The download took {took} s, and the build and the upload {first_took} s: hardly a difference"
         return report
 
+    def step_began(self, name: str = "") -> datetime:
+        """
+        :param name: The name of a step of ``ih-github runnerd-host``. Left out: its first one, whatever its name.
+        :return: When the step began, the first time that it did.
+        :raises AssertionError: If it didn't.
+        """
+        for line in self._lines:
+            if (match := self._BEGAN_RE.search(line)) and name in ("", match["name"]):
+                return self._utc(match["time"])
+        raise AssertionError(
+            f"The host command's step {name!r} didn't begin: {self._lines}"
+        )
+
     def times(self, launched: datetime, in_service: datetime) -> Dict[str, int]:
         """
         :param launched: When EC2 launched the host.
         :param in_service: When its group had it in service.
-        :return: The seconds from the launch to Puppet's end, to the ready script's start and to in service.
+        :return: The seconds from the launch to the host command's start, its slot image step and its end, to Puppet's
+            end, to the ready script's start and to in service.
         """
         return {
             name: round((when - launched).total_seconds())
             for name, when in (
+                ("the host command's start", self.command_began),
+                ("the slot image's step", self.step_began(self.IMAGE_STEP)),
+                ("the host command's end", self.command_ended),
                 ("Puppet's end", self.puppet_ended),
                 ("the ready script's start", self.ready_began),
                 ("in service", in_service),
             )
         }
+
+    # --- Private methods ---
+
+    @staticmethod
+    def _utc(time: str) -> datetime:
+        """
+        :param time: A log line's time, to the second.
+        :return: That time, in UTC, the hosts' time zone.
+        """
+        return datetime.strptime(time, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
