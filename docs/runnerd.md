@@ -212,7 +212,7 @@ How to pick:
   more runners for the money. A Spot interruption takes all of a host's runners at once, and a pool of one host has no
   runner until its replacement listens. `runners = 6` on an xlarge is two hosts of 3, and on a 2xlarge one host of 6.
 - **Not more than about 10 runners on a host.** The module's times are for 3, and don't grow with the number. By an
-  estimate, above 10 [the alarm](#alarms) can fire for a host that is still starting, and above 14 a host that waited
+  estimate, above 10 [the alarm](#alarms) can fire for a host that is still starting, and above 13 a host that waited
   long for another one's image can run out of time: see
   [How many runners the times allow](#how-many-runners-the-times-allow).
   The plan doesn't refuse it. `runners_per_host` in the `runnerd_pool` output is the number.
