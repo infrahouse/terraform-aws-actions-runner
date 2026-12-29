@@ -7,8 +7,9 @@ before it.
 ## Upgrading to 9.0.0 (runnerd pools)
 
 9.0.0 changes runnerd mode ([SEC-95](https://linear.app/infrahouse/issue/SEC-95)): you say what a runner is and how
-many there are, and the module works out the hosts. A host can boot an ordinary Ubuntu image, and the pool gets an S3
-bucket through which its hosts share the image of their slots, and a CloudWatch log group for its hosts' logs.
+many there are, and the module works out the hosts. A host boots an ordinary Ubuntu image and makes its slots itself,
+and the pool gets an S3 bucket through which its hosts share the image of their slots, and a CloudWatch log group for
+its hosts' logs.
 
 **It concerns pools with `enable_runnerd = true` only.** With the mode off, upgrading changes only the value of the
 Auto Scaling group's `module_version` tag, from 7.0.1 as from 8.0.x. `tests/test_upgrade_mode_off.py` checks it.
@@ -26,10 +27,11 @@ would otherwise drop them without a word, and the pool would get the defaults.
 | `runnerd.slot_memory_gb` | `runnerd.runner_memory_gb` |
 | | `runnerd.runner_disk_gb`, new: each runner's disk, 30 GB by default |
 | `root_volume_size` | Remove it: the module works out a host's volume |
-| `ami_id`, required | Optional: see below |
+| `ami_id`, required | Remove it, unless you want an Ubuntu image of your own: see below |
 
 ```hcl
 # 8.0.x
+ami_id           = "ami-0123456789abcdef0" # with Multipass, runnerd and 3 slots built in
 instance_type    = "m7i-flex.xlarge"
 root_volume_size = 60
 runnerd = {
@@ -55,10 +57,11 @@ runnerd = {
   runners of each and a host's root volume. For the pool above: 1 host, 3 runners, 125 GB.
   [The hosts the module works out](runnerd.md#the-hosts-the-module-works-out) has the arithmetic. A type that fits
   more runners than 8.0.x's `slots` gives fewer hosts than before, and one that fits fewer gives more.
-- **`ami_id` is optional.** Without it a host boots Canonical's newest image for `ubuntu_codename` and makes its own
-  slots, which needs the puppet-code release with part 3d of
-  [SEC-94](https://linear.app/infrahouse/issue/SEC-94). **Until that release, keep `ami_id`**: the Puppet role still
-  takes the slots as the image has them, and the image must have as many as the pool's `runners_per_host`.
+- **Remove `ami_id`.** In 8.0.x it named an image with Multipass, runnerd and the slots built in, which somebody had to
+  make. Now a host boots Canonical's newest image for `ubuntu_codename` and makes its slots itself: there is no image
+  to make. If you keep the old image, its slots are used as they are, with their old size and contents, whatever
+  `runner_disk_gb` and `runner_packages` say, and a host whose image has fewer of them than the pool's
+  `runners_per_host` never gets ready.
 - **Add an S3 gateway endpoint** to the hosts' VPC, if it has none: see
   [The slot image bucket](runnerd.md#the-slot-image-bucket).
 - **If something names the alarm's ten minutes**, such as a runbook: `RunnerdHostsBelowSize` now waits twenty.
@@ -73,8 +76,10 @@ New inputs, all optional: `runnerd.runner_packages`, `runnerd.runner_apt_reposit
   seconds after it was in service, whatever it was doing. The hook, and `drain` with it, are the group's own
   `initial_lifecycle_hook`s, which hold its first host too, and AWS takes those only when it creates a group. So the
   plan shows that the Auto Scaling group must be replaced. Its name stays, so Terraform destroys the group first: its
-  hosts end, and until the new group's first host is ready, the pool has no runner. In 8.0.x, Terraform also deletes
-  the hook `drain` before the group, so jobs that still run on those hosts are lost. Let them finish before you apply.
+  hosts end, and until the new group's first host is ready, the pool has no runner. That host builds the image of the
+  slots first: [about 10 minutes](runnerd.md#the-times-of-a-start) with 3 runners per host. In 8.0.x, Terraform also
+  deletes the hook `drain` before the group, so jobs that still run on those hosts are lost. Let them finish before you
+  apply.
 - **The bucket is created**, and its policy attached, before the launch template names it. Its lifecycle rules are
   created in the same apply, in no fixed order with the launch template.
 - **The log group is created**, `/runnerd/<group>`, before the launch template names it. It stays empty until
@@ -85,7 +90,7 @@ New inputs, all optional: `runnerd.runner_packages`, `runnerd.runner_apt_reposit
   contents and the log group. Both are in the launch template, which the new group's hosts boot.
 - **`RunnerdHostsBelowSize` is updated in place**: twenty minutes, and only minutes with data count, so it no longer
   fires when a pool is created, up to
-  [about 20 runners per host](runnerd.md#how-many-runners-the-times-allow).
+  [about 18 runners per host](runnerd.md#how-many-runners-the-times-allow).
 
 ### New outputs
 

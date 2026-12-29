@@ -40,7 +40,7 @@ module "actions_runner" {
     runner_prepull_images   = var.runner_prepull_images
     extra_instance_types    = ["m7i.xlarge", "c7i.2xlarge"]
   }
-  # null boots Canonical's newest Ubuntu image. See the variable for when to set it.
+  # null boots Canonical's newest Ubuntu image, on which a host makes its slots itself.
   ami_id                     = var.ami_id
   max_instance_lifetime_days = 7
   extra_labels               = ["noble", "ci"]

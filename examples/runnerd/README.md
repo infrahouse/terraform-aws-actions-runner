@@ -31,10 +31,7 @@ It creates no registration Lambdas, no warm pool, no SSH key and no inbound rule
 ## Prerequisites
 
 - Private subnets with a NAT gateway, or VPC endpoints (KMS, SSM and Auto Scaling among them), and an S3 gateway
-  endpoint: without one, every download of the 1.7 GB image is billed as NAT gateway data.
-- Until puppet-code makes a host's slots (part 3d of [SEC-94](https://linear.app/infrahouse/issue/SEC-94)): an image
-  with Multipass, runnerd, its firewall rules and 3 slots built in, in the region, as `ami_id`. After that, leave
-  `ami_id` out.
+  endpoint: without one, every download of the image, 1.3 GB or more, is billed as NAT gateway data.
 - A GitHub App installed in the organization with the organization's Self-hosted runners permission, read and write,
   and its private key imported into a KMS key in the region: follow infrahouse-core's runbook
   [GitHub App key in KMS](https://infrahouse-core.readthedocs.io/en/stable/github_app_kms.html).
@@ -72,3 +69,6 @@ terraform apply
 
 The plan refuses an instance type without nested virtualization, or too small for one runner, before it creates
 anything. It shows `runnerd_pool`, the hosts the module worked out: read it before you apply.
+
+There is no image to make. `terraform apply` ends before the hosts are ready: the first one builds the image of the
+runners' VMs, and is in service about 10 minutes after its launch.

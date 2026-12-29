@@ -94,7 +94,7 @@ disk. Its resources are in `runnerd.tf`, `runnerd_bucket.tf` and `runnerd_logs.t
 - The `runnerd_pool` output's precondition refuses a root volume over gp3's 65536 GB, with `runner_disk_gb` in the
   message. It isn't with the others in `terraform_data.runnerd`, because it needs what EC2 reports, and they must fail
   before Terraform has read that. Terraform checks it whether or not the caller reads the output. A `runner_disk_gb`
-  under the slot image's own disk is documented only: the plan doesn't know the image.
+  too small for what goes into the slot image is documented only: the plan can't tell how much that is.
 - The contents' type is `any`, so that the plan can refuse what runnerd would: `list(string)` turns a number into a
   string, and `list(object)` drops an unknown key. The locals carry each value as its JSON, because one expression over
   values of different types turns them into one type. A variable that passes the contents on (the example's, the test
@@ -103,7 +103,8 @@ disk. Its resources are in `runnerd.tf`, `runnerd_bucket.tf` and `runnerd_logs.t
   `supported_cpu_features`, without the memory for one runner beside the host's 2 GiB, or with fewer vCPUs than one
   runner. The module checks the types and never chooses them.
 - `ami_id` is optional: without it, `data.aws_ami.ubuntu`, the lookup both modes share. It has no `count`: an `ami_id`
-  known only after apply must still plan.
+  known only after apply must still plan. A host makes its slots itself (`ih-github runnerd-host` of
+  infrahouse-toolkit, which puppet-code's role runs), so no image needs anything built in.
 - The slot image bucket (`runnerd_bucket.tf`), `module.runnerd_bucket` (infrahouse/s3-bucket/aws), in runnerd mode only:
   no versioning, no replica, SSE-S3, `force_destroy`. Hosts share the image of their slots under `images/` and hold its
   lock under `locks/`. Its policy is three Deny statements for every principal: `PutObject` on `images/*` without
@@ -131,9 +132,8 @@ disk. Its resources are in `runnerd.tf`, `runnerd_bucket.tf` and `runnerd_logs.t
 - `module.runnerd_userdata`: Puppet role `runnerd_host` with one structured fact, `runnerd` (the contract with SEC-94,
   tabled in `docs/runnerd.md`), and the ready script, always gzipped (plain, it is over EC2's 16 KB). The fact's
   `slots`, `slot_vcpus`, `slot_memory_gb` keep their names and carry the worked-out runners per host and the runner's
-  size; `slot_disk_gb`, `slot_image_bucket`, `packages`, `apt_repositories` and `prepull_images` are new, and Puppet
-  reads them only from SEC-94's part 3d. `cloudwatch_log_group` is new too. Until then a host needs an image with its
-  slots built in, through `ami_id`.
+  size; `slot_disk_gb`, `slot_image_bucket`, `packages`, `apt_repositories` and `prepull_images` go to the command
+  that makes the slots. `cloudwatch_log_group` is the one the role doesn't read yet.
 - The ready script, `files/runnerd-ready.sh.tftpl` (a Terraform template, shellcheck-clean): the bootstrap's last
   command. It waits until every slot has a `Listening for Jobs` line in runnerd's journal, then completes the launch
   hook with `CONTINUE`, or with `ABANDON` when its wait runs out. `tests/test_runnerd_ready.py` runs it with stand-ins
@@ -141,7 +141,7 @@ disk. Its resources are in `runnerd.tf`, `runnerd_bucket.tf` and `runnerd_logs.t
   times of a start" in `docs/runnerd.md` adds up the longest start that must fit, for 3 runners per host, and "How many
   runners the times allow" estimates how far that holds. The plan takes any number.
 - Alarms `RunnerdNoListeningRunner-<asg>` (record_metric's `IdleRunners`, 10 minutes) and `RunnerdHostsBelowSize-<asg>`
-  (20 minutes: a first host that builds the slot image is in service after about 12, with 3 runners). The second treats
+  (20 minutes: a first host that builds the slot image is in service after about 10, with 3 runners). The second treats
   missing data as not breaching: as breaching, a new group's minutes before its first datapoint fired it.
 
 In `main.tf`, the launch template gets `cpu_options.nested_virtualization`, hop limit 1, gp3 and the worked-out root
@@ -196,7 +196,8 @@ Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure live
   - `TEST_SELECTOR=test_upgrade_from_7_0_1`: a pool with the mode off doesn't change. CI does run the offline tests of
     its rule, `TestModeOffPlan`, but a change that replaces or updates such a pool's resources can get past CI.
 - `test_runnerd_mode` applies a runnerd pool of 3 runners of 2 vCPUs and 4 GiB, which the module puts on one host, runs
-  a job on it, and has the group replace the host for a new image ID while the job runs. It checks what AWS made
+  a job on it, and has the group replace the host while the job runs, for other user data: a marker file's, through
+  `extra_files`, which leaves the slots' contents, and so their image, as they are. It checks what AWS made
   (`tests/runnerd_checks.py`): the group's size and the `runnerd_pool` output, Spot from the group's mixed instances
   policy (it fails, never falls back to On-Demand, when Spot has no capacity or takes a host back during the test, and
   the failure says which), nested virtualization, IMDS, the root volume and its size, no inbound rule, no mode-off
@@ -204,14 +205,19 @@ Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure live
   role by its policy document and by IAM policy simulation; the slot image bucket on S3 itself
   (`tests/runnerd_bucket.py`): its lifecycle, no public access, and its policy, tried as the test's own administrator
   role; the log group (`tests/runnerd_logs.py`): its settings, and writes that the host tries with its own role; the
-  host over SSM (`tests/runnerd_host.py`); and GitHub (`tests/runnerd_job.py`): a runner listens the whole time. It
-  leaves an image and a lock in the bucket, and a line in the log group, which the destroy must take. Its log marks each
-  proof `11a:` to `11l:`. Instance types come from `NestedVirtualizationTypes` (conftest), which asks EC2 in the test's
-  region.
-- Its hosts boot an image made by hand with `make runnerd-test-image REGION=<region>` (`tests/runnerd_image/`), one per
-  region, through `ami_id`, until a host makes its own slots (slice 5, after SEC-94's part 3d). Without one the test
-  fails. Make it again when the runnerd commit in `tests/runnerd_image/__init__.py` moves, or runnerd's `base.yaml` gets
-  a new runner version.
+  host over SSM (`tests/runnerd_host.py`), its slots' number and sizes among it; and GitHub (`tests/runnerd_job.py`): a
+  runner listens the whole time. It leaves an image and a lock in the bucket, and a line in the log group, which the
+  destroy must take. Its log marks each proof `11a:` to `11q:`. Instance types come from `NestedVirtualizationTypes`
+  (conftest), which asks EC2 in the test's region.
+- Its hosts boot Canonical's image, and nothing is made by hand for them. The first host builds the slot image and
+  uploads it, and its replacement downloads that one. `tests/runnerd_start.py` reads both, and how long each start took,
+  from the hosts' bootstrap logs, by the lines of `ih-github runnerd-host` and `runner-slot-image`: a changed wording
+  there fails the test.
+- The job itself checks its slot, with `tests/runnerd_slot_checks.py`, which has the standard library only: that the
+  contents of `test_data/runnerd/runner_contents.json` are there, and what the slot reaches (DNS, the internet, AWS's
+  API) and doesn't (a metadata token, the host, the VPC's resolver, another slot). The test runs the same requests on
+  the host as a control: each must answer there. The job's log is public, so the checks print names and results, and
+  never an address.
 - Its job is `.github/workflows/runnerd-slot-job.yml`, started by a branch the test pushes on the checkout's commit: push your commit before you run the test. The token needs the classic scope `public_repo` or `repo`.
 - The plan-time tests need no AWS, except `test_runnerd_instance_type_checked_at_plan`,
   `test_runnerd_volume_over_the_largest_refused_at_plan`, `test_runnerd_refused_numbers_break_no_arithmetic`,
