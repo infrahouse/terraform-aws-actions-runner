@@ -11,7 +11,8 @@ on:  # yamllint disable-line rule:truthy
     branches:
       - "runnerd-slot-job-*"
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   slot-job:
@@ -25,7 +26,19 @@ jobs:
       - name: "Run a container from an image it pulls"
         run: docker run --rm public.ecr.aws/docker/library/hello-world:latest
 
-      # While this runs, the test runs Puppet on the host, gives the group a new image, waits until the new host's
+      - name: "Checkout"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The next two print each check's name and its result, and no address: this log is public.
+      - name: "Check that the pool's contents are in the slot"
+        run: python3 tests/runnerd_slot_checks.py contents
+
+      - name: "Check what the slot reaches, and what it doesn't"
+        run: python3 tests/runnerd_slot_checks.py reach
+
+      # While this runs, the test runs Puppet on the host, changes the hosts' user data, waits until the new host's
       # runners listen, and then watches the old host drain for at least 5 minutes. The drain began 7 minutes after the
       # job when this was measured, so a new host may take 8 minutes longer than that one did. The job ends within the
       # 30 minutes that deleting the group may take, so a test that fails meanwhile still cleans up.

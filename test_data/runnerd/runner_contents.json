@@ -1,0 +1,14 @@
+{
+  "packages": ["golang", "infrahouse-toolkit"],
+  "apt_repositories": [
+    {
+      "name": "infrahouse-release",
+      "url": "https://release-noble.infrahouse.com/",
+      "suite": "noble",
+      "components": ["main"],
+      "key_url": "https://release-noble.infrahouse.com/DEB-GPG-KEY-release-noble.infrahouse.com",
+      "key_fingerprint": "F251F649638B680236DCF9BB8FF1CE88CA0D5F6D"
+    }
+  ],
+  "prepull_images": ["postgres:18"]
+}
