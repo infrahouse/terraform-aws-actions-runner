@@ -446,14 +446,21 @@ So the pool has a CloudWatch log group for its hosts, `/runnerd/<group>`, with t
   publish a metric or read EC2's tags either, so the config must have no `metrics` section.
 - **The streams' names are Puppet's.** The module makes none, and expects none.
 
-**What will be in it, and who can read it.** The bootstrap's output and the journal name the jobs of every repository
-that runs on the pool. Whoever may read logs in the AWS account can read them, also someone who can't see those
-repositories on GitHub. If that is too many people, limit `logs:GetLogEvents`, `logs:FilterLogEvents` and
-`logs:StartQuery` on `/runnerd/*` in their policies.
+**What will be in it, and who can read it.** The bootstrap's output, and the journal with runnerd's lines and the
+runners' own output. They name the jobs of every repository that runs on the pool. Whoever may read logs in the AWS
+account can read them, also someone who can't see those repositories on GitHub. If that is too many people, allow
+reading logs on `/runnerd/*` only to the roles that need it. Don't deny single actions to the others: CloudWatch Logs
+has several that return events, `logs:StartLiveTail` among them, and a list of them is easily incomplete.
 
-**Every host of the pool can write into every stream of the group**, another host's too: IAM can't hold a host to a
-stream of its own. So a stream's name says which host should have written it, and doesn't prove it. No host can delete
-a stream or an event. A job can't write there: it runs in a VM that can't reach the host's role.
+**A line isn't proof of what a host or a runner did:**
+
+- **A job can put any text, in any amount, into its slot's lines.** It can't call CloudWatch Logs with the host's role,
+  which its VM can't reach. But runnerd copies the runner's output from a file in the VM, which the job can write to,
+  into the host's journal, and Puppet will ship that. Such a line starts with `[<slot>]` like the runner's own.
+- **Every host of the pool can write into every stream of the group**, another host's too: IAM can't hold a host to a
+  stream of its own. So a stream's name says which host should have written it, and doesn't prove it.
+
+No host can delete a stream or an event.
 
 ## Alarms
 
