@@ -1,5 +1,5 @@
 locals {
-  module_version = "8.0.1"
+  module_version = "9.0.0"
 
   lts_codenames = ["noble"]
 
