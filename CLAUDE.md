@@ -56,6 +56,7 @@ The root module creates:
 - **Security Group** (`security_group.tf`) — network rules for runner instances
 - **IAM Instance Profile** — via external `infrahouse/instance-profile/aws` module
 - **CloudWatch Alarms** (`cloudwatch.tf`) — ASG health monitoring
+- **Alarms topic** (`alarms.tf`) — the SNS topic of the module's own alarms, and its KMS key (see below)
 - **Lifecycle Hooks** — three hooks: registration (on launch), bootstrap (on launch), deregistration (on terminate)
 
 ### Sub-modules (in `modules/`)
@@ -65,6 +66,16 @@ Each sub-module contains a Python Lambda function and EventBridge trigger:
 - **`runner_registration/`** — Triggered by ASG launch lifecycle events. Delivers the new EC2 instance its GitHub Actions runner registration token over SSM, with infrahouse-core's `RegistrationTokenSender` (SEC-46): the instance makes a key in a ramfs, the Lambda verifies its AWS-signed identity document and lifecycle state, and writes the token encrypted to that key. No secret is created, and the instance role has no Secrets Manager access. Puppet registers the runner with the delivered token (fact `registration_token_delivery = "ssm"`).
 - **`runner_deregistration/`** — Triggered by ASG terminate lifecycle events. Removes the runner from GitHub before the instance is terminated. Uses `terraform-aws-lambda-monitored` for built-in error alerting.
 - **`record_metric/`** — Runs on a schedule via EventBridge. Publishes custom CloudWatch metrics (e.g., idle runner count) for autoscaling decisions.
+
+### The alarms topic's key (issue #135)
+
+In both modes the module makes one customer managed KMS key for its alarms topic, `aws_kms_key.alarms`, and the alias
+`alias/actions-runner-alarms-<pool>`. CloudWatch publishes as itself, and can't use the AWS managed key for SNS, which
+the topic had from 4.0.0 to 9.0.0: every publish failed, and only the alarms' history said so. The key's policy is two
+statements, which `test_alarms_topic_key_at_plan` compares exactly: the account administers the key through IAM, and
+`cloudwatch.amazonaws.com` gets `kms:GenerateDataKey*` and `kms:Decrypt` for alarms of this account and region
+(`aws:SourceAccount`, `aws:SourceArn`). It isn't infrahouse/key/aws, which lets only IAM principals use a key. The
+Lambdas' topics are lambda-monitored's own, and have no such key.
 
 ### runnerd mode (SEC-95)
 
@@ -156,11 +167,18 @@ listens. Not created in runnerd mode (count 0): the registration and deregistrat
 the idle-runner alarms and scaling policies, the key pair, the SSH and ICMP ingress rules, the `gha_runner` user data.
 `moved.tf` keeps their addresses for mode-off pools.
 
-**With runnerd mode off**, upgrading from 7.0.1 may change only the value of the Auto Scaling group's
-`module_version` tag. `test_upgrade_from_7_0_1_with_mode_off`, which runs by hand, applies 7.0.1 and plans this checkout
-for both pools. It rejects every other update, creation, replacement or deletion, by the rule in `ModeOffUpgrade`, whose
-offline tests (`TestModeOffPlan`, in the same `tests/test_upgrade_mode_off.py`) CI runs. A new `count` on an existing
-resource needs a `moved` block and an entry in that file's `MOVED_TO_INDEX_ZERO`.
+**With runnerd mode off**, upgrading from 7.0.1 may change only this:
+
+- the value of the Auto Scaling group's `module_version` tag, in place;
+- the alarms topic's key (issue #135): `aws_kms_key.alarms` and `aws_kms_alias.alarms` are created, one of each per
+  pool, and `aws_sns_topic.alarms` goes in place from `alias/aws/sns` to that key, with no other attribute changed. The
+  topic must never be replaced: that would lose its confirmed subscriptions.
+
+`test_upgrade_from_7_0_1_with_mode_off`, which runs by hand, applies 7.0.1 and plans this checkout for both pools. It
+rejects every other update, creation, replacement or deletion, by the rule in `ModeOffUpgrade`, and a plan that leaves
+the topic without its key. CI runs the rule's offline tests, `TestModeOffPlan` and `TestAlarmsTopicKeyPlan`, in the same
+`tests/test_upgrade_mode_off.py`. A new `count` on an existing resource needs a `moved` block and an entry in that file's
+`MOVED_TO_INDEX_ZERO`.
 
 ### Authentication Flow
 
@@ -195,8 +213,13 @@ Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure live
   work (a real runner registers, comes back from the warm pool, and leaves GitHub), and `test_runnerd_mode`. By hand,
   each with `make test-clean`:
   - `TEST_SELECTOR=token-noble-aws-6`: the same pool as the kms case, authenticating with a GitHub token.
-  - `TEST_SELECTOR=test_upgrade_from_7_0_1`: a pool with the mode off doesn't change. CI does run the offline tests of
-    its rule, `TestModeOffPlan`, but a change that replaces or updates such a pool's resources can get past CI.
+  - `TEST_SELECTOR=test_upgrade_from_7_0_1`: a pool with the mode off doesn't change, but for what "With runnerd mode
+    off" above names. CI does run the offline tests of its rule, `TestModeOffPlan` and `TestAlarmsTopicKeyPlan`, but a
+    change that replaces or updates such a pool's resources can get past CI.
+- Both live pools check that an alarm of the module publishes (`tests/alarms_topic.py`, issue #135): they set
+  `ASGLaunchStuck-<asg>` to `ALARM`, and read that alarm's history until it has a new successful action on the module's
+  topic. Any failed action in it fails the test. The alarm is in both modes, has no action but the notification, and no
+  other check reads it: another check must not rely on its state. `tests/test_alarms_topic.py` tests the reader offline.
 - `test_runnerd_mode` applies a runnerd pool of 3 runners of 2 vCPUs and 4 GiB, which the module puts on one host, runs
   a job on it, and has the group replace the host while the job runs, for other user data: a marker file's, through
   `extra_files`, which leaves the slots' contents, and so their image, as they are. It checks what AWS made
@@ -210,7 +233,7 @@ Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure live
   first host's bootstrap output, which must still be there after the host's end; the host over SSM
   (`tests/runnerd_host.py`), its slots' number and sizes among it; and GitHub (`tests/runnerd_job.py`): a runner
   listens the whole time. It leaves an image and a lock in the bucket, and a line in the log group, which the destroy
-  must take. Its log marks each proof `11a:` to `11r:`. Instance types come from `NestedVirtualizationTypes`
+  must take. Its log marks each proof `11a:` to `11s:`. Instance types come from `NestedVirtualizationTypes`
   (conftest), which asks EC2 in the test's region.
 - Its hosts boot Canonical's image, and nothing is made by hand for them. The first host builds the slot image and
   uploads it, and its replacement downloads that one. `tests/runnerd_start.py` reads both, and how long each start took,
@@ -228,3 +251,4 @@ Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure live
   instance types and images with the test role and create nothing. The last two plan with `-target` on the data sources
   that the `runnerd_pool` output reads, so they need no subnet. `test_runnerd_log_group_at_plan` and
   `test_no_runnerd_log_group_with_the_mode_off` need the test role too: they plan with `-target` on the log group.
+  So does `test_alarms_topic_key_at_plan`, on the alarms topic's key and its alias.

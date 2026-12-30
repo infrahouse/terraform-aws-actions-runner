@@ -37,8 +37,8 @@ install-hooks:  ## Install repo hooks
 # and a half:
 # - test_module's token case, such a pool that authenticates with a GitHub token. Its kms case, the same pool with a
 #   GitHub App's key, does run here. By hand: make test-clean TEST_SELECTOR=token-noble-aws-6
-# - test_upgrade_from_7_0_1_with_mode_off, that such a pool doesn't change. The offline tests of its rule, in the same
-#   file, do run here. By hand: make test-clean TEST_SELECTOR=test_upgrade_from_7_0_1
+# - test_upgrade_from_7_0_1_with_mode_off, that such a pool doesn't change but for what CLAUDE.md names. The offline
+#   tests of its rule, in the same file, do run here. By hand: make test-clean TEST_SELECTOR=test_upgrade_from_7_0_1
 .PHONY: test
 test:  ## Run CI's tests: all but the live token pool and the live upgrade from 7.0.1
 	pytest -xvvs \
