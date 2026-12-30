@@ -59,11 +59,13 @@ runnerd = {
   runners of each and a host's root volume. For the pool above: 1 host, 3 runners, 125 GB.
   [The hosts the module works out](runnerd.md#the-hosts-the-module-works-out) has the arithmetic. A type that fits
   more runners than 8.0.x's `slots` gives fewer hosts than before, and one that fits fewer gives more.
-- **Remove `ami_id`.** In 8.0.x it named an image with Multipass, runnerd and the slots built in, which somebody had to
-  make. Now a host boots Canonical's newest image for `ubuntu_codename` and makes its slots itself: there is no image
-  to make. If you keep the old image, its slots are used as they are, with their old size and contents, whatever
-  `runner_disk_gb` and `runner_packages` say, and a host whose image has fewer of them than the pool's
-  `runners_per_host` never gets ready.
+- **Keep the old image, and the old values** of `ami_id`, `root_volume_size` and `runnerd`, until the new group's hosts
+  are in service. [The way back](#the-way-back-to-80x) needs them.
+- **Remove `ami_id`** from the module's inputs. In 8.0.x it named an image with Multipass, runnerd and the slots built
+  in, which somebody had to make. Now a host boots Canonical's newest image for `ubuntu_codename` and makes its slots
+  itself: there is no image to make. If `ami_id` still names the old image, its slots are used as they are, with their
+  old size and contents, whatever `runner_disk_gb` and `runner_packages` say, and a host whose image has fewer of them
+  than the pool's `runners_per_host` never gets ready.
 - **Add an S3 gateway endpoint** to the hosts' VPC, if it has none: see
   [The slot image bucket](runnerd.md#the-slot-image-bucket).
 - **If something names the alarm's ten minutes**, such as a runbook: `RunnerdHostsBelowSize` now waits twenty.
@@ -93,6 +95,56 @@ New inputs, all optional: `runnerd.runner_packages`, `runnerd.runner_apt_reposit
 - **`RunnerdHostsBelowSize` is updated in place**: twenty minutes, and only minutes with data count, so it no longer
   fires when a pool is created, up to
   [about 15 runners per host](runnerd.md#how-many-runners-the-times-allow).
+
+### The way back to 8.0.x
+
+The apply ends the old hosts before the first new one starts, and it doesn't wait for that one: it succeeds also when no
+host gets ready. So look at the group, until it has its hosts in service:
+
+```bash
+aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names <group> \
+  --query 'AutoScalingGroups[].Instances[].[InstanceId, LifecycleState]' --output text
+```
+
+A first host is `InService` after [about 10 minutes](runnerd.md#the-times-of-a-start). If it isn't,
+[When a host doesn't get ready](runnerd.md#when-a-host-doesnt-get-ready) says how to find the reason. Often it is an
+input that you can correct. If you can't wait for that, go back:
+
+1. **Save the new hosts' logs.** The way back deletes the log group with everything in it, also the reason why the start
+   failed:
+
+    ```bash
+    aws logs filter-log-events --log-group-name /runnerd/<group> \
+      --query 'events[].[logStreamName, message]' --output text > runnerd-logs.txt
+    ```
+
+    If it has nothing of a host, that host's log is [only on the host](runnerd.md#when-a-host-doesnt-get-ready).
+
+2. **Put the module's old arguments back:** the old `version`, `ami_id`, `root_volume_size`, and `runnerd` with its old
+   names. Remove what 8.0.x doesn't have: the outputs `runnerd_pool` and `runnerd_log_group`, where you use them. Then
+   run `terraform init` and `terraform apply`.
+3. **Give a host up that isn't in service.** Terraform replaces the group again, and a host in `Pending:Wait` holds the
+   old one until the launch hook times out, 1800 seconds after the host's launch. Terraform waits 30 minutes for the
+   group to go, and then fails. While it says `Still destroying...`, run:
+
+    ```bash
+    aws autoscaling complete-lifecycle-action --auto-scaling-group-name <group> --instance-id <instance> \
+      --lifecycle-hook-name ready --lifecycle-action-result ABANDON
+    ```
+
+    The host then goes through its termination hook, `drain`. If its bootstrap failed before Puppet had set up the
+    drain, nothing on it completes that hook, and it stays in `Terminating:Wait` for up to 1800 seconds more. Then run
+    the command once more, with `--lifecycle-hook-name drain --lifecycle-action-result CONTINUE`.
+
+What it costs:
+
+- **No runner until a host of 8.0.x has booted.** When this was tried, with a pool of one host whose slot image couldn't
+  be built, 3 runners listened again 8 minutes after the apply began. The failed host was given up by hand. If a host is
+  in service, its jobs finish first, as [in a destroy](runnerd.md#the-termination-hook).
+- **The slot image's bucket is deleted**, with the images in it, and the log group with the logs. The next upgrade
+  creates both again.
+
+Without the old image there is no way back: 8.0.x requires `ami_id`, and boots slots that are built into that image.
 
 ### New outputs
 
