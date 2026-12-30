@@ -170,8 +170,8 @@ module "actions-runner" {
 - `/aws/lambda/{asg-name}_registration`
 - `/aws/lambda/{asg-name}_deregistration`
 - `/aws/lambda/{asg-name}_record_metric`
-- `/runnerd/{asg-name}`, in runnerd mode only, for the hosts' own logs. It stays empty until puppet-code ships them: see
-  [The hosts' logs](runnerd.md#the-hosts-logs)
+- `/runnerd/{asg-name}`, in runnerd mode only, for the hosts' own logs, in streams that begin with the host's instance
+  ID: see [The hosts' logs](runnerd.md#the-hosts-logs)
 
 In runnerd mode there are no registration and deregistration Lambdas, and no log groups of theirs.
 

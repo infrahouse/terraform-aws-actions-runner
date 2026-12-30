@@ -117,7 +117,9 @@ disk. Its resources are in `runnerd.tf`, `runnerd_bucket.tf` and `runnerd_logs.t
 - The hosts' log group (`runnerd_logs.tf`), `/runnerd/<asg name>`, in runnerd mode only:
   `cloudwatch_log_group_retention`, CloudWatch's own encryption, and a destroy deletes it with its events. The role's
   policy and the user data read the resource, so it is there before the first host and goes after the last. The module
-  gives the group, the grant and the fact `cloudwatch_log_group`; Puppet ships the logs, in a later part of SEC-94.
+  gives the group, the grant and the fact `cloudwatch_log_group`; the role's CloudWatch agent ships five files, in
+  streams that begin with the instance ID (puppet-code's `runnerd_host::cloudwatch_agent`). The agent is up before the
+  slots are made: a host where it can't be installed or kept up fails its Puppet run, and never gets ready.
 - The host's role (`aws_iam_role.runnerd`, its policy `data.aws_iam_policy_document.runnerd`,
   `aws_iam_instance_profile.runnerd`): `kms:Sign` with RS256 on the App's key,
   `CompleteLifecycleAction`/`RecordLifecycleActionHeartbeat` on its own group, `s3:ListBucket` on the pool's bucket,
@@ -133,7 +135,7 @@ disk. Its resources are in `runnerd.tf`, `runnerd_bucket.tf` and `runnerd_logs.t
   tabled in `docs/runnerd.md`), and the ready script, always gzipped (plain, it is over EC2's 16 KB). The fact's
   `slots`, `slot_vcpus`, `slot_memory_gb` keep their names and carry the worked-out runners per host and the runner's
   size; `slot_disk_gb`, `slot_image_bucket`, `packages`, `apt_repositories` and `prepull_images` go to the command
-  that makes the slots. `cloudwatch_log_group` is the one the role doesn't read yet.
+  that makes the slots, and `cloudwatch_log_group` to the host's CloudWatch agent.
 - The ready script, `files/runnerd-ready.sh.tftpl` (a Terraform template, shellcheck-clean): the bootstrap's last
   command. It waits until every slot has a `Listening for Jobs` line in runnerd's journal, then completes the launch
   hook with `CONTINUE`, or with `ABANDON` when its wait runs out. `tests/test_runnerd_ready.py` runs it with stand-ins
@@ -204,10 +206,11 @@ Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure live
   resources, the hooks, the alarms, that the one on hosts below size never fired (its history), the facts, the host's
   role by its policy document and by IAM policy simulation; the slot image bucket on S3 itself
   (`tests/runnerd_bucket.py`): its lifecycle, no public access, and its policy, tried as the test's own administrator
-  role; the log group (`tests/runnerd_logs.py`): its settings, and writes that the host tries with its own role; the
-  host over SSM (`tests/runnerd_host.py`), its slots' number and sizes among it; and GitHub (`tests/runnerd_job.py`): a
-  runner listens the whole time. It leaves an image and a lock in the bucket, and a line in the log group, which the
-  destroy must take. Its log marks each proof `11a:` to `11q:`. Instance types come from `NestedVirtualizationTypes`
+  role; the log group (`tests/runnerd_logs.py`): its settings, writes that the host tries with its own role, and the
+  first host's bootstrap output, which must still be there after the host's end; the host over SSM
+  (`tests/runnerd_host.py`), its slots' number and sizes among it; and GitHub (`tests/runnerd_job.py`): a runner
+  listens the whole time. It leaves an image and a lock in the bucket, and a line in the log group, which the destroy
+  must take. Its log marks each proof `11a:` to `11r:`. Instance types come from `NestedVirtualizationTypes`
   (conftest), which asks EC2 in the test's region.
 - Its hosts boot Canonical's image, and nothing is made by hand for them. The first host builds the slot image and
   uploads it, and its replacement downloads that one. `tests/runnerd_start.py` reads both, and how long each start took,

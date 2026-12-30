@@ -20,8 +20,8 @@ See [runnerd mode](https://infrahouse.github.io/terraform-aws-actions-runner/run
   which it holds by heartbeats while its runners finish their jobs.
 - The record_metric Lambda, which counts the pool's listening runners, alarms on no listening runner and on fewer
   hosts in service than two, an SNS topic subscribed to `alarm_emails`, and a CloudWatch dashboard.
-- A CloudWatch log group for the hosts' logs, in the `runnerd_log_group` output. It stays empty until puppet-code ships
-  them (a later part of [SEC-94](https://linear.app/infrahouse/issue/SEC-94)).
+- A CloudWatch log group for the hosts' logs, in the `runnerd_log_group` output. Each host ships its bootstrap's output
+  and its syslog there, so they outlive it.
 
 The `runnerd_pool` output has what the module worked out: `hosts = 2`, `runners_per_host = 3`, `runners = 6` and
 `root_volume_size = 125`.

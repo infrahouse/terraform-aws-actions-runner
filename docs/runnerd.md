@@ -294,8 +294,9 @@ nothing: associate it with the route tables of `subnet_ids`.
 What a host does before it is in service:
 
 1. cloud-init runs the bootstrap: `packages`, then Puppet with the role `runnerd_host`, which configures the host and
-   installs the AWS CLI. The role runs `ih-github runnerd-host`, which installs Multipass and runnerd, gets the slot
-   image from the pool's bucket or builds it, makes the slots, and starts runnerd.
+   installs the AWS CLI. The role installs the CloudWatch agent, which ships [the host's logs](#the-hosts-logs), and
+   goes on only once the agent is up. It runs `ih-github runnerd-host`, which installs Multipass and runnerd, gets the
+   slot image from the pool's bucket or builds it, makes the slots, and starts runnerd.
 2. runnerd restores each slot from its snapshot, registers a runner for it and starts it.
 3. The bootstrap runs your `post_runcmd`, and then the module's own last command, `/usr/local/sbin/runnerd-ready`. It
    records a heartbeat, since the hook's time counts from the launch, and looks at runnerd's journal every 5 seconds
@@ -359,8 +360,16 @@ aws autoscaling describe-scaling-activities --auto-scaling-group-name <group> \
 | `was abandoned: Heartbeat Timeout` | The ready script never ran, and the hook timed out 1800 seconds after the launch. The bootstrap failed, in a package, in Puppet or in your `post_runcmd`, or the host died |
 | `was abandoned: Lifecycle Action Completed with ABANDON Result` | The ready script gave up: the bootstrap was done, and a slot's runner didn't listen in 1200 seconds. Or somebody gave the launch up by hand |
 
-**The host's own log** says why, as long as the host is there: a host whose bootstrap failed stays until the hook times
-out. It answers over SSM, also in `Pending:Wait`:
+**The bootstrap's log** says why. [The pool's log group](#the-hosts-logs) has it, also once the host is gone:
+
+```bash
+aws logs filter-log-events --log-group-name /runnerd/<group> --log-stream-names <instance>/bootstrap/output \
+  --filter-pattern '?ERROR ?"Error:"' --query 'events[].[message]' --output text
+```
+
+`The specified log stream does not exist` says that the host's CloudWatch agent never ran: `packages` or Puppet failed
+before it, or [the agent itself did](#when-the-agent-fails). Then the log is only on the host, which stays until the
+hook times out. It answers over SSM, also in `Pending:Wait`:
 
 ```bash
 aws ssm start-session --target <instance>
@@ -368,14 +377,15 @@ sudo grep -aE 'ERROR|Error: ' /var/log/cloud-init-output.log
 ```
 
 A failed step of `ih-github runnerd-host` is a line `<step>: failed after <seconds> s, …`. The lines before it that have
-a `|` after the command's name are the step's own output, with the reason. A failure can be there twice: the bootstrap
-runs Puppet twice, and the second run goes on from the step that failed. The lines that start with `runnerd-ready:` are
-the ready script's, and `journalctl -u runnerd` has the slots'. The host takes them with it when the group ends it:
-[the pool's log group](#the-hosts-logs) is for them, and stays empty until Puppet ships them.
+a `|` after the command's name are the step's own output, with the reason. The bootstrap runs Puppet twice, and the
+second run goes on from the step that failed. So a failure can be there twice, or once on a host that got ready all the
+same, later by the first try. The lines that start with `runnerd-ready:` are the ready script's. The slots' are
+runnerd's, in the stream `<instance>/system/syslog`, and in `journalctl -u runnerd` on the host.
 
 **Puppet writes the command's lines only when the command ends.** While a host builds or waits, the log ends with
-Puppet's lines before it. What the host does then is in the bucket and in the process list: a lock under `locks/` says
-that some host builds, and `ps -ef | grep runner-slot-image` on a host that it is at this step.
+Puppet's lines before it, on the host and in the log group. What the host does then is in the bucket and in the process
+list: a lock under `locks/` says that some host builds, and `ps -ef | grep runner-slot-image` on a host that it is at
+this step.
 
 | What the step `get the slot image` failed with | What to do |
 |---|---|
@@ -384,8 +394,46 @@ that some host builds, and `ps -ef | grep runner-slot-image` on a host that it i
 | `Couldn't look for <image>`, `Couldn't ask for the lock <lock>` or `Couldn't download <image>`, with S3's status and error code | S3 refused, or didn't answer three times in a row. The host doesn't build then. Look at the way to S3, the bucket's policy and the host's role |
 | `No other host published <image> in the 900 seconds that this one waits` | Other hosts had the lock all that time, and none finished. Look at those hosts |
 
-**When a host dies**, by a Spot interruption or otherwise, it leaves no log of its own, and nothing needs repair: S3 has
-no image until an upload is complete. What follows depends on when it dies:
+#### When a slot can't be made
+
+The step `make the slots` can fail with nothing wrong in your configuration:
+
+```
+[runnerd-3] build failed
+MultipassError: multipass launch file:///…/slot-cache/slot.qcow2 --name runnerd-3 … launch failed: …
+qemu-img: Could not open '…/vault/instances/runnerd-3/slot.qcow2': Permission denied
+```
+
+runnerd launches a host's slots at the same time, and Multipass runs `qemu-img` for each under an AppArmor profile of
+one name. By the host's log, one launch can replace the profile of another before that one's `qemu-img` has opened its
+file. 2 of some 35 hosts of the module's tests had it, and more runners on a host make it likelier. There is nothing to
+correct in the pool:
+
+- Puppet's second run makes the slots again, and the host is in service about 75 seconds later than another.
+- If that run fails too, the host never gets ready. The launch hook ends it 1800 seconds after its launch, and the
+  group launches another. To have that at once, [give the launch up by hand](#when-a-host-dies).
+
+#### When the agent fails
+
+A host whose CloudWatch agent can't be installed, or doesn't stay up, gets no slots: its Puppet run fails before
+`ih-github runnerd-host`, and the bootstrap ends there. A host without its logs would be one whose failure nobody can
+look into. The log group has nothing of it, the launch ends with `Heartbeat Timeout`, and the log on the host has
+`Exec[runnerd-host]: Skipping because of failed dependencies` after one of these:
+
+| The log on the host | What to do |
+|---|---|
+| `Package[amazon-cloudwatch-agent]/ensure: change from 'purged' to 'present' failed` | apt couldn't install the agent. Its reason is in the lines before: look at the package's repository, and at the way to it |
+| `Exec[cloudwatch-agent-up]/returns:` with `The agent doesn't stay up, or not with /etc/aws/amazon-cloudwatch-agent.json`, `The agent didn't take /etc/aws/amazon-cloudwatch-agent.json`, `The agent didn't restart` or `systemd didn't read its units again` | The agent is installed, and doesn't run as it should. The end of its unit's journal follows, with the reason. `/opt/aws/amazon-cloudwatch-agent/logs/amazon-cloudwatch-agent.log` has more |
+
+An agent that runs and can't send, because it can't reach CloudWatch Logs, is no failure: it tries again, and the host
+gets ready. Its log on the host says so.
+
+#### When a host dies
+
+A host can die by a Spot interruption or otherwise. The log group has what its agent sent until then. Of a host that
+dies while it builds the image, that is everything up to `ih-github runnerd-host`, and `<instance>/system/syslog` with
+Multipass's lines of the build. Nothing needs repair: S3 has no image until an upload is complete. What follows depends
+on when it dies:
 
 - **While the first host builds the slot image**, or in any other part of its start: the group doesn't see it. It checks
   a host's health only once the hook is completed, so the dead one stays `Pending:Wait` until the hook times out, 1800
@@ -476,17 +524,24 @@ each caller.
 
 ## The hosts' logs
 
-A host keeps its logs on its own disk: the bootstrap's output, and the journal with runnerd's lines. It is a Spot
-instance, and when the group ends it, they are gone. That is worst for a host that never gets ready: the launch hook
-abandons it, and nobody can say why.
+A host has its logs on its own disk: the bootstrap's output, and the journal with runnerd's lines. It is a Spot
+instance, and when the group ends it, the disk goes. That is worst for a host that never gets ready, and whose logs are
+the only ones that say why.
 
 So the pool has a CloudWatch log group for its hosts, `/runnerd/<group>`, with the Auto Scaling group's name. The
-`runnerd_log_group` output has the log group's name.
+`runnerd_log_group` output has the log group's name. The Puppet role installs the CloudWatch agent on each host before
+it makes the slots, and the agent ships five files, each into a stream that begins with the host's instance ID:
 
-!!! note "Empty until puppet-code ships the logs"
-    The module makes the group, lets the hosts write to it, and names it in their facts. Sending the logs is the
-    Puppet role's, in a later part of [SEC-94](https://linear.app/infrahouse/issue/SEC-94). Until then the group stays
-    empty, and you look on the host over SSM, while it is there: see [The launch hook](#the-launch-hook).
+| Stream | File | What it has |
+|---|---|---|
+| `<instance>/bootstrap/output` | `/var/log/cloud-init-output.log` | The bootstrap's output from its first line on: the packages, Puppet, what `ih-github runnerd-host` said of each step, your `post_runcmd`, and the ready script |
+| `<instance>/system/syslog` | `/var/log/syslog` | The journal's lines: runnerd's with the runners' own output, Multipass's, the drain's and the kernel's |
+| `<instance>/auth/ssh` | `/var/log/auth.log` | What ran with `sudo`, and changes of users. A host takes no SSH |
+| `<instance>/system/packages` | `/var/log/dpkg.log` | Each package's version, and when it came |
+| `<instance>/cloudwatch/agent` | The agent's own log | What the agent couldn't read or send |
+
+A host that fails before the agent runs has nothing in the group. An agent that runs and can't reach CloudWatch Logs
+doesn't hold the host up: it tries again.
 
 - **Retention:** `cloudwatch_log_group_retention`, 365 days by default, as for the Lambdas' log groups.
 - **Encryption:** CloudWatch Logs' own, as for the Lambdas' log groups. There is no input for a KMS key.
@@ -499,19 +554,20 @@ So the pool has a CloudWatch log group for its hosts, `/runnerd/<group>`, with t
 - **The grants** are `logs:CreateLogStream` and `logs:PutLogEvents`, on that group's streams only. The host can't create
   a log group or change its retention, so the CloudWatch agent's config must set no `retention_in_days`. The role can't
   publish a metric or read EC2's tags either, so the config must have no `metrics` section.
-- **The streams' names are Puppet's.** The module makes none, and expects none.
+- **The streams' names are Puppet's.** The module makes none. Its test reads `<instance>/bootstrap/output`.
+- **The version:** puppet-code 0.1.0-1build367, of 2026-12-30, is the first that ships the logs.
 
-**What will be in it, and who can read it.** The bootstrap's output, and the journal with runnerd's lines and the
-runners' own output. They name the jobs of every repository that runs on the pool. Whoever may read logs in the AWS
-account can read them, also someone who can't see those repositories on GitHub. If that is too many people, allow
-reading logs on `/runnerd/*` only to the roles that need it. Don't deny single actions to the others: CloudWatch Logs
-has several that return events, `logs:StartLiveTail` among them, and a list of them is easily incomplete.
+**Who can read them.** The logs name the jobs of every repository that runs on the pool, and have whatever your
+`post_runcmd` prints. Whoever may read logs in the AWS account can read them, also someone who can't see those
+repositories on GitHub. If that is too many people, allow reading logs on `/runnerd/*` only to the roles that need it.
+Don't deny single actions to the others: CloudWatch Logs has several that return events, `logs:StartLiveTail` among
+them, and a list of them is easily incomplete.
 
 **A line isn't proof of what a host or a runner did:**
 
 - **A job can put any text, in any amount, into its slot's lines.** It can't call CloudWatch Logs with the host's role,
   which its VM can't reach. But runnerd copies the runner's output from a file in the VM, which the job can write to,
-  into the host's journal, and Puppet will ship that. Such a line starts with `[<slot>]` like the runner's own.
+  into the host's journal, and the agent ships that. Such a line starts with `[<slot>]` like the runner's own.
 - **Every host of the pool can write into every stream of the group**, another host's too: IAM can't hold a host to a
   stream of its own. So a stream's name says which host should have written it, and doesn't prove it.
 
@@ -529,7 +585,7 @@ Both go to the pool's SNS topic, like the mode-off alarms (`alarm_emails`, `alar
 - **`RunnerdHostsBelowSize-<group>`**: fewer hosts in service than the group's size for twenty minutes: Spot had no
   capacity, or hosts fail their checks. Twenty, because a new pool's first host builds the slot image before it is in
   service, about 10 minutes after its launch with 3 runners per host ([The times of a start](#the-times-of-a-start)).
-  With more than about 10, it [can fire](#how-many-runners-the-times-allow) for a host that is still starting. Only
+  With more than about 9, it [can fire](#how-many-runners-the-times-allow) for a host that is still starting. Only
   minutes with data count: a new group has none for the time before it was there, which must not fire the alarm. When
   a pool's runners are gone, `RunnerdNoListeningRunner` fires, with or without data.
 
@@ -567,8 +623,7 @@ a runner's VM.
 | `runnerd.aws_region` | string | `us-west-1` | The region of the group, of the KMS key's calls and of the log group. |
 | `runnerd.cloudwatch_log_group` | string | `/runnerd/actions-runner-runnerd-AbC123` | The log group for [the hosts' logs](#the-hosts-logs). |
 
-The role reads all of them but `cloudwatch_log_group`, which waits for the part of SEC-94 that ships the logs. The
-slots are named `runnerd-1` and up.
+The slots are named `runnerd-1` and up.
 
 Besides `runnerd`, the cloud-init module sets `puppet_role` (`runnerd_host`) and `puppet_environment`
 (`environment`), and the module sets `instance_role_name`, which Puppet doesn't need: a new instance role changes the

@@ -1,7 +1,8 @@
 # The log group of a runnerd pool's hosts (SEC-95). A host is a Spot instance: when the group ends it, its disk goes,
 # and with it the bootstrap's output and the journal. That is worst for a host that never got ready, which the launch
 # hook abandons. The module gives the group, the host's grant to write to it (runnerd.tf) and its name in the runnerd
-# fact. Puppet's runnerd_host role ships the logs, in a later part of SEC-94: until then the group stays empty.
+# fact. Puppet's runnerd_host role installs the CloudWatch agent, which ships the logs (docs/runnerd.md, "The hosts'
+# logs").
 #
 # In runnerd mode only: a pool with the mode off has no such group.
 

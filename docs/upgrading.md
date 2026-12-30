@@ -84,8 +84,8 @@ New inputs, all optional: `runnerd.runner_packages`, `runnerd.runner_apt_reposit
   apply.
 - **The bucket is created**, and its policy attached, before the launch template names it. Its lifecycle rules are
   created in the same apply, in no fixed order with the launch template.
-- **The log group is created**, `/runnerd/<group>`, before the launch template names it. It stays empty until
-  puppet-code ships the hosts' logs: see [The hosts' logs](runnerd.md#the-hosts-logs).
+- **The log group is created**, `/runnerd/<group>`, before the launch template names it. The new group's hosts ship
+  their logs to it: see [The hosts' logs](runnerd.md#the-hosts-logs) for what is in them, and who can read them.
 - **The host's role gets its grants on the bucket and on the log group.** Its policy is replaced: the new one is
   created and attached before the old one is detached and deleted, so the role always has one of them.
 - **The root volume becomes what the module works out**, and the hosts' facts gain the slots' disk, the bucket, the
