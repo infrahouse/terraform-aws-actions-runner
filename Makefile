@@ -50,6 +50,7 @@ test:  ## Run CI's tests: all but the live token pool and the live upgrade from 
 		--github-app-pem-secret-region=${GITHUB_APP_PEM_SECRET_REGION} \
 		tests/test_lambdas.py \
 		tests/test_runnerd_ready.py \
+		tests/test_alarms_topic.py \
 		tests/test_runnerd_checks.py \
 		tests/test_runnerd_slot_checks.py \
 		tests/test_module.py \
