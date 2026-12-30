@@ -211,8 +211,8 @@ How to pick:
 - **Fewer, larger hosts or more, smaller ones.** Every host keeps 2 GiB and 20 GB for itself, so larger hosts carry
   more runners for the money. A Spot interruption takes all of a host's runners at once, and a pool of one host has no
   runner until its replacement listens. `runners = 6` on an xlarge is two hosts of 3, and on a 2xlarge one host of 6.
-- **Not more than about 10 runners on a host.** The module's times are for 3, and don't grow with the number. By an
-  estimate, above 10 [the alarm](#alarms) can fire for a host that is still starting, and above 13 a host that waited
+- **Not more than about 9 runners on a host.** The module's times are for 3, and don't grow with the number. By an
+  estimate, above 9 [the alarm](#alarms) can fire for a host that is still starting, and above 12 a host that waited
   long for another one's image can run out of time: see
   [How many runners the times allow](#how-many-runners-the-times-allow).
   The plan doesn't refuse it. `runners_per_host` in the `runnerd_pool` output is the number.
@@ -304,43 +304,46 @@ What a host does before it is in service:
    names at its start and for no other, whatever a job puts into its runner's output.
 4. It completes the hook with `CONTINUE`, and the host goes into service.
 
-On 2026-12-29, the first m7i-flex.xlarge host of a pool with 3 runners of 2 vCPUs and 4 GiB was in service 9 minutes
-46 seconds after its launch, and its replacement 6 minutes 28 seconds after its own.
+On 2026-12-30, the first m7i-flex.xlarge host of a pool with 3 runners of 2 vCPUs and 4 GiB was in service 9 minutes 9
+seconds after its launch, and its replacement 6 minutes 44 seconds after its own.
 
 ### The times of a start
 
-The module's test measured these on 2026-12-29 in us-west-2, on m7i-flex.xlarge hosts that booted Canonical's image,
+The module's test measured these on 2026-12-30 in us-west-2, on m7i-flex.xlarge hosts that booted Canonical's image,
 with 3 slots, and two packages, an apt repository and one image as
 [their contents](#what-a-job-finds-in-its-vm). In seconds:
 
 | Step | The first host, which builds the image | Its replacement, which downloads it | The longest start that must succeed (estimate) |
 |---|---|---|---|
-| From the launch to the slot image: the boot, `packages`, Puppet, Multipass and its bridges' names | 280 | 247 | 335 |
+| From the launch to the slot image: the boot, `packages`, Puppet, the CloudWatch agent, Multipass and its bridges' names | 249 | 258 | 352 |
 | Wait for other hosts' builds that never end | | | 900 |
-| Build the image and upload it, or download it | 189 | 17 | 192 |
-| Make 3 slots from it, and start runnerd | 78 | 82 | 82 |
-| The rest of Puppet's two runs | 6 | 10 | 10 |
-| **The ready script begins**, after the launch | **553** | **356** | **1519** |
-| The runners listen, and the hook is completed | 33 | 32 | 33 |
-| **In service**, after the launch | **586**, 9 min 46 s | **388**, 6 min 28 s | **1552**, 25 min 52 s |
+| Build the image and upload it, or download it | 183 | 17 | 192 |
+| Make 3 slots from it, and start runnerd | 78 | 83 | 85 |
+| The rest of Puppet's two runs | 11 | 7 | 11 |
+| **The ready script begins**, after the launch | **521** | **365** | **1540** |
+| The runners listen, and the hook is completed | 28 | 39 | 40 |
+| **In service**, after the launch | **549**, 9 min 9 s | **404**, 6 min 44 s | **1580**, 26 min 20 s |
 
-An earlier run of the test that day had 563 and 425 seconds to in service.
+An earlier run of the test had 582 seconds to in service for the first host. Its replacement needed 459, because
+[a slot couldn't be made](#when-a-slot-cant-be-made) at first. Six hosts of one pool, launched together, were all in
+service after 11 minutes: one built the image, and the others waited for it. The hosts that replaced them found the
+image in the bucket, and took 386 to 428 seconds.
 
-The last column isn't measured. It adds up the slowest of each step that the test's two runs and two more pools of that
-day had, and the 900 seconds that the Puppet role lets a host wait for another host's image. A host waits that long
-only if one builder after another dies. When one dies at the end of its build, the next takes over once the lock's
-lease of 60 seconds is over, and is in service about 900 seconds after its launch, 15 minutes.
+The last column isn't measured. It adds up the slowest of each step that any of these hosts had, or an earlier one, and
+the 900 seconds that the Puppet role lets a host wait for another host's image. A host waits that long only if one
+builder after another dies. When one dies at the end of its build, the next takes over once the lock's lease of 60
+seconds is over, and is in service about 930 seconds after its launch, 15 and a half minutes.
 
-- **The hook's 1800 seconds** count from the launch to the ready script's heartbeat: 1519 at the longest, which leaves
-  281. The heartbeat starts them again.
-- **The ready script's 1200 seconds** are for the runners alone: 33 here. The rest is for a slot whose first restore
-  fails and is tried again. With every try to complete the hook, the script stays under the hook's 1800.
+- **The hook's 1800 seconds** count from the launch to the ready script's heartbeat: 1540 at the longest, which leaves
+  260. The heartbeat starts them again.
+- **The ready script's 1200 seconds** are for the runners alone: 40 at the slowest. The rest is for a slot whose first
+  restore fails and is tried again. With every try to complete the hook, the script stays under the hook's 1800.
 - **[The alarm](#alarms) on hosts below the group's size** waits 20 minutes, so with 3 runners per host it doesn't
   fire for a new pool's first host, nor for a host that takes over from one that died. It does for a host that waits
   the whole 900 seconds: by then the pool has been short of a host for 20 minutes.
 
 Another instance type, more contents and more slots change the times. An image with nothing but runnerd's own setup took
-151 seconds to build in place of 184.
+151 seconds to build, the test's about 180.
 
 ### When a host doesn't get ready
 
@@ -458,16 +461,17 @@ only with the group. Terraform gives such hooks to a new group only: see
 ### How many runners the times allow
 
 [The times of a start](#the-times-of-a-start) are for 3 runners per host. The hook's 1800 seconds and the alarm's 20
-minutes are the same for any number, and the plan takes any number. Three slots took 82 seconds to make, about 27 each,
-and their runners 33 to listen, 11 each. With that for every runner more, and the slowest seen of every other step:
+minutes are the same for any number, and the plan takes any number. Three slots took up to 85 seconds to make, about 28
+each, and their runners up to 40 to listen, 13 each. With that for every runner more, and the slowest seen of every
+other step:
 
 | Above this many runners per host | |
 |---|---|
-| About 10 | A host that takes over from one that died at the end of its build isn't in service for over 20 minutes: the alarm fires, and the host goes into service after it |
-| About 13 | A host that waits the whole 900 seconds for others, and then builds, needs over 1800 seconds to its heartbeat: the group ends it and launches another, which finds the image if any host has uploaded it |
-| About 17 | An ordinary first build takes over 20 minutes too: the alarm fires for a new pool's first host |
+| About 9 | A host that takes over from one that died at the end of its build isn't in service for over 20 minutes: the alarm fires, and the host goes into service after it |
+| About 12 | A host that waits the whole 900 seconds for others, and then builds, needs over 1800 seconds to its heartbeat: the group ends it and launches another, which finds the image if any host has uploaded it |
+| About 15 | An ordinary first build takes over 20 minutes too: the alarm fires for a new pool's first host |
 | About 35 | The host that takes over from one that died needs over 1800 seconds to its heartbeat |
-| About 45 | An ordinary first build does too. The next host finds the image that the first one uploaded |
+| About 40 | An ordinary first build does too. The next host finds the image that the first one uploaded |
 | About 50 | A host that finds the image does too: the group launches one host after another, and each is billed |
 
 This is an estimate, not a measurement: no host has made more than 3 slots yet. runnerd makes them at the same time, so
