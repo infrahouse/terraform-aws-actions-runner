@@ -387,6 +387,8 @@ def test_runnerd_mode(
        answered the same request from the host itself.
     p. The second host downloaded the first one's image, and built none.
     q. How long each of the two took from its launch to Puppet's end, to the ready script's start and to in service.
+    r. The log group has the first host's bootstrap output, by its first line, its last one and those that the start is
+       read from: while the host was in service, and still after its end.
 
     :param service_network: The outputs of pytest-infrahouse's network, with the pool's subnets.
     :param test_role_arn: The role the test's AWS provider assumes, if any.
