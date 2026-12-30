@@ -362,7 +362,7 @@ aws autoscaling describe-scaling-activities --auto-scaling-group-name <group> \
 
 | The launch is `Cancelled`, and the message ends with | What happened |
 |---|---|
-| `was abandoned: Heartbeat Timeout` | The ready script never ran, and the hook timed out 1800 seconds after the launch. The bootstrap failed, in a package, in Puppet or in your `post_runcmd`, or the host died |
+| `was abandoned: Heartbeat Timeout` | The ready script never ran, and the hook timed out 1800 seconds after the launch. The bootstrap failed, in Puppet, in something that it needs or in your `post_runcmd`, or the host died |
 | `was abandoned: Lifecycle Action Completed with ABANDON Result` | The ready script gave up: the bootstrap was done, and a slot's runner didn't listen in 1200 seconds. Or somebody gave the launch up by hand |
 
 **The bootstrap's log** says why. [The pool's log group](#the-hosts-logs) has it, also once the host is gone:
@@ -372,9 +372,9 @@ aws logs filter-log-events --log-group-name /runnerd/<group> --log-stream-names 
   --filter-pattern '?ERROR ?"Error:"' --query 'events[].[message]' --output text
 ```
 
-`The specified log stream does not exist` says that the host's CloudWatch agent never ran: `packages` or Puppet failed
-before it, or [the agent itself did](#when-the-agent-fails). Then the log is only on the host, which stays until the
-hook times out. It answers over SSM, also in `Pending:Wait`:
+`The specified log stream does not exist` says that the host's CloudWatch agent never ran: the bootstrap failed before
+it, for example in Puppet, or [the agent itself did](#when-the-agent-fails). Then the log is only on the host, which
+stays until the hook times out. It answers over SSM, also in `Pending:Wait`:
 
 ```bash
 aws ssm start-session --target <instance>
@@ -386,6 +386,10 @@ a `|` after the command's name are the step's own output, with the reason. The b
 second run goes on from the step that failed. So a failure can be there twice, or once on a host that got ready all the
 same, later by the first try. The lines that start with `runnerd-ready:` are the ready script's. The slots' are
 runnerd's, in the stream `<instance>/system/syslog`, and in `journalctl -u runnerd` on the host.
+
+A name in `packages` that apt doesn't know doesn't stop the bootstrap: the host gets ready without that package. Its log
+has the warning `Failure when attempting to install packages: […]` with all of them, and `/var/log/cloud-init.log` on
+the host says which one it was.
 
 **Puppet writes the command's lines only when the command ends.** While a host builds or waits, the log ends with
 Puppet's lines before it, on the host and in the log group. What the host does then is in the bucket and in the process
@@ -495,6 +499,11 @@ a larger type may make them faster. For more runners in all, take a smaller type
   heartbeat at once and then every 5 minutes, and at the end completing the action.
 - **A destroy waits for the jobs.** `terraform destroy` ends the last hosts the same way, and gives them 30 minutes.
   If a job runs longer, the destroy fails, and a second one, once the job is over, finishes it.
+- **It waits for a host that isn't in service, too.** The launch hook holds such a host until it times out, 1800 seconds
+  after the launch: one destroy took 27 minutes for its group. To have it at once, give the launch up while Terraform
+  destroys the group, with [the command for a dead host](#when-a-host-dies). If the host then stays in
+  `Terminating:Wait`, its bootstrap failed before Puppet had set up the drain. Complete that hook too, by the same
+  command with `--lifecycle-hook-name drain --lifecycle-action-result CONTINUE`.
 
 ## The host's role
 
