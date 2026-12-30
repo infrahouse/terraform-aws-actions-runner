@@ -27,6 +27,7 @@ from tests.runnerd_checks import RunnerdPoolChecks
 from tests.runnerd_host import RunnerdHost
 from tests.runnerd_job import ListeningAnswer, ListeningWatch, SlotJob
 from tests.runnerd_logs import HostLogGroup
+from tests.runnerd_slot_checks import CheckFailed
 from tests.runnerd_start import HostStart
 
 OLD, NEW = "i-0aaaaaaaaaaaaaaaa", "i-0bbbbbbbbbbbbbbbb"
@@ -2067,8 +2068,8 @@ def test_slots_of_another_size(
         (0, 5, None),
         (1, 5, "exit 1"),
         # Python never ran, or it said less than it should have.
-        (0, 0, "{}"),
-        (0, 4, "SSH"),
+        (1, 0, "exit 1, and no result"),
+        (0, 4, "SSH on another slot"),
     ],
 )
 def test_the_control_of_the_jobs_checks(
@@ -2091,34 +2092,77 @@ def test_the_control_of_the_jobs_checks(
         if error is None:
             host.assert_control()
         else:
-            with pytest.raises(AssertionError, match=error):
+            with pytest.raises((AssertionError, CheckFailed), match=error):
                 host.assert_control()
     # SSM takes a command of up to 64 KB, with the rest of the document.
     assert len(execute.call_args.args[0]) < 32768
 
 
-@pytest.mark.parametrize(
-    "log, error",
-    [
-        ("runnerd-slot: one: ok: fine\nrunnerd-slot: two: ok: 3 answered", None),
-        ("runnerd-slot: one: ok: fine", "not \\['one', 'two'\\]"),
-        ("runnerd-slot: one: ok: fine\nrunnerd-slot: two: WRONG: no", "WRONG: no"),
-        (
-            "runnerd-slot: one: ok: fine\nrunnerd-slot: two: ok: 10.0.0.1 answered",
-            "10.0.0.1",
+def test_what_the_job_says_of_its_slot(caplog: pytest.LogCaptureFixture) -> None:
+    """Each check is there and right: the test's own log has them."""
+    log = "12:00 runnerd-slot: one: ok: fine\nother\n12:01 runnerd-slot: two: ok: 3 answered"
+    with (
+        caplog.at_level("INFO"),
+        mock.patch.object(
+            SlotJob, "log", new_callable=mock.PropertyMock, return_value=log
         ),
-    ],
-)
-def test_what_the_job_says_of_its_slot(log: str, error: Optional[str]) -> None:
-    """Each check is there and right, and none names an address."""
+    ):
+        SlotJob("token").assert_checked(["one", "two"])
+    assert [record.getMessage() for record in caplog.records] == [
+        "The slot job: one: ok: fine",
+        "The slot job: two: ok: 3 answered",
+    ]
+
+
+def test_a_check_that_the_job_found_wrong() -> None:
+    """The error says which, and what was found."""
+    log = "runnerd-slot: one: ok: fine\nrunnerd-slot: two: WRONG: no"
     with mock.patch.object(
         SlotJob, "log", new_callable=mock.PropertyMock, return_value=log
     ):
-        if error is None:
+        with pytest.raises(AssertionError, match="{'two': 'WRONG: no'}"):
             SlotJob("token").assert_checked(["one", "two"])
-            return
-        with pytest.raises(AssertionError, match=error):
+
+
+@pytest.mark.parametrize(
+    "lines, error",
+    [
+        (["one: ok: fine"], r"has 1 checks of 2, without \['two'\], and 0 unknown"),
+        (
+            ["one: ok: fine", "two: ok: fine", "10.0.0.1: ok: 10.0.0.1"],
+            r"has 3 checks of 2, without \[\], and 1 unknown",
+        ),
+        (
+            ["one: ok: fine", "two: ok: 10.0.0.1 answered"],
+            r"in the result of \['two'\]",
+        ),
+        # The second line doesn't hide what the first one says.
+        (
+            ["one: ok: fine", "two: WRONG: 10.0.0.1", "two: ok: fine"],
+            "line 3 has a check that was there before",
+        ),
+        (
+            ["one: ok: fine", "two: ok: fine", "two: ok: 10.0.0.1"],
+            "line 3 has a check that was there before",
+        ),
+    ],
+    ids=["missing", "unknown", "address", "wrong-then-ok", "twice"],
+)
+def test_a_jobs_log_that_isnt_repeated(
+    lines: List[str], error: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A log that isn't what the job's checks print fails, and none of it gets into the test's own log or its error."""
+    log = "\n".join(f"runnerd-slot: {line}" for line in lines)
+    with (
+        caplog.at_level("INFO"),
+        mock.patch.object(
+            SlotJob, "log", new_callable=mock.PropertyMock, return_value=log
+        ),
+    ):
+        with pytest.raises(CheckFailed, match=error) as raised:
             SlotJob("token").assert_checked(["one", "two"])
+    assert "10.0.0.1" not in str(raised.value)
+    assert not caplog.records
 
 
 def test_wait_until_the_job_holds_its_slot() -> None:

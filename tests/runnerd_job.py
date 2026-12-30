@@ -44,7 +44,6 @@ class SlotJob:
     HOLD_STEP = "Hold the slot while the group replaces its host"
     LOG_TIMEOUT = 120
     POLL_SECONDS = 10
-    ADDRESS_RE = re.compile(r"\b\d{1,3}(\.\d{1,3}){3}\b")
 
     def __init__(self, github_token: str):
         self._session = requests.Session()
@@ -120,25 +119,19 @@ class SlotJob:
         Fail unless the job's own log has each of its checks of the slot, each right, and no address in what they say.
 
         :param names: The checks' names, in order.
-        :raises AssertionError: If one is missing or wrong, there is another, or a line has an address.
+        :raises CheckFailed: If one is missing or there twice, there is another, or a result has an address. Nothing of
+            such a log is repeated.
+        :raises AssertionError: If one is wrong.
         """
-        results = Checks.parse(self.log)
+        results = Checks.read(self.log, names)
         for name, result in results.items():
             LOG.info("The slot job: %s: %s", name, result)
-        assert list(results) == names, f"The job checked {list(results)}, not {names}"
         wrong = {
             name: result
             for name, result in results.items()
             if not result.startswith(f"{Checks.RIGHT}: ")
         }
         assert not wrong, wrong
-        # A package's version may look like one.
-        addresses = {
-            name: result
-            for name, result in results.items()
-            if not name.startswith("package ") and self.ADDRESS_RE.search(result)
-        }
-        assert not addresses, addresses
 
     def delete_branch(self) -> None:
         """

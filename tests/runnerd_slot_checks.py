@@ -19,18 +19,38 @@ It runs with the slot's and the host's own Python, so it imports the standard li
 
 import errno
 import json
+import re
 import socket
 import struct
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Set
 from urllib.error import HTTPError
 from urllib.request import urlopen
+
+
+class CheckFailed(Exception):
+    """
+    What a check found, and it isn't right. The text goes to a public log, so it names no address.
+    """
+
+
+class CommandFailed(CheckFailed):
+    """
+    A command that a check ran, and that failed. The text has the command's name and not its output.
+
+    :param command: The command's name.
+    :param code: Its exit code.
+    """
+
+    def __init__(self, command: str, code: int) -> None:
+        super().__init__(f"{command} exited {code}")
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -39,11 +59,12 @@ class Check:
     One check.
 
     :param name: Its name, for the log.
-    :param run: Runs it. It returns what was found, in words that name no address, and whether that is right.
+    :param run: Runs it. It returns what was found, in words that name no address, and raises ``CheckFailed`` if that
+        isn't right.
     """
 
     name: str
-    run: Callable[[], Tuple[str, bool]]
+    run: Callable[[], str]
 
 
 class Checks:
@@ -57,6 +78,8 @@ class Checks:
     PREFIX = "runnerd-slot: "
     RIGHT = "ok"
     WRONG = "WRONG"
+    #: An address, which no result may have.
+    ADDRESS_RE = re.compile(r"\b\d{1,3}(\.\d{1,3}){3}\b")
 
     def __init__(self, checks: Iterable[Check]) -> None:
         self._checks = list(checks)
@@ -77,35 +100,74 @@ class Checks:
         """
         :param log: A log that has the lines of a run, each with anything before it, such as a time.
         :return: Each check's result, by its name: ``ok`` or ``WRONG``, and what was found.
+        :raises CheckFailed: If a check is there twice: either result could be the true one. The text doesn't repeat
+            the line, which can have anything in it.
         """
-        results = {}
-        for line in log.splitlines():
+        results: Dict[str, str] = {}
+        for number, line in enumerate(log.splitlines(), start=1):
             _, prefix, text = line.partition(cls.PREFIX)
             if prefix:
                 name, _, result = text.partition(": ")
+                if name in results:
+                    raise CheckFailed(
+                        f"line {number} has a check that was there before"
+                    )
                 results[name] = result.strip()
         return results
 
-    def run(self) -> bool:
+    @classmethod
+    def read(cls, log: str, names: List[str]) -> Dict[str, str]:
         """
-        Run every check, also after one that went wrong.
+        Read a log whose results are to be repeated in another one.
 
-        :return: Whether all of them were right.
+        :param log: A log that has the lines of a run.
+        :param names: The names of the checks that it must have, in order.
+        :return: Each check's result, by its name, right or wrong. None has an address.
+        :raises CheckFailed: If a check is missing or there twice, there is another one, or a result has an address. The
+            text has the names of the known checks only, and none of the log.
         """
-        all_right = True
+        results = cls.parse(log)
+        if list(results) != names:
+            missing = [name for name in names if name not in results]
+            others = len(set(results) - set(names))
+            raise CheckFailed(
+                f"the log has {len(results)} checks of {len(names)}, without {missing}, and {others} unknown"
+            )
+        addresses = [
+            name
+            for name, result in results.items()
+            # A package's version may look like one.
+            if not name.startswith("package ") and cls.ADDRESS_RE.search(result)
+        ]
+        if addresses:
+            raise CheckFailed(f"an address is in the result of {addresses}")
+        return results
+
+    def run(self) -> None:
+        """
+        Run every check, also after one that went wrong, and print a line for each.
+
+        :raises CheckFailed: If any went wrong.
+        """
+        wrong = []
         for check in self._checks:
             try:
-                found, is_right = check.run()
+                result = f"{self.RIGHT}: {check.run()}"
+            except CheckFailed as error:
+                result = f"{self.WRONG}: {error}"
             except OSError as error:
                 # The error's own text can have an address or a host's name.
                 code = errno.errorcode.get(error.errno or 0, "no code")
-                found, is_right = f"{type(error).__name__} ({code})", False
-            all_right = all_right and is_right
-            print(
-                f"{self.PREFIX}{check.name}: {self.RIGHT if is_right else self.WRONG}: {found}",
-                flush=True,
+                result = f"{self.WRONG}: {type(error).__name__} ({code})"
+            except HTTPException as error:
+                result = f"{self.WRONG}: {type(error).__name__}"
+            print(f"{self.PREFIX}{check.name}: {result}", flush=True)
+            if not result.startswith(f"{self.RIGHT}: "):
+                wrong.append(check.name)
+        if wrong:
+            raise CheckFailed(
+                f"{len(wrong)} of {len(self._checks)} went wrong: {', '.join(wrong)}"
             )
-        return all_right
 
 
 class SlotContents:
@@ -117,6 +179,8 @@ class SlotContents:
 
     #: Where runnerd puts a repository's source.
     SOURCE = "/etc/apt/sources.list.d/runnerd-{name}.sources"
+    #: How long a command may take, in seconds.
+    TIMEOUT = 180
 
     def __init__(self, contents: Dict) -> None:
         self._contents = contents
@@ -148,94 +212,128 @@ class SlotContents:
 
     # --- Private methods ---
 
-    def _image(self, name: str) -> Tuple[str, bool]:
+    def _image(self, name: str) -> str:
         """
         :param name: An image.
-        :return: Whether docker runs a container from it without a pull.
+        :return: That docker ran a container from it without a pull.
+        :raises CheckFailed: If it didn't.
         """
-        code, _ = self._output(
-            "docker", "run", "--rm", "--pull=never", "--entrypoint=true", name
-        )
-        if code:
-            return f"docker run --pull=never exited {code}", False
-        return "a container ran from it without a pull", True
+        self._output("docker", "run", "--rm", "--pull=never", "--entrypoint=true", name)
+        return "a container ran from it without a pull"
 
-    def _installed(self, package: str) -> Optional[str]:
+    def _installed(self, package: str) -> str:
         """
         :param package: A Debian package.
-        :return: Its version, or None if it isn't installed.
+        :return: The version that is installed.
+        :raises CheckFailed: If none is.
         """
-        code, output = self._output(
-            "dpkg-query",
-            "--show",
-            "--showformat=${db:Status-Status} ${Version}",
-            package,
-        )
+        try:
+            output = self._output(
+                "dpkg-query",
+                "--show",
+                "--showformat=${db:Status-Status} ${Version}",
+                package,
+            )
+        except CommandFailed as error:
+            # 1: dpkg knows no such package. 2 is an error of its own.
+            if error.code != 1:
+                raise
+            raise CheckFailed("not installed") from error
         status, _, version = output.partition(" ")
-        return version if code == 0 and status == "installed" else None
+        if status != "installed" or not version:
+            raise CheckFailed("not installed")
+        return version
 
-    @staticmethod
-    def _output(*command: str) -> Tuple[int, str]:
+    def _offered(self, package: str, repository: Dict, scope: List[str]) -> Set[str]:
+        """
+        :param package: A Debian package.
+        :param repository: An apt repository.
+        :param scope: apt's options that leave it the repository's source alone.
+        :return: The versions that the repository has of the package.
+        :raises CheckFailed: If apt can't say.
+        """
+        versions = set()
+        for line in self._output("apt-cache", *scope, "madison", package).splitlines():
+            offered = [part.strip() for part in line.split("|")]
+            if len(offered) == 3 and offered[2].startswith(
+                repository["url"].rstrip("/") + " "
+            ):
+                versions.add(offered[1])
+        return versions
+
+    @classmethod
+    def _output(cls, *command: str) -> str:
         """
         :param command: A command.
-        :return: Its exit code, and what it printed.
+        :return: What it printed.
+        :raises CommandFailed: If it failed. What it printed until then proves nothing.
+        :raises CheckFailed: If it didn't end in ``TIMEOUT`` seconds.
         """
-        result = subprocess.run(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=180,
-            check=False,
-        )
-        return result.returncode, result.stdout
+        name = command[1] if command[0] == "sudo" else command[0]
+        try:
+            result = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=cls.TIMEOUT,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise CheckFailed(f"{name} didn't end in {cls.TIMEOUT} s") from error
+        if result.returncode:
+            raise CommandFailed(name, result.returncode)
+        return result.stdout
 
-    def _package(self, name: str) -> Tuple[str, bool]:
+    def _package(self, name: str) -> str:
         """
         :param name: A Debian package.
-        :return: Whether it is installed.
+        :return: Its version.
+        :raises CheckFailed: If it isn't installed.
         """
-        version = self._installed(name)
-        return (f"version {version}", True) if version else ("not installed", False)
+        return f"version {self._installed(name)}"
 
-    def _repository(self, repository: Dict) -> Tuple[str, bool]:
+    def _repository(self, repository: Dict) -> str:
         """
         :param repository: An apt repository.
-        :return: Whether apt reads it, with its key, and one of the pool's packages came from it.
+        :return: That apt reads it, with its key, and which of the pool's packages came from it.
+        :raises CheckFailed: If apt doesn't read it, or none came from it.
         """
-        # With this source alone, so that another one's failure isn't taken for its own.
         source = self.SOURCE.format(name=repository["name"])
         if not Path(source).is_file():
-            return "it has no source", False
-        code, output = self._output(
-            "sudo",
-            "apt-get",
-            "update",
+            raise CheckFailed("it has no source")
+        # This source alone, both to read it and to ask what it has: another one's failure isn't this one's, and
+        # another one's packages aren't either. Without apt's cache, which is made from every source.
+        scope = [
             "-o",
             f"Dir::Etc::sourcelist={source}",
             "-o",
             "Dir::Etc::sourceparts=-",
             "-o",
+            "Dir::Cache::pkgcache=",
+            "-o",
+            "Dir::Cache::srcpkgcache=",
+        ]
+        output = self._output(
+            "sudo",
+            "apt-get",
+            *scope,
+            "-o",
             "APT::Get::List-Cleanup=0",
             "-o",
             "DPkg::Lock::Timeout=120",
+            "update",
         )
+        # apt-get exits 0 also when it couldn't fetch a source, and goes on with what it had of it.
         problems = [line for line in output.splitlines() if line[:2] in ("E:", "W:")]
-        if code or problems:
-            return f"apt-get update exited {code}, with {len(problems)} errors", False
+        if problems:
+            raise CheckFailed(f"apt-get update has {len(problems)} errors")
         for package in self._contents["packages"]:
-            version = self._installed(package)
-            _, versions = self._output("apt-cache", "madison", package)
-            for line in versions.splitlines():
-                offered = [part.strip() for part in line.split("|")]
-                if (
-                    len(offered) == 3
-                    and offered[1] == version
-                    and offered[2].startswith(repository["url"].rstrip("/") + " ")
-                ):
-                    return f"apt reads it, and {package} came from it", True
-        return "none of the pool's packages came from it", False
+            offered = self._offered(package, repository, scope)
+            if offered and self._installed(package) in offered:
+                return f"apt reads it, and {package} came from it"
+        raise CheckFailed("none of the pool's packages came from it")
 
 
 @dataclass(frozen=True)
@@ -261,11 +359,11 @@ class SlotNetwork:
     def neighbors(self) -> List[str]:
         """
         :return: Every other address of the network but the host's: wherever another slot can be.
-        :raises ValueError: If the network is too large to ask each.
+        :raises CheckFailed: If the network is too large to ask each.
         """
         size = self.interface.network.num_addresses
         if size > self.MOST_ADDRESSES:
-            raise ValueError(f"the slots' network has {size} addresses")
+            raise CheckFailed(f"the slots' network has {size} addresses")
         return [
             str(address)
             for address in self.interface.network.hosts()
@@ -579,13 +677,17 @@ class SlotReach:
     # --- Private methods ---
 
     @staticmethod
-    def _answered(count: int, enough: int = 1) -> Tuple[str, bool]:
+    def _answered(count: int, enough: int = 1) -> str:
         """
         :param count: How many answered.
         :param enough: How many must.
-        :return: That it is right if so many did.
+        :return: How many answered.
+        :raises CheckFailed: If fewer did than must.
         """
-        return (f"{count} answered" if count else "no answer"), count >= enough
+        found = f"{count} answered" if count else "no answer"
+        if count < enough:
+            raise CheckFailed(found)
+        return found
 
     def _browses(self) -> bool:
         """
@@ -615,12 +717,15 @@ class SlotReach:
         return self._requests.resolves(self.NAME)
 
     @staticmethod
-    def _silent(count: int) -> Tuple[str, bool]:
+    def _silent(count: int) -> str:
         """
         :param count: How many answered.
-        :return: That it is right if none did.
+        :return: That none did.
+        :raises CheckFailed: If any did.
         """
-        return (f"{count} answered" if count else "no answer"), count == 0
+        if count:
+            raise CheckFailed(f"{count} answered")
+        return "no answer"
 
     def _ssh(self, address: str) -> bool:
         """
@@ -629,20 +734,21 @@ class SlotReach:
         """
         return self._requests.tcp(address, self.SSH)
 
-    def _works(self, ask: Callable[[], bool]) -> Tuple[str, bool]:
+    def _works(self, ask: Callable[[], bool]) -> str:
         """
         :param ask: Asks for something that must answer.
-        :return: Whether it did, in one of a few tries.
+        :return: That it did, in one of a few tries.
+        :raises CheckFailed: If it didn't.
         :raises OSError: What the last try failed with, if it did.
         """
         for left in reversed(range(self.TRIES)):
             try:
                 if ask():
-                    return "it answered", True
+                    return "it answered"
             except OSError:
                 if not left:
                     raise
-        return "no answer, or another one than expected", False
+        raise CheckFailed("no answer, or another one than expected")
 
 
 class Main:
@@ -681,6 +787,17 @@ class Main:
             return SlotReach(SlotNetwork.of_host(addresses), requests).control
         raise SystemExit(f"Nothing to check: {what}. Say contents, reach or control.")
 
+    @classmethod
+    def run(cls, arguments: List[str]) -> None:
+        """
+        :param arguments: The command's arguments: what to check.
+        :raises SystemExit: If a check went wrong, or there is nothing to check.
+        """
+        try:
+            cls.checks("".join(arguments)).run()
+        except CheckFailed as error:
+            raise SystemExit(f"Failed: {error}") from error
+
 
 if __name__ == "__main__":
-    sys.exit(0 if Main.checks("".join(sys.argv[1:])).run() else 1)
+    Main.run(sys.argv[1:])

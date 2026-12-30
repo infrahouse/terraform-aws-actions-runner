@@ -188,7 +188,8 @@ class RunnerdHost:
         Fail unless each request that a job's slot must get no answer to is answered when the host itself asks. Without
         that, a slot's silence would prove nothing.
 
-        :raises AssertionError: If one isn't answered.
+        :raises CheckFailed: If a check is missing or there twice, there is another, or a result has an address.
+        :raises AssertionError: If the checks didn't run, or one isn't answered.
         """
         script = Path(runnerd_slot_checks.__file__).read_bytes()
         packed = base64.b64encode(gzip.compress(script)).decode()
@@ -196,11 +197,11 @@ class RunnerdHost:
             f"echo {packed} | base64 --decode | gunzip | python3 - control",
             execution_timeout=300,
         )
-        results = Checks.parse(stdout)
+        assert stdout, f"{self.instance_id}: exit {code}, and no result: {stderr}"
+        results = Checks.read(stdout, SlotReach([], Requests()).control.names)
         for name, result in results.items():
             LOG.info("%s, from the host itself: %s: %s", self.instance_id, name, result)
-        assert code == 0, f"{self.instance_id}: exit {code}: {results}: {stderr}"
-        assert list(results) == SlotReach([], Requests()).control.names, results
+        assert code == 0, f"{self.instance_id}: exit {code}: {stderr}"
 
     def assert_converged(self, facts: Dict) -> None:
         """

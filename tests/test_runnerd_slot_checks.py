@@ -6,16 +6,19 @@ what they take for an answer, and that what they print has a name, a result and 
 import errno
 import json
 import socket
+from http.client import BadStatusLine
 from ipaddress import IPv4Address, IPv4Interface
 from pathlib import Path
+from subprocess import CompletedProcess, TimeoutExpired
 from threading import Thread
-from typing import Dict, Iterator, List, Set, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 from unittest import mock
 
 import pytest
 
 from tests.runnerd_slot_checks import (
     Check,
+    CheckFailed,
     Checks,
     Main,
     Requests,
@@ -43,6 +46,9 @@ FORBIDDEN = {
     "the VPC's resolver, private": {PRIVATE_RESOLVER},
     "SSH on another slot": OTHER_SLOTS,
 }
+
+#: The check of the pool's one apt repository.
+REPOSITORY = "apt repository infrahouse-release"
 
 
 class Network(Requests):
@@ -170,14 +176,14 @@ def test_a_hosts_networks_are_multipasss_bridges() -> None:
 def test_a_network_too_large_to_ask() -> None:
     """A network of 65536 addresses would take the job's time, so it is an error."""
     large = SlotNetwork(IPv4Interface("172.17.0.2/16"), IPv4Address("172.17.0.1"))
-    with pytest.raises(ValueError, match="65536 addresses"):
+    with pytest.raises(CheckFailed, match="65536 addresses"):
         _ = large.neighbors
 
 
 def test_a_slot_that_reaches_what_it_may(capsys: pytest.CaptureFixture) -> None:
     """The slot as it should be. It asks each address that it mustn't reach, and prints none."""
     network = Network({"10.97.0.12"})
-    assert SlotReach([SLOT], network).reach.run()
+    SlotReach([SLOT], network).reach.run()
     assert set().union(*FORBIDDEN.values()) < set(network.asked)
     results = Checks.parse(capsys.readouterr().out)
     assert set(FORBIDDEN) < set(results)
@@ -191,7 +197,8 @@ def test_a_slot_that_reaches_what_it_mustnt(
 ) -> None:
     """One answer, and that check alone is wrong. Its line has no address."""
     network = Network({"10.97.0.12"} | FORBIDDEN[name])
-    assert not SlotReach([SLOT], network).reach.run()
+    with pytest.raises(CheckFailed, match=f"^1 of 9 went wrong: {name}$"):
+        SlotReach([SLOT], network).reach.run()
     results = Checks.parse(capsys.readouterr().out)
     wrong = {what: text for what, text in results.items() if "WRONG" in text}
     assert wrong == {name: f"WRONG: {len(FORBIDDEN[name])} answered"}
@@ -199,7 +206,8 @@ def test_a_slot_that_reaches_what_it_mustnt(
 
 def test_a_slot_that_reaches_nothing(capsys: pytest.CaptureFixture) -> None:
     """A slot without a network is silent about what it mustn't reach too: the other checks say so."""
-    assert not SlotReach([SLOT], Network(set(), works=False)).reach.run()
+    with pytest.raises(CheckFailed, match="^4 of 9 "):
+        SlotReach([SLOT], Network(set(), works=False)).reach.run()
     results = Checks.parse(capsys.readouterr().out)
     assert {what for what, text in results.items() if "WRONG" in text} == {
         "DNS",
@@ -212,10 +220,10 @@ def test_a_slot_that_reaches_nothing(capsys: pytest.CaptureFixture) -> None:
 def test_the_control_on_the_host() -> None:
     """From the host, everything that a slot mustn't reach answers."""
     everything = set().union(*FORBIDDEN.values())
-    assert SlotReach([HOST], Network(everything)).control.run()
+    SlotReach([HOST], Network(everything)).control.run()
     # Multipass's other bridges have no slot.
     empty = SlotNetwork(IPv4Interface("10.98.0.1/24"), IPv4Address("10.98.0.1"))
-    assert SlotReach([HOST, empty], Network(everything)).control.run()
+    SlotReach([HOST, empty], Network(everything)).control.run()
 
 
 @pytest.mark.parametrize("name", FORBIDDEN)
@@ -224,25 +232,40 @@ def test_a_control_without_an_answer(name: str) -> None:
     answering = set().union(
         *(those for what, those in FORBIDDEN.items() if what != name)
     )
-    assert not SlotReach([HOST], Network(answering)).control.run()
+    with pytest.raises(CheckFailed, match=f"^1 of 5 went wrong: {name}$"):
+        SlotReach([HOST], Network(answering)).control.run()
 
 
 def test_a_control_with_one_slot() -> None:
     """The only slot that answers can be the one that asked, which has no other slot to reach."""
     answering = set().union(*FORBIDDEN.values()) - {"10.97.0.14"}
-    assert not SlotReach([HOST], Network(answering)).control.run()
+    with pytest.raises(CheckFailed, match="^1 of 5 went wrong: SSH on another slot$"):
+        SlotReach([HOST], Network(answering)).control.run()
 
 
-def test_an_error_without_its_text(capsys: pytest.CaptureFixture) -> None:
-    """A check that couldn't ask is wrong, the next ones run, and an error's text, which can have an address, stays."""
-
-    def fail() -> None:
-        raise OSError(errno.ENETUNREACH, "to 10.0.0.1")
-
-    checks = Checks([Check("one", fail), Check("two", lambda: ("fine", True))])
-    assert not checks.run()
+@pytest.mark.parametrize(
+    "error, said",
+    [
+        (OSError(errno.ENETUNREACH, "to 10.0.0.1"), "OSError (ENETUNREACH)"),
+        (BadStatusLine("from 10.0.0.1"), "BadStatusLine"),
+        (CheckFailed("no answer"), "no answer"),
+    ],
+    ids=["os", "http", "check"],
+)
+def test_a_failure_doesnt_end_the_run(
+    error: Exception, said: str, capsys: pytest.CaptureFixture
+) -> None:
+    """A check that failed is wrong, the next ones run, and an error's text, which can have an address, stays."""
+    checks = Checks(
+        [
+            Check("one", mock.Mock(side_effect=error)),
+            Check("two", lambda: "fine"),
+        ]
+    )
+    with pytest.raises(CheckFailed, match="^1 of 2 went wrong: one$"):
+        checks.run()
     assert capsys.readouterr().out.splitlines() == [
-        "runnerd-slot: one: WRONG: OSError (ENETUNREACH)",
+        f"runnerd-slot: one: WRONG: {said}",
         "runnerd-slot: two: ok: fine",
     ]
 
@@ -254,6 +277,15 @@ def test_parse_a_jobs_log() -> None:
         "2026-12-29T18:00:01.0000000Z runnerd-slot: image postgres:18: ok: a container ran\n"
     )
     assert Checks.parse(log) == {"image postgres:18": "ok: a container ran"}
+
+
+@pytest.mark.parametrize("first, second", [("WRONG: no", "ok: 1"), ("ok: 1", "ok: 1")])
+def test_parse_a_log_with_a_check_twice(first: str, second: str) -> None:
+    """The second line doesn't take the first one's place, and the error repeats neither."""
+    log = f"runnerd-slot: one: {first}\nother\nrunnerd-slot: one: {second}\n"
+    with pytest.raises(CheckFailed) as error:
+        Checks.parse(log)
+    assert str(error.value) == "line 3 has a check that was there before"
 
 
 def test_a_refusal_is_an_answer(server: socket.socket) -> None:
@@ -303,128 +335,229 @@ def test_a_dns_server_that_answers() -> None:
 
 class Slot:
     """
-    A slot's commands, as ``SlotContents`` runs them.
+    A slot's commands, as ``SlotContents`` runs them. It takes the exact commands that prove something, and no other:
+    one that pulls an image, or that asks every source of apt's, fails the test.
 
-    :param installed: The version of each installed package.
-    :param images: The images that Docker has.
-    :param madison: What ``apt-cache madison`` prints for a package, by its name.
+    :param installed: The version of each installed package. Left out: ``INSTALLED``.
+    :param images: The images that Docker has. Left out: the pool's.
+    :param offered: What ``apt-cache madison`` prints, for the repository's source alone and for all of them, by the
+        package. Left out: the repository has its package.
     :param update: What ``apt-get update`` prints.
+    :param exits: The exit code of a command that fails, by its name.
+    :param has_source: Whether the slot has the repository's source.
     """
+
+    INSTALLED = {"golang": "2:1.22", "infrahouse-toolkit": "2.77.0-1"}
+    ROW = " infrahouse-toolkit | 2.77.0-1 | https://release-noble.infrahouse.com noble/main amd64 Packages\n"
+    SOURCE = "/etc/apt/sources.list.d/runnerd-infrahouse-release.sources"
+    #: apt's options that leave it that source alone, and no cache of the others.
+    SCOPE = [
+        "-o",
+        f"Dir::Etc::sourcelist={SOURCE}",
+        "-o",
+        "Dir::Etc::sourceparts=-",
+        "-o",
+        "Dir::Cache::pkgcache=",
+        "-o",
+        "Dir::Cache::srcpkgcache=",
+    ]
+    UPDATE = [
+        "sudo",
+        "apt-get",
+        *SCOPE,
+        "-o",
+        "APT::Get::List-Cleanup=0",
+        "-o",
+        "DPkg::Lock::Timeout=120",
+        "update",
+    ]
+    MADISON = ["apt-cache", *SCOPE, "madison"]
+    DPKG = ["dpkg-query", "--show", "--showformat=${db:Status-Status} ${Version}"]
+    DOCKER = ["docker", "run", "--rm", "--pull=never", "--entrypoint=true"]
 
     def __init__(
         self,
-        installed: Dict[str, str],
-        images: Set[str],
-        madison: Dict[str, str],
+        installed: Optional[Dict[str, str]] = None,
+        images: Iterable[str] = ("postgres:18",),
+        offered: Optional[Dict[str, str]] = None,
         update: str = "Reading package lists...",
+        exits: Optional[Dict[str, int]] = None,
+        has_source: bool = True,
     ) -> None:
-        self._installed = installed
-        self._images = images
-        self._madison = madison
+        self._installed = self.INSTALLED if installed is None else installed
+        self._images = set(images)
+        self._offered = {"infrahouse-toolkit": self.ROW} if offered is None else offered
         self._update = update
+        self._exits = exits or {}
+        self._has_source = has_source
+        self._updated = False
 
-    def run(self, *command: str) -> Tuple[int, str]:
+    # --- Public properties ---
+
+    @property
+    def results(self) -> Dict[str, str]:
+        """
+        :return: What the checks of the slot's contents say, by their names.
+        """
+        lines: List[str] = []
+        contents = json.loads(
+            (Path(__file__).resolve().parent.parent / Main.CONTENTS).read_text(
+                encoding="utf-8"
+            )
+        )
+        with (
+            mock.patch("subprocess.run", self._run),
+            mock.patch("pathlib.Path.is_file", return_value=self._has_source),
+            mock.patch("builtins.print", lambda line, flush: lines.append(line)),
+        ):
+            try:
+                SlotContents(contents).checks.run()
+            except CheckFailed:
+                # The lines say which.
+                assert any("WRONG" in line for line in lines), lines
+            else:
+                assert not any("WRONG" in line for line in lines), lines
+        return Checks.parse("\n".join(lines))
+
+    # --- Private methods ---
+
+    def _answer(self, command: List[str]) -> Tuple[int, str]:
         """
         :param command: A command.
+        :return: Its exit code when nothing is wrong with it, and what it prints.
+        :raises AssertionError: If the slot has no answer to it.
+        """
+        if command == self.UPDATE:
+            self._updated = True
+            return 0, self._update
+        *asked, last = command
+        if asked == self.MADISON:
+            assert self._updated, "apt-cache was asked before the source was read"
+            return 0, self._offered.get(last, "")
+        if asked == self.DPKG:
+            version = self._installed.get(last)
+            return (0, f"installed {version}") if version else (1, "no packages found")
+        if asked == self.DOCKER:
+            return (0, "") if last in self._images else (125, "No such image")
+        raise AssertionError(f"Not a command of the checks: {command}")
+
+    def _run(self, command: Sequence[str], **options: Any) -> CompletedProcess:
+        """
+        Stands in for ``subprocess.run``.
+
+        :param command: A command.
+        :param options: ``subprocess.run``'s own.
         :return: Its exit code, and what it prints.
         """
-        package = command[-1]
-        if command[0] == "dpkg-query":
-            version = self._installed.get(package)
-            return (0, f"installed {version}") if version else (1, "no packages found")
-        if command[0] == "docker":
-            return (0, "") if package in self._images else (125, "No such image")
-        if command[0] == "apt-cache":
-            return 0, self._madison.get(package, "")
-        return 0, self._update
-
-
-CONTENTS = json.loads(
-    (Path(__file__).resolve().parent.parent / Main.CONTENTS).read_text(encoding="utf-8")
-)
-MADISON = " infrahouse-toolkit | 2.77.0-1 | https://release-noble.infrahouse.com noble/main amd64 Packages\n"
-
-
-def contents_of(slot: Slot, has_source: bool = True) -> Dict[str, str]:
-    """
-    :param slot: A slot.
-    :param has_source: Whether it has the repository's source.
-    :return: What the checks of its contents say.
-    """
-    lines: List[str] = []
-    with mock.patch.object(SlotContents, "_output", staticmethod(slot.run)):
-        with mock.patch("pathlib.Path.is_file", return_value=has_source):
-            with mock.patch("builtins.print", lambda line, flush: lines.append(line)):
-                SlotContents(CONTENTS).checks.run()
-    return Checks.parse("\n".join(lines))
+        assert options["check"] is False and options["timeout"] > 0, options
+        code, output = self._answer(list(command))
+        return CompletedProcess(command, self._exits.get(command[0], code), output)
 
 
 @pytest.mark.parametrize(
-    "slot, has_source, wrong",
+    "slot, wrong",
     [
+        pytest.param(Slot(), {}, id="as-it-should-be"),
         pytest.param(
-            Slot(
-                {"golang": "2:1.22", "infrahouse-toolkit": "2.77.0-1"},
-                {"postgres:18"},
-                {"infrahouse-toolkit": MADISON},
-            ),
-            True,
-            set(),
-            id="as-it-should-be",
-        ),
-        pytest.param(
-            Slot(
-                {"infrahouse-toolkit": "2.77.0-1"},
-                set(),
-                {"infrahouse-toolkit": MADISON},
-            ),
-            True,
-            {"package golang", "image postgres:18"},
+            Slot(installed={"infrahouse-toolkit": "2.77.0-1"}, images=()),
+            {
+                "package golang": "not installed",
+                "image postgres:18": "docker exited 125",
+            },
             id="no-package-and-no-image",
         ),
         pytest.param(
-            Slot(
-                {"golang": "2:1.22", "infrahouse-toolkit": "2.77.0-1"},
-                {"postgres:18"},
-                {"infrahouse-toolkit": MADISON},
-                update="E: The repository isn't signed.",
-            ),
-            True,
-            {"apt repository infrahouse-release"},
+            Slot(update="E: The repository isn't signed."),
+            {REPOSITORY: "apt-get update has 1 errors"},
             id="apt-refuses-the-repository",
         ),
         pytest.param(
-            Slot(
-                {"golang": "2:1.22", "infrahouse-toolkit": "2.77.0-1"},
-                {"postgres:18"},
-                {"infrahouse-toolkit": MADISON.replace("release-noble", "other")},
-            ),
-            True,
-            {"apt repository infrahouse-release"},
-            id="the-package-is-from-elsewhere",
+            Slot(exits={"sudo": 100}),
+            {REPOSITORY: "apt-get exited 100"},
+            id="apt-get-fails",
+        ),
+        pytest.param(
+            Slot(exits={"apt-cache": 100}),
+            {REPOSITORY: "apt-cache exited 100"},
+            id="a-row-and-then-an-error",
+        ),
+        pytest.param(
+            Slot(offered={}),
+            {REPOSITORY: "none of the pool's packages came from it"},
+            id="only-another-source-has-the-package",
         ),
         pytest.param(
             Slot(
-                {"golang": "2:1.22", "infrahouse-toolkit": "2.77.0-1"},
-                {"postgres:18"},
-                {"infrahouse-toolkit": MADISON},
+                offered={
+                    "infrahouse-toolkit": Slot.ROW.replace("release-noble", "other")
+                }
             ),
-            False,
-            {"apt repository infrahouse-release"},
-            id="no-source",
+            {REPOSITORY: "none of the pool's packages came from it"},
+            id="the-package-is-from-elsewhere",
+        ),
+        pytest.param(
+            Slot(offered={"infrahouse-toolkit": Slot.ROW.replace("2.77", "2.78")}),
+            {REPOSITORY: "none of the pool's packages came from it"},
+            id="another-version",
+        ),
+        pytest.param(
+            Slot(has_source=False), {REPOSITORY: "it has no source"}, id="no-source"
+        ),
+        pytest.param(
+            Slot(exits={"dpkg-query": 2}),
+            {
+                "package golang": "dpkg-query exited 2",
+                "package infrahouse-toolkit": "dpkg-query exited 2",
+                REPOSITORY: "dpkg-query exited 2",
+            },
+            id="dpkg-fails",
         ),
     ],
 )
-def test_a_slots_contents(slot: Slot, has_source: bool, wrong: Set[str]) -> None:
-    """Each of the pool's contents is looked for, and what isn't there is wrong."""
-    results = contents_of(slot, has_source)
+def test_a_slots_contents(slot: Slot, wrong: Dict[str, str]) -> None:
+    """Each of the pool's contents is looked for, and what isn't there, or can't be told, is wrong."""
+    results = slot.results
     assert set(results) == {
         "package golang",
         "package infrahouse-toolkit",
-        "apt repository infrahouse-release",
+        REPOSITORY,
         "image postgres:18",
     }
-    assert {name for name, text in results.items() if "WRONG" in text} == wrong
+    assert {
+        name: text for name, text in results.items() if not text.startswith("ok: ")
+    } == {name: f"WRONG: {text}" for name, text in wrong.items()}
+
+
+def test_a_command_that_doesnt_end(capsys: pytest.CaptureFixture) -> None:
+    """It is wrong, and the next checks run."""
+    contents = {
+        "packages": ["golang"],
+        "apt_repositories": [],
+        "prepull_images": ["one"],
+    }
+    with mock.patch(
+        "subprocess.run", side_effect=TimeoutExpired(["10.0.0.1"], SlotContents.TIMEOUT)
+    ):
+        with pytest.raises(CheckFailed, match="^2 of 2 "):
+            SlotContents(contents).checks.run()
+    assert capsys.readouterr().out.splitlines() == [
+        "runnerd-slot: package golang: WRONG: dpkg-query didn't end in 180 s",
+        "runnerd-slot: image one: WRONG: docker didn't end in 180 s",
+    ]
+
+
+@pytest.mark.parametrize("error, code", [(None, 0), (CheckFailed("1 of 2"), 1)])
+def test_the_commands_exit_code(error: Optional[Exception], code: int) -> None:
+    """A check that went wrong fails the job's step."""
+    checks = mock.Mock()
+    checks.run.side_effect = error
+    with mock.patch.object(Main, "checks", return_value=checks) as chosen:
+        if code:
+            with pytest.raises(SystemExit, match="Failed: 1 of 2"):
+                Main.run(["reach"])
+        else:
+            Main.run(["reach"])
+    chosen.assert_called_once_with("reach")
 
 
 def test_nothing_else_to_check() -> None:
