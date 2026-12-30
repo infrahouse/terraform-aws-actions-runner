@@ -75,9 +75,7 @@ class HostStart:
     )
 
     def __init__(self, log: str, booted: datetime) -> None:
-        self._lines = [
-            self._COLOR_RE.sub("", line).rstrip() for line in log.splitlines()
-        ]
+        self._lines = self.clean(log)
         self._booted = booted
 
     # --- Public properties ---
@@ -100,6 +98,13 @@ class HostStart:
             if match := self._STARTED_RE.search(line):
                 return self._utc(match["time"])
         raise AssertionError(f"The host command didn't start runnerd: {self._lines}")
+
+    @property
+    def lines(self) -> List[str]:
+        """
+        :return: The log's lines, without colors.
+        """
+        return list(self._lines)
 
     @property
     def puppet_ended(self) -> datetime:
@@ -209,6 +214,14 @@ class HostStart:
             took * 2 < first_took
         ), f"The download took {took} s, and the build and the upload {first_took} s: hardly a difference"
         return report
+
+    @classmethod
+    def clean(cls, log: str) -> List[str]:
+        """
+        :param log: A bootstrap's log.
+        :return: Its lines, without Puppet's colors.
+        """
+        return [cls._COLOR_RE.sub("", line).rstrip() for line in log.splitlines()]
 
     def step_began(self, name: str = "") -> datetime:
         """

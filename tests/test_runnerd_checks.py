@@ -1080,6 +1080,8 @@ class HostLogs:
 
     NAME = "/runnerd/actions-runner-runnerd-AbC123"
     TAGS = {"service": "actions-runner", "created_by": "somebody"}
+    #: How many lines of a stream one answer has.
+    PAGE = 2
     MODULE_GRANTS = frozenset({("CreateLogStream", "own"), ("PutLogEvents", "own")})
 
     def __init__(
@@ -1115,6 +1117,20 @@ class HostLogs:
         return NEW
 
     # --- Public methods ---
+
+    def check_bootstrap(self, *lines: str) -> int:
+        """
+        Run the check of what the host's agent shipped of its bootstrap's output.
+
+        :param lines: The lines that the group must have.
+        :return: How many it has.
+        :raises AssertionError: As the check does.
+        """
+        with (
+            mock.patch.object(HostLogGroup, "READ_TIMEOUT", 0),
+            mock.patch("tests.runnerd_logs.sleep"),
+        ):
+            return HostLogGroup(self, self.NAME).assert_bootstrap_shipped(NEW, lines)
 
     def check_settings(self) -> None:
         """
@@ -1193,19 +1209,31 @@ class HostLogs:
         }
 
     def get_log_events(
-        self, logGroupName: str, logStreamName: str, startFromHead: bool
+        self,
+        logGroupName: str,
+        logStreamName: str,
+        startFromHead: bool,
+        nextToken: str = "0",
     ) -> Dict:
         """
         :param logGroupName: A group.
         :param logStreamName: One of its streams.
         :param startFromHead: Whether to start with the oldest line.
-        :return: The stream's lines.
+        :param nextToken: Where to go on from.
+        :return: The stream's next lines, and the token for the ones after them: at the end, the same one again.
+        :raises ClientError: If there is no such stream.
         """
         assert startFromHead
+        if logStreamName not in self.groups[logGroupName]:
+            raise ClientError(
+                {"Error": {"Code": "ResourceNotFoundException", "Message": "No"}},
+                "GetLogEvents",
+            )
+        start = int(nextToken)
+        lines = self.groups[logGroupName][logStreamName][start : start + self.PAGE]
         return {
-            "events": [
-                {"message": line} for line in self.groups[logGroupName][logStreamName]
-            ]
+            "events": [{"message": line} for line in lines],
+            "nextForwardToken": str(start + len(lines)),
         }
 
     def list_tags_for_resource(self, resourceArn: str) -> Dict:
@@ -1340,6 +1368,91 @@ def test_a_line_that_never_arrives() -> None:
     """A write that CloudWatch Logs accepted and doesn't give back fails the check."""
     with pytest.raises(AssertionError, match="Nothing arrived"):
         HostLogs(loses_lines=True).check_writes()
+
+
+#: A bootstrap's output as the agent ships it: with Puppet's colors, on more than one page.
+SHIPPED = [
+    "Cloud-init v. 25.2 running 'init-local'",
+    "\x1b[1;33mWarning: get the slot image: done (242 s)\x1b[0m",
+    "\x1b[1;33mWarning: runnerd is started.\x1b[0m",
+    "runnerd-ready: completed the launch hook ready with CONTINUE",
+    "Cloud-init v. 25.2 finished",
+]
+#: What the test asks for of it: the first line, those that it reads of the start, and the last one.
+ASKED = [
+    "Cloud-init v. 25.2 running 'init-local'",
+    "Warning: runnerd is started.",
+    "Cloud-init v. 25.2 finished",
+]
+
+
+def test_a_shipped_bootstrap() -> None:
+    """The group has every line the test asks for, whatever page it is on."""
+    logs = HostLogs()
+    logs.groups[logs.NAME] = {f"{NEW}/bootstrap/output": SHIPPED}
+    assert logs.check_bootstrap(*ASKED) == len(SHIPPED)
+
+
+@pytest.mark.parametrize(
+    "streams, error",
+    [
+        ({}, "has 0 lines"),
+        ({f"{OLD}/bootstrap/output": SHIPPED}, "has 0 lines"),
+        ({f"{NEW}/system/syslog": SHIPPED}, "has 0 lines"),
+        ({f"{NEW}/bootstrap/output": []}, "has 0 lines"),
+        ({f"{NEW}/bootstrap/output": SHIPPED[1:]}, "init-local"),
+        ({f"{NEW}/bootstrap/output": SHIPPED[:2] + SHIPPED[3:]}, "runnerd is started"),
+        ({f"{NEW}/bootstrap/output": SHIPPED[:-1]}, "finished"),
+    ],
+    ids=[
+        "no-stream",
+        "another-host",
+        "another-file",
+        "empty",
+        "no-first-line",
+        "no-line-between",
+        "no-last-line",
+    ],
+)
+def test_a_bootstrap_that_isnt_shipped(
+    streams: Dict[str, List[str]], error: str
+) -> None:
+    """
+    A line that the group lacks fails the check, which names it.
+
+    :param streams: What the group has.
+    :param error: What the check says.
+    """
+    logs = HostLogs()
+    logs.groups[logs.NAME] = streams
+    with pytest.raises(AssertionError, match=error):
+        logs.check_bootstrap(*ASKED)
+
+
+def test_a_log_group_that_cant_be_read() -> None:
+    """Only a missing stream is one that the agent may still make: any other error ends the test at once."""
+    refused = ClientError(
+        {"Error": {"Code": "AccessDeniedException", "Message": "No"}}, "GetLogEvents"
+    )
+    logs = HostLogs()
+    with (
+        mock.patch.object(logs, "get_log_events", side_effect=refused),
+        pytest.raises(ClientError, match="AccessDeniedException"),
+    ):
+        logs.check_bootstrap(*ASKED)
+
+
+def test_the_lines_of_a_bootstrap(host: RunnerdHost) -> None:
+    """What the group is asked for: the log's first line, those of the start, and its last one, without colors."""
+    start = StartLog.of(StartLog.BUILT, 242)
+    with mock.patch.object(
+        RunnerdHost, "output", return_value=f"{SHIPPED[0]}\n{SHIPPED[-1]}\n"
+    ):
+        lines = host.bootstrap_lines(start)
+    assert (lines[0], lines[-1]) == (SHIPPED[0], SHIPPED[-1])
+    assert lines[1:-1] == start.lines
+    assert any(line.endswith(": runnerd is started.") for line in lines)
+    assert "\x1b" not in "".join(lines)
 
 
 class LogGroupPages:

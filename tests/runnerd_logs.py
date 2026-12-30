@@ -1,9 +1,9 @@
 """
-Integration checks of a runnerd pool's log group (SEC-95, slice 3), on CloudWatch Logs itself.
+Integration checks of a runnerd pool's log group (SEC-95, slices 3 and 5), on CloudWatch Logs itself.
 
-The module makes one log group for the pool's hosts, and lets their role write to it and to no other. The settings are
-read with the test's own role. The writes are tried on a host, with the host's role: what IAM's policy simulator says of
-them is in tests/runnerd_checks.py.
+The module makes one log group for the pool's hosts, and lets their role write to it and to no other. The settings, and
+what the hosts' CloudWatch agent shipped, are read with the test's own role. The writes are tried on a host, with the
+host's role: what IAM's policy simulator says of them is in tests/runnerd_checks.py.
 """
 
 import logging
@@ -11,12 +11,14 @@ import re
 import shlex
 from datetime import datetime
 from time import monotonic, sleep
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 from uuid import uuid4
 
 from botocore.client import BaseClient
+from botocore.exceptions import ClientError
 
 from tests.runnerd_host import RunnerdHost
+from tests.runnerd_start import HostStart
 
 LOG = logging.getLogger(__name__)
 
@@ -31,6 +33,8 @@ class HostLogGroup:
 
     #: The group's name: this, then the name of the pool's Auto Scaling group.
     NAME_PREFIX = "/runnerd/"
+    #: The stream with a host's bootstrap output, the contract with puppet-code's runnerd_host::cloudwatch_agent.
+    BOOTSTRAP_STREAM = "{}/bootstrap/output"
     #: How long a line may take from the host's write until CloudWatch Logs gives it back, in seconds.
     READ_TIMEOUT = 60
     READ_POLL_SECONDS = 3
@@ -50,6 +54,28 @@ class HostLogGroup:
         return self._found is not None
 
     # --- Public methods ---
+
+    def assert_bootstrap_shipped(self, instance_id: str, lines: Sequence[str]) -> int:
+        """
+        Fail unless the group has a host's bootstrap output, under the host's name.
+
+        :param instance_id: The host. It may have ended: its logs are to outlive it.
+        :param lines: Lines of that output, from its first one to its last one, without colors.
+        :return: How many lines the group has of it.
+        :raises AssertionError: If one of the lines hasn't arrived after ``READ_TIMEOUT`` seconds.
+        """
+        stream = self.BOOTSTRAP_STREAM.format(instance_id)
+        deadline = monotonic() + self.READ_TIMEOUT
+        while True:
+            shipped = HostStart.clean("\n".join(self._messages(stream)))
+            missing = [line for line in lines if line not in shipped]
+            if not missing:
+                return len(shipped)
+            assert monotonic() < deadline, (
+                f"{self._name}, stream {stream}, has {len(shipped)} lines, and not {len(missing)} of those on the "
+                f"host: {missing}"
+            )
+            sleep(self.READ_POLL_SECONDS)
 
     def assert_settings(
         self, retention_days: int, tags: Dict[str, str], hosts_since: datetime
@@ -192,12 +218,7 @@ class HostLogGroup:
         """
         deadline = monotonic() + self.READ_TIMEOUT
         while True:
-            messages = [
-                event["message"]
-                for event in self._logs.get_log_events(
-                    logGroupName=self._name, logStreamName=stream, startFromHead=True
-                )["events"]
-            ]
+            messages = self._messages(stream)
             if messages:
                 break
             assert (
@@ -307,6 +328,33 @@ class HostLogGroup:
             f"--log-group-name={group}",
             f"--log-stream-name={stream}",
         ]
+
+    def _messages(self, stream: str) -> List[str]:
+        """
+        :param stream: A stream of the group.
+        :return: Its events' messages, from every page of the answer: none if there is no such stream, which its writer
+            may still make.
+        :raises ClientError: If the stream can't be read for any other reason.
+        """
+        messages: List[str] = []
+        page: Dict[str, str] = {}
+        while True:
+            try:
+                answer = self._logs.get_log_events(
+                    logGroupName=self._name,
+                    logStreamName=stream,
+                    startFromHead=True,
+                    **page,
+                )
+            except ClientError as error:
+                if error.response["Error"]["Code"] != "ResourceNotFoundException":
+                    raise
+                return messages
+            messages += [event["message"] for event in answer["events"]]
+            # A page can be empty before the end. At the end, the token is the one that was asked with.
+            if answer["nextForwardToken"] == page.get("nextToken"):
+                return messages
+            page = {"nextToken": answer["nextForwardToken"]}
 
     @staticmethod
     def _put(group: str, stream: str, line: str) -> List[str]:

@@ -372,6 +372,16 @@ class RunnerdHost:
         assert not problems and update.rstrip().endswith("exit=0"), update
         LOG.info("%s: UTC, %s, and apt-get update works", self.instance_id, sources[0])
 
+    def bootstrap_lines(self, start: HostStart) -> List[str]:
+        """
+        :param start: The host's start, once cloud-init is done.
+        :return: The first line of the bootstrap's log, those that the start was read from, and the last one.
+        """
+        first, last = HostStart.clean(
+            self.output(f"grep . {self.CLOUD_INIT_LOG} | sed -n '1p; $p'")
+        )
+        return [first, *start.lines, last]
+
     def output(self, command: str, execution_timeout: int = 120) -> str:
         """
         :param command: A shell command for the host, run as root.

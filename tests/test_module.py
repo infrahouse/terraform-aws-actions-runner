@@ -635,6 +635,13 @@ def test_runnerd_mode(
                     old_id,
                     pool["runners_per_host"],
                 )
+                bootstrap = old_host.bootstrap_lines(old_start)
+                LOG.info(
+                    "11r: %s has the %d lines of the bootstrap's output of %s, read with the test's own role",
+                    log_group_name,
+                    log_group.assert_bootstrap_shipped(old_id, bootstrap),
+                    old_id,
+                )
 
                 slot_job.push()
                 job_runner = slot_job.wait_until_running()["runner_name"]
@@ -716,6 +723,12 @@ def test_runnerd_mode(
                     "11h: the job ended with success %s into the drain, and the host %s after the job",
                     drained,
                     ended - completed,
+                )
+
+                LOG.info(
+                    "11r: %s ended, and its bootstrap's %d lines are still there",
+                    old_id,
+                    log_group.assert_bootstrap_shipped(old_id, bootstrap),
                 )
 
                 watch.assert_registered(old_runners, until=in_service)
