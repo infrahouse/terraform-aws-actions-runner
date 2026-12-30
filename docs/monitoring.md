@@ -94,7 +94,7 @@ A runnerd pool ([runnerd mode](runnerd.md#alarms)) has none of the autoscaling a
 | Alarm | Condition | Why |
 |-------|-----------|-----|
 | `RunnerdNoListeningRunner-<name>` | `IdleRunners < 1` for 10 minutes, or no data | No runner listens for a job: the host is broken, or every slot is busy |
-| `RunnerdHostsBelowSize-<name>` | `GroupInServiceInstances < GroupDesiredCapacity` for 20 minutes with data | Spot had no capacity, or hosts fail their checks. A new pool's first host, which builds the slot image, takes about 12 with 3 runners per host; with more than about 10, a host that is still starting [can fire it](runnerd.md#how-many-runners-the-times-allow) |
+| `RunnerdHostsBelowSize-<name>` | `GroupInServiceInstances < GroupDesiredCapacity` for 20 minutes with data | Spot had no capacity, or hosts fail their checks. A new pool's first host, which builds the slot image, takes about 10 with 3 runners per host; with more than about 9, a host that is still starting [can fire it](runnerd.md#how-many-runners-the-times-allow) |
 
 Of the Lambdas, a runnerd pool has record_metric only, with its alarms below.
 
@@ -170,8 +170,8 @@ module "actions-runner" {
 - `/aws/lambda/{asg-name}_registration`
 - `/aws/lambda/{asg-name}_deregistration`
 - `/aws/lambda/{asg-name}_record_metric`
-- `/runnerd/{asg-name}`, in runnerd mode only, for the hosts' own logs. It stays empty until puppet-code ships them: see
-  [The hosts' logs](runnerd.md#the-hosts-logs)
+- `/runnerd/{asg-name}`, in runnerd mode only, for the hosts' own logs, in streams that begin with the host's instance
+  ID: see [The hosts' logs](runnerd.md#the-hosts-logs)
 
 In runnerd mode there are no registration and deregistration Lambdas, and no log groups of theirs.
 

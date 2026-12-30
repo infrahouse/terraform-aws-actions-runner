@@ -93,8 +93,8 @@ types. The module then creates:
   before the host it replaces ends.
 - **The slot image bucket**, through which the pool's hosts share the image their VMs are made from: one host builds
   it, the others download it. Its policy lets nobody replace an image that is there.
-- **A log group for the hosts' logs**, which each host may write to. Puppet ships the logs in a later part of
-  [SEC-94](https://linear.app/infrahouse/issue/SEC-94).
+- **A log group for the hosts' logs**, to which each host ships its bootstrap's output and its syslog, so that they
+  outlive it.
 - **The launch hook `ready`**, with the default result `ABANDON`. It holds a new host in `Pending:Wait` until the
   host completes it, which it does once every slot's runner has listened for a job. A host whose runners don't listen
   in time is ended and replaced, and never takes the place of one that works.

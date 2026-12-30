@@ -11,12 +11,8 @@ many, how many runners each has, and how large its disk is.
 The mode is off by default. With it off, the module creates what it always has: see
 [Upgrading to 8.0.0](upgrading.md#upgrading-to-800-hashicorpaws-633-or-later).
 
-!!! note "Until puppet-code makes the slots"
-    A host can boot an ordinary Ubuntu image, and the module gives it what it needs to make its slots: their number
-    and sizes, the bucket for their image, and the grants. The Puppet role `runnerd_host` doesn't make them yet: that
-    is part 3d of [SEC-94](https://linear.app/infrahouse/issue/SEC-94). Until puppet-code has it, a host needs an
-    image with Multipass, runnerd and the slots built in, as many as the pool's `runners_per_host`: set `ami_id` to
-    it.
+A host boots Canonical's Ubuntu image and makes its slots itself, so there is no image to make or to keep up to date.
+The pool's first host builds an image of a slot and shares it with the others through the pool's S3 bucket.
 
 ## Quick start
 
@@ -78,9 +74,9 @@ complete root module.
       can have a few more than this, never fewer.
     - `runner_vcpus` (default 2), `runner_memory_gb` (default 4), `runner_disk_gb` (default 30): the VM a job runs in:
       its vCPUs, its memory in GiB and its disk in GB. Whole numbers, 1 or more. The disk has two more limits:
-        - **Not smaller than the disk the slot image was made with**, 15 GB in SEC-91's test: runnerd can't make a slot
-          with a smaller one. The plan doesn't know the image, so it can't tell. Once hosts make their own slots, a
-          host with such a disk never gets ready.
+        - **Large enough for what is in the VM**: the system takes about 5 GB, then come `runner_packages`,
+          `runner_prepull_images` and what a job writes. The plan can't tell how much that is. On a disk that is too
+          small, the slot image can't be built, and no host gets ready.
         - **Not so large that a host's root volume is over 65536 GB**, EC2's largest gp3 volume. The plan refuses that.
     - `runner_packages`, `runner_apt_repositories`, `runner_prepull_images` (default none):
       [what a job finds in its VM](#what-a-job-finds-in-its-vm).
@@ -88,7 +84,8 @@ complete root module.
 - **`instance_type`**: the first of the group's instance types. You choose it: see
   [Instance types](#instance-types).
 - **`ami_id`**: optional. Without it, a host boots Canonical's newest image for `ubuntu_codename`, by the lookup a
-  mode-off pool uses.
+  mode-off pool uses. The role makes slots on Ubuntu 24.04, `noble`, which is the default. An image of your own must
+  be an Ubuntu 24.04 too, and needs nothing built in.
 - **`github_app_kms_key_arn`** and **`github_app_id`**: required, and no other GitHub credential. The host signs the
   App's JWT in KMS and gets an installation token with it; its role reads no secret.
 
@@ -116,6 +113,7 @@ A job's VM has what runnerd's `base.yaml` sets up: Ubuntu, Docker and the runner
 
 ```hcl
 runnerd = {
+  # golang is in Ubuntu's archive, packer and skeema are in the repository below.
   runner_packages = ["golang", "packer", "skeema"]
   runner_apt_repositories = [
     {
@@ -214,9 +212,10 @@ How to pick:
 - **Fewer, larger hosts or more, smaller ones.** Every host keeps 2 GiB and 20 GB for itself, so larger hosts carry
   more runners for the money. A Spot interruption takes all of a host's runners at once, and a pool of one host has no
   runner until its replacement listens. `runners = 6` on an xlarge is two hosts of 3, and on a 2xlarge one host of 6.
-- **Not more than about 10 runners on a host.** The module's times are for 3, and don't grow with the number. By an
-  estimate, above 10 [the alarm](#alarms) can fire for a host that is still starting, and above 40 a host can run out
-  of time and be replaced before it is ready: see [How many runners the times allow](#how-many-runners-the-times-allow).
+- **Not more than about 9 runners on a host.** The module's times are for 3, and don't grow with the number. By an
+  estimate, above 9 [the alarm](#alarms) can fire for a host that is still starting, and above 12 a host that waited
+  long for another one's image can run out of time: see
+  [How many runners the times allow](#how-many-runners-the-times-allow).
   The plan doesn't refuse it. `runners_per_host` in the `runnerd_pool` output is the number.
 - **Give `extra_instance_types` the same memory.** The type that fits the fewest runners decides for all of them: an
   xlarge beside a 2xlarge makes every host carry an xlarge's runners, and the 2xlarge's other half is paid for and
@@ -229,15 +228,17 @@ allocation strategy.
 
 ## The slot image bucket
 
-A host makes its slots from one image of a built slot, about 1.7 GB, in place of building each of them. One host of
+A host makes its slots from one image of a built slot, in place of building each of them. The image has 1.3 GB, and more
+with the pool's contents: 1.9 GB with the test's two packages and a Postgres image. One host of
 the pool builds that image and puts it in the pool's bucket, and the others download it. A lock, an object in the same
 bucket, picks the host that builds ([SEC-91](https://linear.app/infrahouse/issue/SEC-91)'s design of 2026-12-24). The
 module creates the bucket, in runnerd mode only, with
 [infrahouse/s3-bucket/aws](https://github.com/infrahouse/terraform-aws-s3-bucket): no versioning, no replica, S3's own
 encryption, all public access blocked.
 
-- **`images/`** has the slot images. An image's name is a hash of what goes into it, so new contents are a new image,
-  and a new size or number of slots isn't.
+- **`images/`** has the slot images. An image's name is a hash of what goes into it: the contents, the runner's disk,
+  and runnerd's own recipe. So new contents or another `runner_disk_gb` are a new image, and another number of
+  runners, or other vCPUs or memory, isn't.
 - **`locks/`** has the locks.
 
 **Its policy binds everybody**, an administrator and Terraform's own role included. Beside the s3-bucket module's own
@@ -268,8 +269,9 @@ first, which would refuse a plain delete of a lock, and waits a minute before it
 enforcing a deleted policy for a moment.
 
 **Add an S3 gateway endpoint to the hosts' VPC.** Without one, the hosts reach S3 through the NAT gateway, and every
-download of the image, 1.7 GB for each new host, is billed as NAT gateway data. A gateway endpoint for S3 costs
-nothing: associate it with the route tables of `subnet_ids`.
+download of the image, 1.3 GB or more for each new host, is billed as NAT gateway data. A gateway endpoint for S3 costs
+nothing: associate it with the route tables of `subnet_ids`. It doesn't take the NAT gateway's place: the hosts need the
+internet for GitHub, for the packages of Ubuntu and InfraHouse, and for the Snap Store.
 
 ## The group
 
@@ -293,9 +295,10 @@ nothing: associate it with the route tables of `subnet_ids`.
 
 What a host does before it is in service:
 
-1. cloud-init runs the bootstrap: `packages`, then Puppet with the role `runnerd_host`, which writes runnerd's config,
-   starts runnerd and installs the AWS CLI. From SEC-94's part 3d, the role first installs Multipass and runnerd, gets
-   the slot image from the pool's bucket or builds it, and makes the slots.
+1. cloud-init runs the bootstrap: `packages`, then Puppet with the role `runnerd_host`, which configures the host and
+   installs the AWS CLI. The role installs the CloudWatch agent, which ships [the host's logs](#the-hosts-logs), and
+   goes on only once the agent is up. It runs `ih-github runnerd-host`, which installs Multipass and runnerd, gets the
+   slot image from the pool's bucket or builds it, makes the slots, and starts runnerd.
 2. runnerd restores each slot from its snapshot, registers a runner for it and starts it.
 3. The bootstrap runs your `post_runcmd`, and then the module's own last command, `/usr/local/sbin/runnerd-ready`. It
    records a heartbeat, since the hook's time counts from the launch, and looks at runnerd's journal every 5 seconds
@@ -303,50 +306,159 @@ What a host does before it is in service:
    names at its start and for no other, whatever a job puts into its runner's output.
 4. It completes the hook with `CONTINUE`, and the host goes into service.
 
-On 2026-12-22, an m8i.xlarge host with 3 slots of 2 vCPUs and 4 GiB was ready 313 seconds after its boot, and in
-service 5 minutes 22 seconds after its launch. About half of that was the bootstrap, and half the wait for the slots'
-first restore, which is slower than later ones. An m7i-flex.xlarge host took 5 minutes 28 seconds. Those hosts
-booted an image with the slots built in.
+On 2026-12-30, the first m7i-flex.xlarge host of a pool with 3 runners of 2 vCPUs and 4 GiB was in service 9 minutes 9
+seconds after its launch, and its replacement 6 minutes 44 seconds after its own.
 
 ### The times of a start
 
-A host that makes its own slots takes longer, and the hook's times must fit the longest start that still has to
-succeed: a host that waits for another host's build, which dies at its end, then waits out the lock, builds the image
-itself and makes its slots. Added up for an m7i-flex.xlarge with 3 slots, in seconds:
+The module's test measured these on 2026-12-30 in us-west-2, on m7i-flex.xlarge hosts that booted Canonical's image,
+with 3 slots, and two packages, an apt repository and one image as
+[their contents](#what-a-job-finds-in-its-vm). In seconds:
 
-| Step | With the image in the bucket | An ordinary first build | The longest that must succeed |
+| Step | The first host, which builds the image | Its replacement, which downloads it | The longest start that must succeed (estimate) |
 |---|---|---|---|
-| From the launch to Puppet's end, as measured with the slots built in | 185 | 185 | 185 |
-| Install Multipass | 68 | 68 | 68 |
-| Wait for another host's build, which dies at its end | | | 232 |
-| Wait out the dead host's lock, whose lease is 60 seconds | | | 60 |
-| Download the image, or build it and upload it | 17 | 236 | 236 |
-| Make 3 slots from it | 76 | 76 | 76 |
-| **The ready script begins**, after the launch | **346** | **565** | **857** |
-| The runners listen, as measured with the slots built in | 136 | 136 | 136 |
-| **In service**, after the launch | **482**, 8 min 2 s | **701**, 11 min 41 s | **993**, 16 min 33 s |
+| From the launch to the slot image: the boot, `packages`, Puppet, the CloudWatch agent, Multipass and its bridges' names | 249 | 258 | 352 |
+| Wait for other hosts' builds that never end | | | 900 |
+| Build the image and upload it, or download it | 183 | 17 | 192 |
+| Make 3 slots from it, and start runnerd | 78 | 83 | 85 |
+| The rest of Puppet's two runs | 11 | 7 | 11 |
+| **The ready script begins**, after the launch | **521** | **365** | **1540** |
+| The runners listen, and the hook is completed | 28 | 39 | 40 |
+| **In service**, after the launch | **549**, 9 min 9 s | **404**, 6 min 44 s | **1580**, 26 min 20 s |
 
-- **The hook's 1800 seconds** count from the launch to the ready script's heartbeat: 857 at the longest, which leaves
-  943. The heartbeat starts them again.
-- **The ready script's 1200 seconds** are for the runners alone: 136 here. With every try to complete the hook, the
-  script stays under the hook's 1800.
+An earlier run of the test had 582 seconds to in service for the first host. Its replacement needed 459, because
+[a slot couldn't be made](#when-a-slot-cant-be-made) at first. Six hosts of one pool, launched together, were all in
+service after 11 minutes: one built the image, and the others waited for it. The hosts that replaced them found the
+image in the bucket, and took 386 to 428 seconds.
+
+The last column isn't measured. It adds up the slowest of each step that any of these hosts had, or an earlier one, and
+the 900 seconds that the Puppet role lets a host wait for another host's image. A host waits that long only if one
+builder after another dies. When one dies at the end of its build, the next takes over once the lock's lease of 60
+seconds is over, and is in service about 930 seconds after its launch, 15 and a half minutes.
+
+- **The hook's 1800 seconds** count from the launch to the ready script's heartbeat: 1540 at the longest, which leaves
+  260. The heartbeat starts them again.
+- **The ready script's 1200 seconds** are for the runners alone: 40 at the slowest. The rest is for a slot whose first
+  restore fails and is tried again. With every try to complete the hook, the script stays under the hook's 1800.
 - **[The alarm](#alarms) on hosts below the group's size** waits 20 minutes, so with 3 runners per host it doesn't
-  fire for a new pool's first host, nor for the longest start.
+  fire for a new pool's first host, nor for a host that takes over from one that died. It does for a host that waits
+  the whole 900 seconds: by then the pool has been short of a host for 20 minutes.
 
-The steps are SEC-91's measurements of 2026-12-24, on m7i-flex.xlarge hosts, and the first and the last line are the
-module's test of 2026-12-23, on hosts with the slots built in. No host has started this way through the module yet:
-larger hosts with more slots, and other types, will differ.
+Another instance type, more contents and more slots change the times. An image with nothing but runnerd's own setup took
+151 seconds to build, the test's about 180.
 
-When something goes wrong, the host never takes the place of one that works:
+### When a host doesn't get ready
 
-- **A slot's runner doesn't listen in 1200 seconds.** The script logs what each slot did, completes the hook with
-  `ABANDON`, and exits 1. The group ends the host and launches another.
-- **The bootstrap fails earlier**, in a package, Puppet or your `post_runcmd`. The script never runs, the hook times
-  out 1800 seconds after the launch, with `ABANDON`, and the group ends the host.
+Such a host never takes the place of one that works: the launch hook gives it up, and the group launches another. While
+the cause stays, that one fails too, and each is billed for the time it was there. [The alarm](#alarms)
+`RunnerdHostsBelowSize-<group>` fires after 20 minutes if the pool is short of a host.
 
-Until then the host answers over SSM. `/var/log/cloud-init-output.log` has the bootstrap's output, the script's lines
-starting with `runnerd-ready:`, and `journalctl -u runnerd` has the slots'. Both go with the host when the group ends
-it: [the pool's log group](#the-hosts-logs) is for them, and stays empty until Puppet ships them.
+**The group's activity** says how the launch ended:
+
+```bash
+aws autoscaling describe-scaling-activities --auto-scaling-group-name <group> \
+  --query 'Activities[].[StartTime, StatusCode, Description, StatusMessage]' --output text
+```
+
+| The launch is `Cancelled`, and the message ends with | What happened |
+|---|---|
+| `was abandoned: Heartbeat Timeout` | The ready script never ran, and the hook timed out 1800 seconds after the launch. The bootstrap failed, in Puppet, in something that it needs or in your `post_runcmd`, or the host died |
+| `was abandoned: Lifecycle Action Completed with ABANDON Result` | The ready script gave up: the bootstrap was done, and a slot's runner didn't listen in 1200 seconds. Or somebody gave the launch up by hand |
+
+**The bootstrap's log** says why. [The pool's log group](#the-hosts-logs) has it, also once the host is gone:
+
+```bash
+aws logs filter-log-events --log-group-name /runnerd/<group> --log-stream-names <instance>/bootstrap/output \
+  --filter-pattern '?ERROR ?"Error:"' --query 'events[].[message]' --output text
+```
+
+`The specified log stream does not exist` says that the host's CloudWatch agent never ran: the bootstrap failed before
+it, for example in Puppet, or [the agent itself did](#when-the-agent-fails). Then the log is only on the host, which
+stays until the hook times out. It answers over SSM, also in `Pending:Wait`:
+
+```bash
+aws ssm start-session --target <instance>
+sudo grep -aE 'ERROR|Error: ' /var/log/cloud-init-output.log
+```
+
+A failed step of `ih-github runnerd-host` is a line `<step>: failed after <seconds> s, …`. The lines before it that have
+a `|` after the command's name are the step's own output, with the reason. The bootstrap runs Puppet twice, and the
+second run goes on from the step that failed. So a failure can be there twice, or once on a host that got ready all the
+same, later by the first try. The lines that start with `runnerd-ready:` are the ready script's. The slots' are
+runnerd's, in the stream `<instance>/system/syslog`, and in `journalctl -u runnerd` on the host.
+
+A name in `packages` that apt doesn't know doesn't stop the bootstrap: the host gets ready without that package. Its log
+has the warning `Failure when attempting to install packages: […]` with all of them, and `/var/log/cloud-init.log` on
+the host says which one it was.
+
+**Puppet writes the command's lines only when the command ends.** While a host builds or waits, the log ends with
+Puppet's lines before it, on the host and in the log group. What the host does then is in the bucket and in the process
+list: a lock under `locks/` says that some host builds, and `ps -ef | grep runner-slot-image` on a host that it is at
+this step.
+
+| What the step `get the slot image` failed with | What to do |
+|---|---|
+| `runnerd's slot-image for /etc/runnerd/image.json failed: it exited 1` | The image couldn't be built. The line `[runnerd-slot-image] build failed: …` before it has the reason, such as `package <name>: apt knows no package of that exact name`. Correct `runner_packages`, `runner_apt_repositories`, `runner_prepull_images` or `runner_disk_gb`, and apply |
+| `<image> has no SHA-256 in its metadata to compare a download with`, or `What was downloaded from <image> isn't the image` | The object in the bucket is no good, and no host can replace it. Delete it: `aws s3 rm s3://<bucket>/images/<ID>.qcow2`. The next host builds the image again. If only one host says the second, look at that host's disk first |
+| `Couldn't look for <image>`, `Couldn't ask for the lock <lock>` or `Couldn't download <image>`, with S3's status and error code | S3 refused, or didn't answer three times in a row. The host doesn't build then. Look at the way to S3, the bucket's policy and the host's role |
+| `No other host published <image> in the 900 seconds that this one waits` | Other hosts had the lock all that time, and none finished. Look at those hosts |
+
+#### When a slot can't be made
+
+The step `make the slots` can fail with nothing wrong in your configuration:
+
+```
+[runnerd-3] build failed
+MultipassError: multipass launch file:///…/slot-cache/slot.qcow2 --name runnerd-3 … launch failed: …
+qemu-img: Could not open '…/vault/instances/runnerd-3/slot.qcow2': Permission denied
+```
+
+runnerd launches a host's slots at the same time, and Multipass runs `qemu-img` for each under an AppArmor profile of
+one name. By the host's log, one launch can replace the profile of another before that one's `qemu-img` has opened its
+file. 2 of some 35 hosts of the module's tests had it, and more runners on a host make it likelier. There is nothing to
+correct in the pool:
+
+- Puppet's second run makes the slots again, and the host is in service about 75 seconds later than another.
+- If that run fails too, the host never gets ready. The launch hook ends it 1800 seconds after its launch, and the
+  group launches another. To have that at once, [give the launch up by hand](#when-a-host-dies).
+
+#### When the agent fails
+
+A host whose CloudWatch agent can't be installed, or doesn't stay up, gets no slots: its Puppet run fails before
+`ih-github runnerd-host`, and the bootstrap ends there. A host without its logs would be one whose failure nobody can
+look into. The log group has nothing of it, the launch ends with `Heartbeat Timeout`, and the log on the host has
+`Exec[runnerd-host]: Skipping because of failed dependencies` after one of these:
+
+| The log on the host | What to do |
+|---|---|
+| `Package[amazon-cloudwatch-agent]/ensure: change from 'purged' to 'present' failed` | apt couldn't install the agent. Its reason is in the lines before: look at the package's repository, and at the way to it |
+| `Exec[cloudwatch-agent-up]/returns:` with `The agent doesn't stay up, or not with /etc/aws/amazon-cloudwatch-agent.json`, `The agent didn't take /etc/aws/amazon-cloudwatch-agent.json`, `The agent didn't restart` or `systemd didn't read its units again` | The agent is installed, and doesn't run as it should. The end of its unit's journal follows, with the reason. `/opt/aws/amazon-cloudwatch-agent/logs/amazon-cloudwatch-agent.log` has more |
+
+An agent that runs and can't send, because it can't reach CloudWatch Logs, is no failure: it tries again, and the host
+gets ready. Its log on the host says so.
+
+#### When a host dies
+
+A host can die by a Spot interruption or otherwise. The log group has what its agent sent until then. Of a host that
+dies while it builds the image, that is everything up to `ih-github runnerd-host`, and `<instance>/system/syslog` with
+Multipass's lines of the build. Nothing needs repair: S3 has no image until an upload is complete. What follows depends
+on when it dies:
+
+- **While the first host builds the slot image**, or in any other part of its start: the group doesn't see it. It checks
+  a host's health only once the hook is completed, so the dead one stays `Pending:Wait` until the hook times out, 1800
+  seconds after its launch. The group then launches another, which builds the image. In a pool of one host, that is no
+  runner for some 40 minutes, and `RunnerdHostsBelowSize-<group>` fires. In a larger pool, another host that waits for
+  the image takes the lock after its lease, 60 seconds at most, and builds.
+- **In service**: the group sees it within a minute or two, and launches another at once. The activity says `taken out
+  of service in response to an EC2 health check indicating it has been terminated or stopped`.
+
+To see whether a host in `Pending:Wait` is dead, look at its state in EC2. To have it replaced at once, give its launch
+up by hand. The group launched the next host about a minute later when this was tried:
+
+```bash
+aws autoscaling complete-lifecycle-action --auto-scaling-group-name <group> --instance-id <instance> \
+  --lifecycle-hook-name ready --lifecycle-action-result ABANDON
+```
 
 Both hooks are part of the group (`initial_lifecycle_hook`), so they hold its first host too, and a destroy ends them
 only with the group. Terraform gives such hooks to a new group only: see
@@ -355,20 +467,21 @@ only with the group. Terraform gives such hooks to a new group only: see
 ### How many runners the times allow
 
 [The times of a start](#the-times-of-a-start) are for 3 runners per host. The hook's 1800 seconds and the alarm's 20
-minutes are the same for any number, and the plan takes any number. Three slots took 76 seconds to make, about 25 each.
-With that for every slot more, and the rest unchanged:
+minutes are the same for any number, and the plan takes any number. Three slots took up to 85 seconds to make, about 28
+each, and their runners up to 40 to listen, 13 each. With that for every runner more, and the slowest seen of every
+other step:
 
 | Above this many runners per host | |
 |---|---|
-| About 10 | The longest start takes over 20 minutes: the alarm fires, and the host goes into service after it |
-| About 20 | An ordinary first build takes over 20 minutes too: the alarm fires for a new pool's first host |
-| About 40 | The longest start needs over 1800 seconds to its heartbeat: the group ends the host and launches another |
-| About 50 | An ordinary first build does too. The next host finds the image that the first one uploaded |
-| About 60 | A host that finds the image does too: the group launches one host after another, and each is billed |
+| About 9 | A host that takes over from one that died at the end of its build isn't in service for over 20 minutes: the alarm fires, and the host goes into service after it |
+| About 12 | A host that waits the whole 900 seconds for others, and then builds, needs over 1800 seconds to its heartbeat: the group ends it and launches another, which finds the image if any host has uploaded it |
+| About 15 | An ordinary first build takes over 20 minutes too: the alarm fires for a new pool's first host |
+| About 35 | The host that takes over from one that died needs over 1800 seconds to its heartbeat |
+| About 40 | An ordinary first build does too. The next host finds the image that the first one uploaded |
+| About 50 | A host that finds the image does too: the group launches one host after another, and each is billed |
 
-This is an estimate, not a measurement: no host has made more than 3 slots yet. A larger type may make them faster, and
-the runners' first start, 136 seconds for 3, may take longer. For more runners in all, take a smaller type, and so more
-hosts.
+This is an estimate, not a measurement: no host has made more than 3 slots yet. runnerd makes them at the same time, so
+a larger type may make them faster. For more runners in all, take a smaller type, and so more hosts.
 
 ## The termination hook
 
@@ -386,6 +499,11 @@ hosts.
   heartbeat at once and then every 5 minutes, and at the end completing the action.
 - **A destroy waits for the jobs.** `terraform destroy` ends the last hosts the same way, and gives them 30 minutes.
   If a job runs longer, the destroy fails, and a second one, once the job is over, finishes it.
+- **It waits for a host that isn't in service, too.** The launch hook holds such a host until it times out, 1800 seconds
+  after the launch: one destroy took 27 minutes for its group. To have it at once, give the launch up while Terraform
+  destroys the group, with [the command for a dead host](#when-a-host-dies). If the host then stays in
+  `Terminating:Wait`, its bootstrap failed before Puppet had set up the drain. Complete that hook too, by the same
+  command with `--lifecycle-hook-name drain --lifecycle-action-result CONTINUE`.
 
 ## The host's role
 
@@ -421,17 +539,24 @@ each caller.
 
 ## The hosts' logs
 
-A host keeps its logs on its own disk: the bootstrap's output, and the journal with runnerd's lines. It is a Spot
-instance, and when the group ends it, they are gone. That is worst for a host that never gets ready: the launch hook
-abandons it, and nobody can say why.
+A host has its logs on its own disk: the bootstrap's output, and the journal with runnerd's lines. It is a Spot
+instance, and when the group ends it, the disk goes. That is worst for a host that never gets ready, and whose logs are
+the only ones that say why.
 
 So the pool has a CloudWatch log group for its hosts, `/runnerd/<group>`, with the Auto Scaling group's name. The
-`runnerd_log_group` output has the log group's name.
+`runnerd_log_group` output has the log group's name. The Puppet role installs the CloudWatch agent on each host before
+it makes the slots, and the agent ships five files, each into a stream that begins with the host's instance ID:
 
-!!! note "Empty until puppet-code ships the logs"
-    The module makes the group, lets the hosts write to it, and names it in their facts. Sending the logs is the
-    Puppet role's, in a later part of [SEC-94](https://linear.app/infrahouse/issue/SEC-94). Until then the group stays
-    empty, and you look on the host over SSM, while it is there: see [The launch hook](#the-launch-hook).
+| Stream | File | What it has |
+|---|---|---|
+| `<instance>/bootstrap/output` | `/var/log/cloud-init-output.log` | The bootstrap's output from its first line on: the packages, Puppet, what `ih-github runnerd-host` said of each step, your `post_runcmd`, and the ready script |
+| `<instance>/system/syslog` | `/var/log/syslog` | The journal's lines: runnerd's with the runners' own output, Multipass's, the drain's and the kernel's |
+| `<instance>/auth/ssh` | `/var/log/auth.log` | What ran with `sudo`, and changes of users. A host takes no SSH |
+| `<instance>/system/packages` | `/var/log/dpkg.log` | Each package's version, and when it came |
+| `<instance>/cloudwatch/agent` | The agent's own log | What the agent couldn't read or send |
+
+A host that fails before the agent runs has nothing in the group. An agent that runs and can't reach CloudWatch Logs
+doesn't hold the host up: it tries again.
 
 - **Retention:** `cloudwatch_log_group_retention`, 365 days by default, as for the Lambdas' log groups.
 - **Encryption:** CloudWatch Logs' own, as for the Lambdas' log groups. There is no input for a KMS key.
@@ -444,19 +569,20 @@ So the pool has a CloudWatch log group for its hosts, `/runnerd/<group>`, with t
 - **The grants** are `logs:CreateLogStream` and `logs:PutLogEvents`, on that group's streams only. The host can't create
   a log group or change its retention, so the CloudWatch agent's config must set no `retention_in_days`. The role can't
   publish a metric or read EC2's tags either, so the config must have no `metrics` section.
-- **The streams' names are Puppet's.** The module makes none, and expects none.
+- **The streams' names are Puppet's.** The module makes none. Its test reads `<instance>/bootstrap/output`.
+- **The version:** puppet-code 0.1.0-1build367, of 2026-12-30, is the first that ships the logs.
 
-**What will be in it, and who can read it.** The bootstrap's output, and the journal with runnerd's lines and the
-runners' own output. They name the jobs of every repository that runs on the pool. Whoever may read logs in the AWS
-account can read them, also someone who can't see those repositories on GitHub. If that is too many people, allow
-reading logs on `/runnerd/*` only to the roles that need it. Don't deny single actions to the others: CloudWatch Logs
-has several that return events, `logs:StartLiveTail` among them, and a list of them is easily incomplete.
+**Who can read them.** The logs name the jobs of every repository that runs on the pool, and have whatever your
+`post_runcmd` prints. Whoever may read logs in the AWS account can read them, also someone who can't see those
+repositories on GitHub. If that is too many people, allow reading logs on `/runnerd/*` only to the roles that need it.
+Don't deny single actions to the others: CloudWatch Logs has several that return events, `logs:StartLiveTail` among
+them, and a list of them is easily incomplete.
 
 **A line isn't proof of what a host or a runner did:**
 
 - **A job can put any text, in any amount, into its slot's lines.** It can't call CloudWatch Logs with the host's role,
   which its VM can't reach. But runnerd copies the runner's output from a file in the VM, which the job can write to,
-  into the host's journal, and Puppet will ship that. Such a line starts with `[<slot>]` like the runner's own.
+  into the host's journal, and the agent ships that. Such a line starts with `[<slot>]` like the runner's own.
 - **Every host of the pool can write into every stream of the group**, another host's too: IAM can't hold a host to a
   stream of its own. So a stream's name says which host should have written it, and doesn't prove it.
 
@@ -473,8 +599,8 @@ Both go to the pool's SNS topic, like the mode-off alarms (`alarm_emails`, `alar
   from outside the host. No data counts as no runner.
 - **`RunnerdHostsBelowSize-<group>`**: fewer hosts in service than the group's size for twenty minutes: Spot had no
   capacity, or hosts fail their checks. Twenty, because a new pool's first host builds the slot image before it is in
-  service, about 12 minutes after its launch with 3 runners per host ([The times of a start](#the-times-of-a-start)).
-  With more than about 10, it [can fire](#how-many-runners-the-times-allow) for a host that is still starting. Only
+  service, about 10 minutes after its launch with 3 runners per host ([The times of a start](#the-times-of-a-start)).
+  With more than about 9, it [can fire](#how-many-runners-the-times-allow) for a host that is still starting. Only
   minutes with data count: a new group has none for the time before it was there, which must not fire the alarm. When
   a pool's runners are gone, `RunnerdNoListeningRunner` fires, with or without data.
 
@@ -512,10 +638,7 @@ a runner's VM.
 | `runnerd.aws_region` | string | `us-west-1` | The region of the group, of the KMS key's calls and of the log group. |
 | `runnerd.cloudwatch_log_group` | string | `/runnerd/actions-runner-runnerd-AbC123` | The log group for [the hosts' logs](#the-hosts-logs). |
 
-**Puppet doesn't read `slot_disk_gb`, `slot_image_bucket`, `packages`, `apt_repositories` and `prepull_images` before
-SEC-94's part 3d.** Until then the role checks the keys it knows, ignores these five, and takes the slots as the
-host's image has them, named `runnerd-1` and up. `slots`, `slot_vcpus` and `slot_memory_gb` it reads today, for
-runnerd's config. It doesn't read `cloudwatch_log_group` either, before the part of SEC-94 that ships the logs.
+The slots are named `runnerd-1` and up.
 
 Besides `runnerd`, the cloud-init module sets `puppet_role` (`runnerd_host`) and `puppet_environment`
 (`environment`), and the module sets `instance_role_name`, which Puppet doesn't need: a new instance role changes the

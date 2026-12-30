@@ -46,15 +46,19 @@ from tests.registration_delivery import PoolRegistrationChecks
 from tests.runnerd_bucket import SlotImageBucket
 from tests.runnerd_checks import RunnerdInputs, RunnerdPoolChecks
 from tests.runnerd_host import RunnerdHost
-from tests.runnerd_image import RunnerdTestImage
 from tests.runnerd_job import (
     RUNNER_NAME_RE,
     ListeningAnswer,
     ListeningWatch,
-    SecondImage,
     SlotJob,
 )
 from tests.runnerd_logs import HostLogGroup
+from tests.runnerd_slot_checks import (
+    Main as SlotChecks,
+    Requests,
+    SlotContents,
+    SlotReach,
+)
 
 
 @pytest.mark.parametrize("aws_provider_version", ["~> 6.0"], ids=["aws-6"])
@@ -350,11 +354,11 @@ def test_runnerd_mode(
     aws_provider_version: str,
 ) -> None:
     """
-    SEC-95, slices 2 to 4: a runnerd host takes jobs, and the group replaces it without a gap and without losing one.
+    SEC-95, slices 2 to 5: a runnerd host takes jobs, and the group replaces it without a gap and without losing one.
     The pool is the one the module works out for 3 runners of 2 vCPUs, 4 GiB and 30 GB: one host, with 125 GB.
 
-    The host boots the test's own image (tests/runnerd_image), with three built slots, through ``ami_id``: no host
-    makes its slots from the bucket's image yet (slice 5). In order, and under these letters in the log:
+    The hosts boot Canonical's image, and nothing is made for them ahead of the test: the first one builds the image
+    of its slots, and its replacement downloads that. In order of the letters, which the log has too:
 
     a. The launch hook holds the host, and once it is in service, every slot has a runner that listens.
     b. What Terraform and Auto Scaling made: the group's size and the ``runnerd_pool`` output, Spot from the group's
@@ -365,16 +369,26 @@ def test_runnerd_mode(
     c. The host converged as SEC-94's Puppet role should make it, and no GitHub token is anywhere on it.
     d. A job runs in a slot.
     e. A Puppet run during the job leaves runnerd as it was.
-    f. The group gets a new image ID while the job runs: it launches a host from it, and the old one stays in
-       service until the new one is.
+    f. The hosts get other user data while the job runs, a marker file's: the group launches a host with it, and the
+       old one stays in service until the new one is. The slots' contents are the same, and so is their image.
     g. All that time, GitHub lists a listening runner of the pool. And from the group's creation on, the alarm on
        hosts below its size has not fired: not while the first host started, nor during the replacement.
     h. The old host drains: the job finishes there, and then the host ends.
-    i. The two hosts, of one image, leave each other's runners alone.
+    i. The two hosts leave each other's runners alone.
     j. After the destroy, no runner of the pool is left.
     k. The destroy took the bucket, with an image and a lock that the test left in it.
     l. The destroy took the log group, with a line in it that the new host wrote, with its own role, just before the
        destroy. The same write to a log group of the test's own was refused.
+    m. The first host built the slot image and uploaded it: the bucket has it, with the SHA-256 of the host's own copy,
+       and no lock.
+    n. The first host's slots are the pool's: three, with a runner's vCPUs, memory and disk.
+    o. The job found the pool's packages, apt repository and pulled image in its slot. And it reached DNS, the internet
+       and AWS's API from there, but no metadata token, nor the host, the VPC's resolver or another slot: each of them
+       answered the same request from the host itself.
+    p. The second host downloaded the first one's image, and built none.
+    q. How long each of the two took from its launch to Puppet's end, to the ready script's start and to in service.
+    r. The log group has the first host's bootstrap output, by its first line, its last one and those that the start is
+       read from: while the host was in service, and still after its end.
 
     :param service_network: The outputs of pytest-infrahouse's network, with the pool's subnets.
     :param test_role_arn: The role the test's AWS provider assumes, if any.
@@ -395,21 +409,11 @@ def test_runnerd_mode(
         "runners": slots,
         "root_volume_size": 125,
     }
-    # What a job finds in its VM. Here it reaches the host's facts only: the test's image has its slots built in.
-    contents = {
-        "packages": ["golang", "infrahouse-toolkit"],
-        "apt_repositories": [
-            {
-                "name": "infrahouse-release",
-                "url": "https://release-noble.infrahouse.com/",
-                "suite": "noble",
-                "components": ["main"],
-                "key_url": "https://release-noble.infrahouse.com/DEB-GPG-KEY-release-noble.infrahouse.com",
-                "key_fingerprint": "F251F649638B680236DCF9BB8FF1CE88CA0D5F6D",
-            }
-        ],
-        "prepull_images": ["postgres:18"],
-    }
+    terraform_module_dir = osp.join(TERRAFORM_ROOT_DIR, "runnerd")
+    # What a job finds in its VM. The job reads the same file, to look for it.
+    contents = json.loads(
+        (Path(REPO_ROOT) / SlotChecks.CONTENTS).read_text(encoding="utf-8")
+    )
     s3_client = boto3_session.client("s3", region_name=aws_region)
     bucket: Optional[SlotImageBucket] = None
     log_group: Optional[HostLogGroup] = None
@@ -419,15 +423,14 @@ def test_runnerd_mode(
     assert (
         len(instance_types) >= 4
     ), f"Too few candidate instance types have nested virtualization in {aws_region}: {instance_types}"
-    image = RunnerdTestImage(ec2_client).latest
-    second_image = SecondImage(ec2_client, image)
+    # Of the first host, and of its replacement.
+    markers = ("first", "second")
     slot_job = SlotJob(github_token)
     # By the job's own label, which the test knows before the pool has an installation ID.
     runners = PoolRunners(
         GitHubActions(GitHubAuth(github_token, GITHUB_ORG_NAME)), slot_job.branch
     )
 
-    terraform_module_dir = osp.join(TERRAFORM_ROOT_DIR, "runnerd")
     for leftover in (".terraform", ".terraform.lock.hcl"):
         leftover_path = osp.join(terraform_module_dir, leftover)
         if osp.isdir(leftover_path):
@@ -453,7 +456,7 @@ def test_runnerd_mode(
         github_app_id          = {GH_APP_ID}
         github_app_kms_key_arn = "{github_app_kms_key_arn}"
         subnet_ids             = {json.dumps(service_network["subnet_private_ids"]["value"])}
-        ami_id                 = "{image["ImageId"]}"
+        host_marker            = "{markers[0]}"
         instance_type          = "{instance_types[0]}"
         extra_instance_types   = {json.dumps(instance_types[1:])}
         architecture           = "{platform.machine()}"
@@ -498,6 +501,7 @@ def test_runnerd_mode(
                 checks.assert_spot_from_group(
                     old_id, instance_types, hosts=pool["hosts"]
                 )
+                checks.assert_canonical_image(old_id)
                 checks.assert_host(old_id, pool["root_volume_size"])
                 checks.assert_no_inbound_rule(old_id)
                 # The module's outputs for the two Lambdas are null in runnerd mode, and Terraform keeps no root
@@ -594,6 +598,17 @@ def test_runnerd_mode(
                     hosts_since=group["CreatedTime"],
                 )
                 bucket = SlotImageBucket(s3_client, bucket_name)
+                # Before the test writes to the bucket itself.
+                old_start = old_host.report_start()
+                built = old_start.assert_built()
+                old_image = old_host.slot_image_file
+                bucket.assert_host_image(built.image_id, *old_image)
+                LOG.info(
+                    "11m: %s built the slot image in %.0f s and uploaded it in %.0f s, and the bucket has it",
+                    old_id,
+                    built.seconds["built"],
+                    built.seconds["uploaded"],
+                )
                 bucket.assert_lifecycle()
                 bucket.assert_private()
                 bucket.assert_policy()
@@ -614,6 +629,19 @@ def test_runnerd_mode(
                 old_host.assert_no_token()
                 old_host.assert_utc_and_sources()
                 LOG.info("11c: steps 1, 2 and 5 of the acceptance run passed")
+                old_host.assert_slots(runnerd_facts)
+                LOG.info(
+                    "11n: %s has %d slots of a runner's size",
+                    old_id,
+                    pool["runners_per_host"],
+                )
+                bootstrap = old_host.bootstrap_lines(old_start)
+                LOG.info(
+                    "11r: %s has the %d lines of the bootstrap's output of %s, read with the test's own role",
+                    log_group_name,
+                    log_group.assert_bootstrap_shipped(old_id, bootstrap),
+                    old_id,
+                )
 
                 slot_job.push()
                 job_runner = slot_job.wait_until_running()["runner_name"]
@@ -621,6 +649,8 @@ def test_runnerd_mode(
                     RUNNER_NAME_RE.match(job_runner)["host"] == old_id
                 ), f"The job runs on {job_runner}, not on {old_id}"
                 LOG.info("11d: the job runs on %s", job_runner)
+                slot_job.wait_until_checked()
+                old_host.assert_control()
 
                 runnerd_pid = old_host.runnerd_pid
                 puppet_exit = old_host.run_puppet()
@@ -631,7 +661,6 @@ def test_runnerd_mode(
                     runnerd_pid,
                 )
 
-                second_image_id = second_image.register()
                 old_runners = {
                     runner.name
                     for runner in runners.snapshot()
@@ -640,10 +669,14 @@ def test_runnerd_mode(
                 watch = ListeningWatch(runners, slots)
                 watch.start()
                 try:
-                    # From before the apply: GitHub has answered once when the new image ID is written.
+                    # From before the apply: GitHub has answered once when the new marker is written.
                     watch.wait_for_first_answer()
                     tfvars_path.write_text(
-                        tfvars.replace(image["ImageId"], second_image_id)
+                        re.sub(
+                            rf'(host_marker +=) "{markers[0]}"',
+                            rf'\1 "{markers[1]}"',
+                            tfvars,
+                        )
                     )
                     with terraform_apply(
                         terraform_module_dir, destroy_after=False, json_output=False
@@ -652,11 +685,12 @@ def test_runnerd_mode(
                     in_service = monotonic()
                     new_host = RunnerdHost(boto3_session, aws_region, new_id)
                     listening = assert_slots_listen(runners, new_host, slots, labels)
-                    assert checks.image_id(new_id) == second_image_id
+                    for host, marker in zip((old_host, new_host), markers):
+                        assert host.output("cat /etc/runnerd-test-marker") == marker
                     LOG.info(
-                        "11f: %s runs %s and is in service, with %s listening; %s was in service until then",
+                        "11f: %s has the new user data and is in service, with %s listening; %s was in service until "
+                        "then",
                         new_id,
-                        second_image_id,
                         listening,
                         old_id,
                     )
@@ -691,9 +725,43 @@ def test_runnerd_mode(
                     ended - completed,
                 )
 
+                LOG.info(
+                    "11r: %s ended, and its bootstrap's %d lines are still there",
+                    old_id,
+                    log_group.assert_bootstrap_shipped(old_id, bootstrap),
+                )
+
                 watch.assert_registered(old_runners, until=in_service)
                 new_host.assert_leaves_runners_alone(old_id)
                 LOG.info("11i: neither host took the other's runners")
+
+                slot_job.assert_checked(
+                    SlotContents(contents).checks.names
+                    + SlotReach([], Requests()).reach.names
+                )
+                LOG.info(
+                    "11o: the job found the pool's contents in its slot, and reached from there what it may and "
+                    "nothing else"
+                )
+                new_start = new_host.report_start()
+                downloaded = new_start.assert_downloaded(old_start)
+                assert new_host.slot_image_file == old_image
+                LOG.info(
+                    "11p: %s downloaded that image in %.0f s, and built none",
+                    new_id,
+                    downloaded.seconds["downloaded"],
+                )
+                for host_id, start, how in (
+                    (old_id, old_start, "built its slot image"),
+                    (new_id, new_start, "downloaded it"),
+                ):
+                    LOG.info(
+                        "11q: %s, which %s, with %d failed steps, took from its launch, in seconds: %s",
+                        host_id,
+                        how,
+                        len(start.failures),
+                        start.times(*checks.launched_and_in_service(host_id)),
+                    )
 
                 line = log_group.assert_written_by(new_host, aws_region)
                 LOG.info(
@@ -722,15 +790,12 @@ def test_runnerd_mode(
             ), "The log group is still there"
             LOG.info("11l: the destroy took the log group, with the host's line in it")
     finally:
-        # Each of these, whatever happened before it. The pool uses the second image until it is destroyed.
+        # Each of these, whatever happened before it.
         try:
             slot_job.delete_branch()
         finally:
             if not keep_after:
-                try:
-                    runners.deregister_all()
-                finally:
-                    second_image.deregister()
+                runners.deregister_all()
 
 
 def assert_slots_listen(
@@ -2277,32 +2342,26 @@ def test_runnerd_root_volume_is_no_smaller_than_the_images(
     SEC-95, slice 4: with ``ami_id`` set, a host boots that image, and its root volume is never smaller than the
     image's own, which a launch template can't ask for.
 
-    The image is the runnerd test's own, whose volume is larger than what one small runner asks for.
+    The image is one of Amazon's, whose volume is larger than what one small runner asks for. Nothing boots it.
 
     :param runnerd_pool_root: Directory with the initialized root module, which passes the output on.
     :param boto3_session: Session with the test role's credentials.
     :param aws_region: The test's region.
     """
-    image = RunnerdTestImage(boto3_session.client("ec2", region_name=aws_region)).latest
-    image_volume = next(
-        mapping["Ebs"]["VolumeSize"]
-        for mapping in image["BlockDeviceMappings"]
-        if mapping["DeviceName"] == image["RootDeviceName"]
-    )
+    inputs = RunnerdInputs(boto3_session, aws_region)
+    image_id, image_volume = inputs.large_image
     # 20 GB for the host, and 1 + 5 GB for its one runner.
-    assert image_volume > 26, image
+    assert image_volume > 26, (image_id, image_volume)
     pool = RunnerdPool("m7i-flex.xlarge", 1, (1, 1, 1), 1, 1, image_volume)
     _write_validation_root(
         runnerd_pool_root,
-        {**pool.arguments, "ami_id": image["ImageId"]},
+        {**pool.arguments, "ami_id": image_id},
         RUNNERD_CREDENTIALS,
         aws_region=aws_region,
         outputs=["runnerd_pool"],
     )
-    planned = RunnerdPool.planned(
-        runnerd_pool_root, RunnerdInputs(boto3_session, aws_region).aws_credentials
-    )
-    assert planned == pool.output, (image, planned)
+    planned = RunnerdPool.planned(runnerd_pool_root, inputs.aws_credentials)
+    assert planned == pool.output, (image_id, planned)
 
 
 @pytest.mark.parametrize(

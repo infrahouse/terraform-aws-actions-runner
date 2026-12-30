@@ -4,7 +4,10 @@ variable "region" {
 }
 
 variable "environment" {
-  description = "Environment name, e.g. production. The module passes it on to Puppet."
+  description = <<-EOT
+    Environment name: development, sandbox or production. Puppet configures the hosts from puppet-code's environment
+    of that name.
+  EOT
   type        = string
 }
 
@@ -15,7 +18,8 @@ variable "github_org_name" {
 
 variable "subnet_ids" {
   description = <<-EOT
-    Private subnets for the hosts. They need a NAT gateway (or VPC endpoints) to reach GitHub and the AWS APIs.
+    Private subnets for the hosts. They need a way out to the internet, through a NAT gateway: the hosts reach
+    GitHub, package archives and the Snap Store besides the AWS APIs.
   EOT
   type        = list(string)
 }
@@ -27,9 +31,8 @@ variable "alarm_emails" {
 
 variable "ami_id" {
   description = <<-EOT
-    ID of the image the hosts boot. Leave it out for Canonical's newest Ubuntu 24.04: a host then installs Multipass
-    and runnerd and makes its own slots, which needs the puppet-code release with SEC-94's part 3d. Until that
-    release, set it to an image that has Multipass, runnerd and the slots built in.
+    ID of the image the hosts boot. Leave it out for Canonical's newest Ubuntu 24.04: a host installs Multipass and
+    runnerd and makes its slots itself. Set it to boot an Ubuntu 24.04 image of your own.
   EOT
   type        = string
   default     = null
@@ -78,8 +81,13 @@ variable "github_app_id" {
 }
 
 variable "puppet_hiera_config_path" {
-  description = "Path, on the host, to the hiera.yaml of your Puppet data."
+  description = <<-EOT
+    Path, on the host, to the hiera.yaml of the Puppet data. Leave it out for puppet-code's, which every host installs.
+    Set it to use your own, from one of packages.
+  EOT
   type        = string
+  # The module's own default.
+  default = "{root_directory}/environments/{environment}/hiera.yaml"
 }
 
 variable "packages" {

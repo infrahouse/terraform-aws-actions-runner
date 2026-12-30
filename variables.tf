@@ -11,9 +11,8 @@ variable "allowed_drain_time" {
 
 variable "ami_id" {
   description = <<-EOT
-    AMI id for EC2 instances. By default, latest Ubuntu var.ubuntu_codename, with enable_runnerd too. A runnerd host
-    on that image makes its own slots, which needs the puppet-code release with SEC-94's part 3d: until then, give a
-    runnerd pool an image with the slots built in.
+    AMI id for EC2 instances. By default, latest Ubuntu var.ubuntu_codename, with enable_runnerd too: a runnerd host
+    makes its slots itself, and needs nothing in its image.
   EOT
   type        = string
   default     = null
@@ -105,8 +104,8 @@ variable "runnerd" {
     - runner_vcpus, runner_memory_gb, runner_disk_gb: the VM a job runs in: its vCPUs, its memory in GiB and its disk
       in GB. A host keeps 2 GiB of memory for itself and shares its vCPUs: at most two runner vCPUs for each of its
       own. Every instance type must have runner_vcpus vCPUs or more, and memory for one runner beside those 2 GiB.
-      runner_disk_gb must not be smaller than the disk that the slot image was made with (15 GB in SEC-91's test). The
-      plan can't tell: once hosts make their own slots, a host with a smaller one never gets ready.
+      The disk must hold the system, about 5 GB, and runner_packages and runner_prepull_images, besides what a job
+      writes. The plan can't tell: on a smaller one the slot image can't be built, and no host gets ready.
     - runner_packages, runner_apt_repositories, runner_prepull_images: what a job finds in its VM besides what
       runnerd's base.yaml sets up: Debian packages, the apt repositories they come from, each with the full
       fingerprint of its key, and images that docker pulls ahead of the jobs. They have the form of runnerd's config

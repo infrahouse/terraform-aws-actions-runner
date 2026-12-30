@@ -213,7 +213,7 @@ module "actions_runner" {
     runner_vcpus         = 2
     runner_memory_gb     = 4
     runner_disk_gb       = 30
-    runner_packages      = ["golang", "packer"]
+    runner_packages      = ["golang", "postgresql-client"]
     extra_instance_types = ["m7i.xlarge"]
   }
 
