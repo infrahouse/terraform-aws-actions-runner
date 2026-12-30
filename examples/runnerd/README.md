@@ -30,34 +30,37 @@ It creates no registration Lambdas, no warm pool, no SSH key and no inbound rule
 
 ## Prerequisites
 
-- Private subnets with a NAT gateway, or VPC endpoints (KMS, SSM and Auto Scaling among them), and an S3 gateway
-  endpoint: without one, every download of the image, 1.3 GB or more, is billed as NAT gateway data.
+- Private subnets with a way out to the internet, through a NAT gateway. A host installs packages from Ubuntu's and
+  InfraHouse's archives and Multipass from the Snap Store, and it and its runners talk to GitHub. VPC endpoints reach
+  AWS's own services only, so they can't take the NAT gateway's place.
 - A GitHub App installed in the organization with the organization's Self-hosted runners permission, read and write,
   and its private key imported into a KMS key in the region: follow infrahouse-core's runbook
   [GitHub App key in KMS](https://infrahouse-core.readthedocs.io/en/stable/github_app_kms.html).
   If the key's policy names the roles that may sign, as
   [GitHub App key in KMS](../../README.md#github-app-key-in-kms) in the module's README shows, add the pool's
   `runner_role_arn`.
-- Puppet code with the `runnerd_host` role, which reads the module's `runnerd` facts
-  ([runnerd mode](https://infrahouse.github.io/terraform-aws-actions-runner/runnerd/#the-hosts-puppet-role-and-facts)),
-  and Hiera data at `puppet_hiera_config_path`, for instance in a package listed in `packages`.
+- An `environment` that the hosts' Puppet code has: `development`, `sandbox` or `production`. Every host installs
+  InfraHouse's [puppet-code](https://github.com/infrahouse/puppet-code), which has the `runnerd_host` role and its data
+  for each of the three. There is nothing of Puppet's to provide.
 
 ## Usage
 
 Create a `terraform.tfvars`:
 
 ```hcl
-region                   = "us-west-2"
-environment              = "production"
-github_org_name          = "your-org"
-subnet_ids               = ["subnet-0123456789abcdef0", "subnet-0fedcba9876543210"]
-alarm_emails             = ["oncall@example.com"]
-runner_packages          = ["golang", "packer"]
-github_app_kms_key_arn   = "arn:aws:kms:us-west-2:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
-github_app_id            = 123456
-puppet_hiera_config_path = "/opt/your-puppet-data/environments/production/hiera.yaml"
-packages                 = ["your-puppet-data"]
+region                 = "us-west-2"
+environment            = "production"
+github_org_name        = "your-org"
+subnet_ids             = ["subnet-0123456789abcdef0", "subnet-0fedcba9876543210"]
+alarm_emails           = ["oncall@example.com"]
+runner_packages        = ["golang", "postgresql-client"]
+github_app_kms_key_arn = "arn:aws:kms:us-west-2:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+github_app_id          = 123456
 ```
+
+Both packages are in Ubuntu 24.04's own archive. A package that isn't, such as HashiCorp's `packer`, needs its
+repository in `runner_apt_repositories` too: without it, the image of the runners' VMs can't be built, and no host gets
+ready.
 
 Then:
 
@@ -72,3 +75,19 @@ anything. It shows `runnerd_pool`, the hosts the module worked out: read it befo
 
 There is no image to make. `terraform apply` ends before the hosts are ready: the first one builds the image of the
 runners' VMs, and is in service about 10 minutes after its launch.
+
+## Options
+
+- **An S3 gateway endpoint** in the hosts' VPC, associated with the route tables of `subnet_ids`. It costs nothing.
+  Without one, every download of the image of the runners' VMs, 1.3 GB or more, is billed as NAT gateway data.
+- **Your own Hiera data** in place of puppet-code's, in a package that the hosts can install:
+
+  ```hcl
+  packages                 = ["your-puppet-data"]
+  puppet_hiera_config_path = "/opt/your-puppet-data/environments/production/hiera.yaml"
+  ```
+
+  It must have what puppet-code's
+  [runnerd_host.yaml](https://github.com/infrahouse/puppet-code/blob/main/environments/production/data/runnerd_host.yaml)
+  has, which is what makes a host a runnerd host.
+- **An image of your own**, an Ubuntu 24.04 one, in `ami_id`.

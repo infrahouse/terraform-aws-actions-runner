@@ -50,7 +50,8 @@ module "actions_runner" {
   github_app_kms_key_arn = var.github_app_kms_key_arn
   github_app_id          = var.github_app_id
 
-  # Puppet's runnerd_host role configures the host from the module's facts and your Hiera data.
+  # Puppet's runnerd_host role configures the host from the module's facts and Hiera data: puppet-code's, which every
+  # host installs, or your own.
   puppet_hiera_config_path = var.puppet_hiera_config_path
   # The host's own packages. The runners' are runnerd.runner_packages.
   packages = var.packages

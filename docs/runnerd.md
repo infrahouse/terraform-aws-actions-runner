@@ -113,6 +113,7 @@ A job's VM has what runnerd's `base.yaml` sets up: Ubuntu, Docker and the runner
 
 ```hcl
 runnerd = {
+  # golang is in Ubuntu's archive, packer and skeema are in the repository below.
   runner_packages = ["golang", "packer", "skeema"]
   runner_apt_repositories = [
     {
@@ -269,7 +270,8 @@ enforcing a deleted policy for a moment.
 
 **Add an S3 gateway endpoint to the hosts' VPC.** Without one, the hosts reach S3 through the NAT gateway, and every
 download of the image, 1.3 GB or more for each new host, is billed as NAT gateway data. A gateway endpoint for S3 costs
-nothing: associate it with the route tables of `subnet_ids`.
+nothing: associate it with the route tables of `subnet_ids`. It doesn't take the NAT gateway's place: the hosts need the
+internet for GitHub, for the packages of Ubuntu and InfraHouse, and for the Snap Store.
 
 ## The group
 

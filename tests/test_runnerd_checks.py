@@ -1,7 +1,8 @@
 """
 The runnerd test's own judgement, without AWS or GitHub (SEC-95, slices 2 to 5): what its watch of the listening
 runners, its reading of a host's start and of the drain's journal, its checks of the slot image bucket, of the slots, of
-the job's log and of the hosts' log group let through, and what they refuse.
+the job's log and of the hosts' log group let through, and what they refuse. And that examples/runnerd needs no more than
+its README says.
 """
 
 import json
@@ -1982,6 +1983,30 @@ def test_an_image_in_the_live_fixture_is_found(tmp_path: Path, file: str) -> Non
         encoding="utf-8",
     )
     assert LiveFixture.arguments(tmp_path)["ami_id"] == ["ami-0123456789abcdef0"]
+
+
+def test_the_example_needs_what_its_readme_says() -> None:
+    """The README's tfvars set each variable without a default, and the others can be left out as the module's can."""
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "examples" / "runnerd" / "README.md").read_text(encoding="utf-8")
+    documented = hcl2.loads(readme.partition("```hcl\n")[2].partition("```")[0])
+    example, module = (
+        {
+            name: variable
+            for block in hcl2.loads(path.read_text(encoding="utf-8"))["variable"]
+            for name, variable in block.items()
+        }
+        for path in (
+            root / "examples" / "runnerd" / "variables.tf",
+            root / "variables.tf",
+        )
+    )
+    required = {name for name, variable in example.items() if "default" not in variable}
+    assert required <= set(documented) <= set(example)
+    # Every host has the Puppet code that this is in.
+    name = "puppet_hiera_config_path"
+    assert name not in documented
+    assert example[name]["default"] == module[name]["default"]
 
 
 class ImageS3:
