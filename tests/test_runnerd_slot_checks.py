@@ -27,11 +27,14 @@ from tests.runnerd_slot_checks import (
     SlotReach,
 )
 
-#: A slot's routes: the default one, Docker's network, the slots' network, and one to the gateway alone.
+#: A slot's routes: the default one, one through another gateway, Docker's network, a wider one with the gateway
+#: in it that isn't on the gateway's interface, the slots' network, and one to the gateway alone.
 ROUTES = """\
 Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
 ens3\t00000000\t0100610A\t0003\t0\t0\t100\t00000000\t0\t0\t0
+ens3\t0000630A\t0900610A\t0003\t0\t0\t100\t00FFFFFF\t0\t0\t0
 docker0\t0000D50A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+docker1\t0000610A\t00000000\t0001\t0\t0\t0\t80FFFFFF\t0\t0\t0
 ens3\t0000610A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
 ens3\t0100610A\t00000000\t0005\t0\t0\t100\tFFFFFFFF\t0\t0\t0
 """
@@ -217,6 +220,33 @@ def test_a_slot_that_reaches_nothing(capsys: pytest.CaptureFixture) -> None:
     }
 
 
+@pytest.mark.parametrize(
+    "answers, result",
+    [
+        ([True], "ok: it answered"),
+        ([OSError(errno.ENETUNREACH, "to 10.0.0.1"), False, True], "ok: it answered"),
+        ([False] * 3, "WRONG: no answer, or another one than expected"),
+        (
+            [False, False, OSError(errno.ENETUNREACH, "to 10.0.0.1")],
+            "WRONG: OSError (ENETUNREACH)",
+        ),
+    ],
+    ids=["at-once", "on-the-last-try", "never", "an-error-at-last"],
+)
+def test_what_must_answer_is_asked_three_times(
+    answers: List[Any], result: str, capsys: pytest.CaptureFixture
+) -> None:
+    """The internet can lose a request, so one answer is enough. Without any, what the last try met is told."""
+    network = Network({"10.97.0.12"})
+    with mock.patch.object(network, "web", side_effect=answers) as web:
+        try:
+            SlotReach([SLOT], network).reach.run()
+        except CheckFailed as error:
+            assert str(error) == "1 of 9 went wrong: the internet"
+    assert Checks.parse(capsys.readouterr().out)["the internet"] == result
+    assert web.call_count == len(answers)
+
+
 def test_the_control_on_the_host() -> None:
     """From the host, everything that a slot mustn't reach answers."""
     everything = set().union(*FORBIDDEN.values())
@@ -227,13 +257,14 @@ def test_the_control_on_the_host() -> None:
 
 
 @pytest.mark.parametrize("name", FORBIDDEN)
-def test_a_control_without_an_answer(name: str) -> None:
+def test_a_control_without_an_answer(name: str, capsys: pytest.CaptureFixture) -> None:
     """Where nothing listens, a slot's silence proves nothing."""
     answering = set().union(
         *(those for what, those in FORBIDDEN.items() if what != name)
     )
     with pytest.raises(CheckFailed, match=f"^1 of 5 went wrong: {name}$"):
         SlotReach([HOST], Network(answering)).control.run()
+    assert Checks.parse(capsys.readouterr().out)[name] == "WRONG: no answer"
 
 
 def test_a_control_with_one_slot() -> None:
@@ -288,6 +319,27 @@ def test_parse_a_log_with_a_check_twice(first: str, second: str) -> None:
     assert str(error.value) == "line 3 has a check that was there before"
 
 
+def test_a_packages_version_may_look_like_an_address() -> None:
+    """No other result may."""
+    log = "runnerd-slot: package one: ok: version 1.2.3.4\nrunnerd-slot: two: ok: fine"
+    names = ["package one", "two"]
+    assert Checks.read(log, names)["package one"] == "ok: version 1.2.3.4"
+    with pytest.raises(CheckFailed, match=r"in the result of \['two'\]"):
+        Checks.read(log.replace("fine", "1.2.3.4"), names)
+
+
+@pytest.mark.parametrize("error, answered", [(None, True), (TimeoutError(), False)])
+def test_a_metadata_token(error: Optional[Exception], answered: bool) -> None:
+    """A token is asked for where something listens. Where nothing does, silence is the answer."""
+    with mock.patch("tests.runnerd_slot_checks.HTTPConnection") as connection:
+        connection.return_value.connect.side_effect = error
+        assert Requests().metadata_token(METADATA) is answered
+    connection.assert_called_once_with(METADATA, timeout=Requests.SECONDS)
+    requests = connection.return_value.request.call_args_list
+    assert [call.args for call in requests] == [("PUT", "/latest/api/token")] * answered
+    connection.return_value.close.assert_called_once_with()
+
+
 def test_a_refusal_is_an_answer(server: socket.socket) -> None:
     """Something at the address said no, so the address was reached."""
     port = server.getsockname()[1]
@@ -338,7 +390,7 @@ class Slot:
     A slot's commands, as ``SlotContents`` runs them. It takes the exact commands that prove something, and no other:
     one that pulls an image, or that asks every source of apt's, fails the test.
 
-    :param installed: The version of each installed package. Left out: ``INSTALLED``.
+    :param installed: The state and the version of each package that dpkg knows. Left out: ``INSTALLED``.
     :param images: The images that Docker has. Left out: the pool's.
     :param offered: What ``apt-cache madison`` prints for the repository's source alone, by the package. Left out: the
         repository has its package.
@@ -348,8 +400,15 @@ class Slot:
     :param has_source: Whether the slot has the repository's source.
     """
 
-    INSTALLED = {"golang": "2:1.22", "infrahouse-toolkit": "2.77.0-1"}
-    ROW = " infrahouse-toolkit | 2.77.0-1 | https://release-noble.infrahouse.com noble/main amd64 Packages\n"
+    INSTALLED = {
+        "golang": "installed 2:1.22",
+        "infrahouse-toolkit": "installed 2.77.0-1",
+    }
+    #: With a notice of apt's before the row.
+    ROW = (
+        "N: Ignoring file 'old' in directory '/etc/apt/sources.list.d/'\n"
+        " infrahouse-toolkit | 2.77.0-1 | https://release-noble.infrahouse.com noble/main amd64 Packages\n"
+    )
     SOURCE = "/etc/apt/sources.list.d/runnerd-infrahouse-release.sources"
     #: apt's options that leave it that source alone, and no cache of the others.
     SCOPE = [
@@ -438,8 +497,8 @@ class Slot:
             assert self._updated, "apt-cache was asked before the source was read"
             return 0, self._offered.get(last, "")
         if asked == self.DPKG:
-            version = self._installed.get(last)
-            return (0, f"installed {version}") if version else (1, "no packages found")
+            known = self._installed.get(last)
+            return (0, known) if known else (1, "no packages found")
         if asked == self.DOCKER:
             return (0, "") if last in self._images else (125, "No such image")
         raise AssertionError(f"Not a command of the checks: {command}")
@@ -466,12 +525,18 @@ class Slot:
     [
         pytest.param(Slot(), {}, id="as-it-should-be"),
         pytest.param(
-            Slot(installed={"infrahouse-toolkit": "2.77.0-1"}, images=()),
+            Slot(installed={"infrahouse-toolkit": "installed 2.77.0-1"}, images=()),
             {
                 "package golang": "not installed",
                 "image postgres:18": "docker exited 125",
             },
             id="no-package-and-no-image",
+        ),
+        pytest.param(
+            # Removed, and its config files are still there: dpkg-query exits 0.
+            Slot(installed={**Slot.INSTALLED, "golang": "config-files 2:1.22"}),
+            {"package golang": "not installed"},
+            id="a-package-that-was-removed",
         ),
         pytest.param(
             Slot(update="E: The repository isn't signed."),
@@ -577,6 +642,28 @@ def test_the_commands_exit_code(error: Optional[Exception], code: int) -> None:
         else:
             Main.run(["reach"])
     chosen.assert_called_once_with("reach")
+
+
+def test_what_there_is_to_check() -> None:
+    """Each word of the command has its checks: a slot's contents, what it reaches, and the same from its host."""
+    assert "package golang" in Main.checks("contents").names
+    with (
+        mock.patch("pathlib.Path.read_text", return_value=ROUTES),
+        mock.patch.object(Requests, "source", return_value="10.97.0.12"),
+    ):
+        reach = Main.checks("reach").names
+    bridge = [
+        {
+            "ifname": "mpqemubrzone1",
+            "addr_info": [{"local": "10.97.0.1", "prefixlen": 24}],
+        }
+    ]
+    with mock.patch(
+        "subprocess.run", return_value=CompletedProcess([], 0, json.dumps(bridge))
+    ):
+        control = Main.checks("control").names
+    assert reach[:4] == ["DNS", "the internet", "AWS's API", "SSH on this slot itself"]
+    assert reach[4:] == control == list(FORBIDDEN)
 
 
 def test_nothing_else_to_check() -> None:

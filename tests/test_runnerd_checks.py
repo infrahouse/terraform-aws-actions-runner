@@ -1,8 +1,8 @@
 """
 The runnerd test's own judgement, without AWS or GitHub (SEC-95, slices 2 to 5): what its watch of the listening
 runners, its reading of a host's start and of the drain's journal, its checks of the slot image bucket, of the slots, of
-the job's log and of the hosts' log group let through, and what they refuse. And that examples/runnerd needs no more than
-its README says.
+the job's log and of the hosts' log group let through, and what they refuse. And that examples/runnerd needs no more
+than its README says.
 """
 
 import json
@@ -21,6 +21,7 @@ import yaml
 from botocore.awsrequest import AWSRequest, AWSResponse
 from botocore.exceptions import ClientError, ReadTimeoutError
 from botocore.stub import Stubber
+from requests import HTTPError, Response
 from requests.exceptions import ConnectionError as RequestsConnectionError
 
 from tests.conftest import _simulate, assert_lambda_roles_sign_only
@@ -1918,6 +1919,19 @@ def test_a_start_that_needed_puppets_second_run() -> None:
             id="built-first",
         ),
         pytest.param(HostStart("", START), "0 reports of a slot image", id="no-report"),
+        # The report's two halves say different things.
+        pytest.param(
+            StartLog.of(StartLog.DOWNLOADED.replace("asked for the ID", "built"), 16),
+            "'built': 1.1",
+            id="downloaded-with-a-build",
+        ),
+        pytest.param(
+            StartLog.of(
+                StartLog.DOWNLOADED.replace("downloaded, 3", "built here, 3"), 16
+            ),
+            "how='built here'",
+            id="built-with-a-download",
+        ),
     ],
 )
 def test_a_start_that_didnt_download(start: HostStart, error: str) -> None:
@@ -1927,23 +1941,30 @@ def test_a_start_that_didnt_download(start: HostStart, error: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "how",
+    "how, error",
     [
-        StartLog.DOWNLOADED,
-        StartLog.BUILT.replace(
-            "and uploaded", ", and not uploaded, because the upload failed"
+        (StartLog.DOWNLOADED, "how='downloaded'"),
+        (
+            StartLog.BUILT.replace(
+                "and uploaded", ", and not uploaded, because the upload failed"
+            ),
+            "not uploaded",
         ),
+        (StartLog.BUILT.replace("uploaded in", "looked for in"), "'looked for': 30.0"),
+        (StartLog.BUILT.replace("asked for the ID", "downloaded"), "'downloaded': 1.2"),
     ],
-    ids=["downloaded", "not-uploaded"],
+    ids=["downloaded", "not-uploaded", "no-upload-step", "a-download-step"],
 )
-def test_a_first_start_that_left_no_image(how: str) -> None:
+def test_a_first_start_that_left_no_image(how: str, error: str) -> None:
     """A first host that built no image, or kept it for itself, isn't what the pool needs."""
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match=error):
         StartLog.of(how, 242).assert_built()
 
 
 def test_a_start_whose_puppet_failed() -> None:
-    """ih-puppet's last line tells a failed run from a good one."""
+    """ih-puppet's last line tells a failed run from a good one, and a good one may have changed nothing."""
+    log = "2026-12-22 18:09:20,001: INFO: root:__init__._run_apply():195: The run succeeded with no changes"
+    assert HostStart(log, START).puppet_ended == START + timedelta(seconds=560)
     log = "2026-12-22 18:09:20,001: ERROR: root:__init__._run_apply():193: The run failed."
     with pytest.raises(AssertionError, match="The run failed"):
         _ = HostStart(log, START).puppet_ended
@@ -1957,6 +1978,36 @@ def test_a_command_that_didnt_begin_or_end() -> None:
         HostStart("", START).step_began("get the slot image")
     with pytest.raises(AssertionError, match="didn't start runnerd"):
         _ = HostStart("", START).command_ended
+    with pytest.raises(AssertionError, match="didn't see every runner listen"):
+        _ = HostStart("", START).ready_began
+
+
+@pytest.mark.parametrize(
+    "owner, name, error",
+    [
+        (RunnerdPoolChecks.UBUNTU_OWNER, "ubuntu-noble-24.04-amd64-server-1", None),
+        ("123456789012", "ubuntu-noble-24.04-amd64-server-1", "123456789012"),
+        (RunnerdPoolChecks.UBUNTU_OWNER, "ubuntu-jammy-22.04-amd64-server-1", "jammy"),
+    ],
+    ids=["canonicals", "somebodys", "another-ubuntu"],
+)
+def test_the_image_that_a_host_booted(
+    owner: str, name: str, error: Optional[str]
+) -> None:
+    """It is Canonical's, by its owner, and of Ubuntu 24.04."""
+    ec2 = mock.Mock()
+    ec2.describe_images.return_value = {"Images": [{"OwnerId": owner, "Name": name}]}
+    checks = RunnerdPoolChecks(mock.Mock(), REGION, "group")
+    with (
+        mock.patch.object(checks, "_ec2", ec2),
+        mock.patch.object(checks, "_instance", return_value={"ImageId": "ami-1"}),
+    ):
+        if error is None:
+            assert checks.assert_canonical_image(OLD) == "ami-1"
+        else:
+            with pytest.raises(AssertionError, match=error):
+                checks.assert_canonical_image(OLD)
+    ec2.describe_images.assert_called_once_with(ImageIds=["ami-1"])
 
 
 def test_the_live_fixture_leaves_the_image_to_the_module() -> None:
@@ -2080,6 +2131,15 @@ def test_the_image_that_a_host_uploaded(
     assert name not in caplog.text
 
 
+def test_an_image_that_the_test_couldnt_leave() -> None:
+    """The proof that a destroy takes a full bucket needs one: a refused write fails."""
+    s3 = PolicyS3()
+    refused = PolicyS3.error("PutObject", "AccessDenied")
+    with mock.patch.object(s3, "put_object", side_effect=refused):
+        with pytest.raises(AssertionError, match="Writing images/.*: AccessDenied"):
+            SlotImageBucket(s3, "bucket").leave_an_image_and_a_lock()
+
+
 def test_a_lock_on_the_listings_second_page() -> None:
     """S3 gives the image, says that there is more, and then gives the lock: the check asks for both."""
     client = boto3.client(
@@ -2133,6 +2193,35 @@ class MultipassSlots:
             "disks": {"sda1": {"total": str(int(disk * 2**30))}},
             "state": state,
         }
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_slot_that_is_being_restored(host: RunnerdHost, late: bool) -> None:
+    """A slot starts again after each job: it gets a while to, and no longer."""
+    starting, running = (
+        {
+            "runnerd-1": MultipassSlots.slot(),
+            "runnerd-2": MultipassSlots.slot(state=state),
+        }
+        for state in ("Starting", "Running")
+    )
+    times = [0, 1, RunnerdHost.SLOTS_TIMEOUT if late else 2]
+    with (
+        mock.patch("tests.runnerd_host.monotonic", side_effect=times),
+        mock.patch("tests.runnerd_host.sleep") as sleep,
+        mock.patch.object(
+            RunnerdHost,
+            "slots",
+            new_callable=mock.PropertyMock,
+            side_effect=[starting, starting, running],
+        ),
+    ):
+        if late:
+            with pytest.raises(AssertionError, match="'runnerd-2': 'Starting'"):
+                host.assert_slots(MultipassSlots.FACTS)
+        else:
+            host.assert_slots(MultipassSlots.FACTS)
+    assert sleep.call_count == (1 if late else 2)
 
 
 def test_slots_of_a_runners_size(host: RunnerdHost) -> None:
@@ -2324,6 +2413,43 @@ def test_wait_until_the_job_holds_its_slot() -> None:
         ):
             with pytest.raises(AssertionError, match="'Check': 'failure'"):
                 SlotJob("token").wait_until_checked()
+        with (
+            mock.patch("tests.runnerd_job.monotonic", side_effect=[0, 599, 600]),
+            mock.patch.object(
+                SlotJob,
+                "job",
+                new_callable=mock.PropertyMock,
+                return_value=job("in_progress", "Check"),
+            ),
+            pytest.raises(AssertionError, match="hasn't checked its slot in 600 s"),
+        ):
+            SlotJob("token").wait_until_checked()
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_the_log_of_a_job_that_just_ended(late: bool) -> None:
+    """GitHub has the log a little after the job's end. Without one after two minutes, its answer is the error."""
+    missing, found = Response(), Response()
+    missing.status_code, found.status_code = 404, 200
+    found._content = b"the log"
+    job = SlotJob("token")
+    with (
+        mock.patch("tests.runnerd_job.sleep") as sleep,
+        mock.patch(
+            "tests.runnerd_job.monotonic",
+            side_effect=[0, 1, SlotJob.LOG_TIMEOUT if late else 2],
+        ),
+        mock.patch.object(
+            SlotJob, "job", new_callable=mock.PropertyMock, return_value={"id": 1}
+        ),
+        mock.patch.object(job._session, "get", side_effect=[missing, missing, found]),
+    ):
+        if late:
+            with pytest.raises(HTTPError):
+                _ = job.log
+        else:
+            assert job.log == "the log"
+    assert sleep.call_count == (1 if late else 2)
 
 
 def test_the_job_has_the_step_that_the_test_waits_for() -> None:

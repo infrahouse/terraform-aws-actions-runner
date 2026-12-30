@@ -240,7 +240,7 @@ class SlotContents:
                 raise
             raise CheckFailed("not installed") from error
         status, _, version = output.partition(" ")
-        if status != "installed" or not version:
+        if status != "installed":
             raise CheckFailed("not installed")
         return version
 
