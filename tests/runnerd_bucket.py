@@ -19,7 +19,8 @@ LOG = logging.getLogger(__name__)
 
 class SlotImageBucket:
     """
-    Checks of the bucket through which a runnerd pool's hosts share their slot image.
+    Checks of the bucket through which a runnerd pool's hosts share their slot image. The test's log is public, so
+    nothing here says the bucket's name.
 
     :param s3_client: Boto3 S3 client in the bucket's region, with the test's own role.
     :param bucket: The bucket's name: the host's fact ``slot_image_bucket``.
@@ -82,15 +83,9 @@ class SlotImageBucket:
         :param sha256: The SHA-256 of that copy.
         :raises AssertionError: If something differs.
         """
-        listed = [
-            item["Key"]
-            for item in self._s3.list_objects_v2(Bucket=self._bucket).get(
-                "Contents", []
-            )
-            if not self._TESTS_OWN_RE.match(item["Key"])
-        ]
+        listed = [key for key in self._keys if not self._TESTS_OWN_RE.match(key)]
         key = f"{self.IMAGES_PREFIX}{image_id}.qcow2"
-        assert listed == [key], f"{self._bucket} holds {listed}, not only {key}"
+        assert listed == [key], f"The bucket holds {listed}, not only {key}"
         head = self._s3.head_object(Bucket=self._bucket, Key=key)
         stored = (head["ContentLength"], head["Metadata"].get("sha256"))
         assert stored == (
@@ -98,8 +93,7 @@ class SlotImageBucket:
             sha256,
         ), f"{key}: {stored}, and the host's copy: {(size, sha256)}"
         LOG.info(
-            "%s holds %s, %d bytes with SHA-256 %s, and no lock",
-            self._bucket,
+            "The bucket holds %s, %d bytes with SHA-256 %s, and no lock",
             key,
             size,
             sha256,
@@ -114,7 +108,7 @@ class SlotImageBucket:
         rules = self._s3.get_bucket_lifecycle_configuration(Bucket=self._bucket)[
             "Rules"
         ]
-        LOG.info("Lifecycle rules of %s: %s", self._bucket, rules)
+        LOG.info("The bucket's lifecycle rules: %s", rules)
         actual = {}
         for rule in rules:
             assert rule["Status"] == "Enabled", rule
@@ -251,10 +245,10 @@ class SlotImageBucket:
             except ClientError as error:
                 # A try that reads what an earlier one should have left, and finds it gone.
                 answer = f"{error.response['Error']['Code']} on the way to it"
-            LOG.info("%s: %s: %s", self._bucket, what, answer)
+            LOG.info("The bucket's policy: %s: %s", what, answer)
             if answer != expected:
                 wrong.append(f"{what}: {answer}, expected {expected}")
-        assert not wrong, f"The policy of {self._bucket} isn't the module's: {wrong}"
+        assert not wrong, f"The bucket's policy isn't the module's: {wrong}"
 
     def assert_private(self) -> None:
         """
@@ -285,9 +279,7 @@ class SlotImageBucket:
         assert "Status" not in versioning, versioning
         replication = self._code(self._s3.get_bucket_replication, Bucket=self._bucket)
         assert replication == "ReplicationConfigurationNotFoundError", replication
-        LOG.info(
-            "%s: no public access, SSE-S3, no versioning, no replica", self._bucket
-        )
+        LOG.info("The bucket has no public access, SSE-S3, no versioning, no replica")
 
     def leave_an_image_and_a_lock(self) -> List[str]:
         """
@@ -303,16 +295,21 @@ class SlotImageBucket:
         ]
         for key in keys:
             answer = self._put(key, IfNoneMatch="*")
-            assert answer == self.OK, f"{self._bucket}: writing {key}: {answer}"
-        listed = [
-            item["Key"]
-            for item in self._s3.list_objects_v2(Bucket=self._bucket).get(
-                "Contents", []
-            )
-        ]
+            assert answer == self.OK, f"Writing {key}: {answer}"
+        listed = self._keys
         assert set(keys) <= set(listed), listed
-        LOG.info("%s holds %s", self._bucket, listed)
+        LOG.info("The bucket holds %s", listed)
         return keys
+
+    # --- Private properties ---
+
+    @property
+    def _keys(self) -> List[str]:
+        """
+        :return: The keys of all the bucket's objects. S3 lists them in pages.
+        """
+        pages = self._s3.get_paginator("list_objects_v2").paginate(Bucket=self._bucket)
+        return [item["Key"] for page in pages for item in page.get("Contents", [])]
 
     # --- Private methods ---
 

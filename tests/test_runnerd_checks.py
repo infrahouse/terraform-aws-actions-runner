@@ -751,6 +751,16 @@ class PolicyS3:
         """
         return {"Rules": self._rules}
 
+    def get_paginator(self, operation: str) -> mock.Mock:
+        """
+        :param operation: What to ask S3 in pages.
+        :return: Gives S3's answers, with one of the bucket's objects each.
+        """
+        assert operation == "list_objects_v2", operation
+        return mock.Mock(
+            paginate=lambda Bucket: [{"Contents": [{"Key": key}]} for key in self.keys]
+        )
+
     def head_object(self, Bucket: str, Key: str) -> Dict:
         """
         :param Bucket: The bucket.
@@ -761,13 +771,6 @@ class PolicyS3:
         if Key not in self._etags:
             raise self.error("HeadObject", "404")
         return {"ETag": self._etags[Key]}
-
-    def list_objects_v2(self, Bucket: str) -> Dict:
-        """
-        :param Bucket: The bucket.
-        :return: S3's answer, with the bucket's objects.
-        """
-        return {"Contents": [{"Key": key} for key in self.keys]}
 
     def put_object(
         self,
@@ -1940,17 +1943,20 @@ class ImageS3:
         self._keys = keys
         self._head = {"ContentLength": size, "Metadata": metadata}
 
+    def get_paginator(self, operation: str) -> mock.Mock:
+        """
+        :param operation: What to ask S3 in pages.
+        :return: Gives S3's answers, with one object each.
+        """
+        assert operation == "list_objects_v2", operation
+        pages = [{"Contents": [{"Key": key}]} for key in self._keys]
+        return mock.Mock(paginate=mock.Mock(return_value=pages or [{}]))
+
     def head_object(self, **_: str) -> Dict:
         """
         :return: What S3 says of an object.
         """
         return self._head
-
-    def list_objects_v2(self, **_: str) -> Dict:
-        """
-        :return: The objects.
-        """
-        return {"Contents": [{"Key": key} for key in self._keys]}
 
 
 IMAGE_KEY = f"images/{StartLog.IMAGE_ID}.qcow2"
@@ -1975,15 +1981,55 @@ IMAGE_KEY = f"images/{StartLog.IMAGE_ID}.qcow2"
     ],
 )
 def test_the_image_that_a_host_uploaded(
-    keys: List[str], size: int, metadata: Dict[str, str], error: Optional[str]
+    keys: List[str],
+    size: int,
+    metadata: Dict[str, str],
+    error: Optional[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The bucket has the host's image with its checksum and no lock, or the check fails."""
-    bucket = SlotImageBucket(ImageS3(keys, size, metadata), "bucket")
-    if error is None:
-        bucket.assert_host_image(StartLog.IMAGE_ID, 5, "abc")
-        return
-    with pytest.raises(AssertionError, match=error):
-        bucket.assert_host_image(StartLog.IMAGE_ID, 5, "abc")
+    """The bucket has the host's image with its checksum and no lock, or the check fails. Neither says its name."""
+    name = f"{SlotImageBucket.NAME_PREFIX}0123456789"
+    bucket = SlotImageBucket(ImageS3(keys, size, metadata), name)
+    with caplog.at_level("INFO"):
+        if error is None:
+            bucket.assert_host_image(StartLog.IMAGE_ID, 5, "abc")
+            assert f"{IMAGE_KEY}, 5 bytes with SHA-256 abc, and no lock" in caplog.text
+        else:
+            with pytest.raises(AssertionError, match=error) as raised:
+                bucket.assert_host_image(StartLog.IMAGE_ID, 5, "abc")
+            assert name not in str(raised.value)
+    assert name not in caplog.text
+
+
+def test_a_lock_on_the_listings_second_page() -> None:
+    """S3 gives the image, says that there is more, and then gives the lock: the check asks for both."""
+    client = boto3.client(
+        "s3",
+        region_name=REGION,
+        aws_access_key_id="access-key",
+        aws_secret_access_key="secret-key",
+    )
+    lock = f"locks/{StartLog.IMAGE_ID}"
+    with Stubber(client) as stubber:
+        stubber.add_response(
+            "list_objects_v2",
+            {
+                "Contents": [{"Key": IMAGE_KEY}],
+                "IsTruncated": True,
+                "NextContinuationToken": "more",
+            },
+            {"Bucket": "bucket"},
+        )
+        stubber.add_response(
+            "list_objects_v2",
+            {"Contents": [{"Key": lock}], "IsTruncated": False},
+            {"Bucket": "bucket", "ContinuationToken": "more"},
+        )
+        with pytest.raises(AssertionError, match=lock):
+            SlotImageBucket(client, "bucket").assert_host_image(
+                StartLog.IMAGE_ID, 5, "abc"
+            )
+        stubber.assert_no_pending_responses()
 
 
 class MultipassSlots:
