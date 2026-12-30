@@ -6,13 +6,15 @@ the job's log and of the hosts' log group let through, and what they refuse.
 
 import json
 import shlex
+import shutil
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from unittest import mock
 
 import boto3
+import hcl2
 import pytest
 import yaml
 from botocore.awsrequest import AWSRequest, AWSResponse
@@ -35,6 +37,32 @@ JOB = f"{OLD}-1-00000001"
 START = datetime(2026, 12, 22, 18, 0, tzinfo=timezone.utc)
 REGION = "us-east-1"
 ROLE = "arn:aws:iam::123456789012:role/test"
+
+
+class LiveFixture:
+    """
+    The root module that test_runnerd_mode applies.
+    """
+
+    DIRECTORY = Path(__file__).resolve().parent.parent / "test_data" / "runnerd"
+    MODULE = "actions-runner"
+
+    @classmethod
+    def arguments(cls, directory: Path) -> Dict[str, Any]:
+        """
+        :param directory: A root module's directory.
+        :return: What it passes to this repository's module, by the arguments' names, from all its files: Terraform
+            reads an override file too.
+        :raises AssertionError: If it doesn't call the module.
+        """
+        calls = [
+            call[cls.MODULE]
+            for path in sorted(directory.glob("*.tf"))
+            for call in hcl2.loads(path.read_text(encoding="utf-8")).get("module", [])
+            if cls.MODULE in call
+        ]
+        assert calls, f"No module {cls.MODULE} in {directory}"
+        return {name: value for call in calls for name, value in call.items()}
 
 
 class ThrottlingIAM:
@@ -1928,6 +1956,32 @@ def test_a_command_that_didnt_begin_or_end() -> None:
         HostStart("", START).step_began("get the slot image")
     with pytest.raises(AssertionError, match="didn't start runnerd"):
         _ = HostStart("", START).command_ended
+
+
+def test_the_live_fixture_leaves_the_image_to_the_module() -> None:
+    """
+    test_runnerd_mode boots what the module looks up. The host's image alone doesn't show that: the ID of an image of
+    Canonical's, passed as ``ami_id``, gives the same one.
+    """
+    arguments = LiveFixture.arguments(LiveFixture.DIRECTORY)
+    assert arguments["enable_runnerd"] == [True]
+    assert "ami_id" not in arguments
+
+
+@pytest.mark.parametrize("file", ["main.tf", "image_override.tf"])
+def test_an_image_in_the_live_fixture_is_found(tmp_path: Path, file: str) -> None:
+    """The check above sees an ``ami_id`` in the module's call, and in an override of it."""
+    for path in LiveFixture.DIRECTORY.glob("*.tf"):
+        shutil.copy(path, tmp_path)
+    main = (tmp_path / "main.tf").read_text(encoding="utf-8")
+    call = f'module "{LiveFixture.MODULE}" {{\n'
+    assert call in main
+    text = main if file == "main.tf" else f"{call}}}\n"
+    (tmp_path / file).write_text(
+        text.replace(call, f'{call}  ami_id = "ami-0123456789abcdef0"\n'),
+        encoding="utf-8",
+    )
+    assert LiveFixture.arguments(tmp_path)["ami_id"] == ["ami-0123456789abcdef0"]
 
 
 class ImageS3:

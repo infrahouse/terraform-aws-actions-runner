@@ -4,6 +4,8 @@ infrahouse-core ~= 1.15
 # 1.42.48 is the first whose EC2 model has CpuOptions.NestedVirtualization: older ones drop it from DescribeInstances,
 # and test_runnerd_mode reads it there (SEC-95).
 boto3 ~= 1.42, >= 1.42.48
+# The module hcl2, with which a test reads the arguments of test_data/runnerd's module call. checkov brings it too.
+bc-python-hcl2 ~= 0.4, >= 0.4.3
 
 # Documentation dependencies
 diagrams ~= 0.25
