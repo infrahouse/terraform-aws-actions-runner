@@ -2,6 +2,100 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.0.0] - 2026-12-30
+
+### Bug Fixes
+
+- A line counts as listening only for the slot runnerd names
+- The alarm on hosts below the group's size waits for a first build
+- The plan checks runnerd's inputs as they are written, and only in runnerd mode
+- A new runnerd pool doesn't fire the alarm on hosts below its size
+- Refuse a runner's disk that no EC2 volume can hold
+- A runnerd host keeps its grants while its role's policy changes
+
+### Documentation
+
+- What a runnerd host does before it is in service
+- The launch hook in the architecture's runnerd section
+- Runnerd mode as the user sizes it, and the upgrade to 9.0.0
+- The other pages, the README and the example follow the new inputs
+- Nothing but the CHANGELOG names SEC-93
+- The bucket's policy asks for a condition, it doesn't know a lock's holder
+- CLAUDE.md follows the fixes, at 120 characters a line
+- Say how many runners per host the times allow
+- Describe the log group of a runnerd pool's hosts
+- Say which events the log retention is about
+- Say what a job can write to a runnerd pool's log group
+- A runnerd host makes its slots on an ordinary Ubuntu image
+- The times of a start, from a run that measured each part
+- A host that waits for an image has time for about 13 runners, not 14
+- The hosts ship their logs, and what a failed start looks like
+- The times of a start, measured with the CloudWatch agent
+- The runnerd example starts with the inputs that its README gives
+- The way back from 9.0.0 to 8.0.x, for a pool whose new hosts don't start
+- A destroy waits for a runnerd host that isn't in service, too
+- The runnerd test's docstring lists proof 11r
+
+### Features
+
+- A runnerd host goes into service once its runners listen
+- A runnerd pool's inputs size the runners, and the module sizes the hosts
+- Ami_id is optional in runnerd mode
+- What a job finds in its VM is the pool's to say
+- A bucket through which a runnerd pool's hosts share their slot image
+- Give a runnerd pool a log group that its hosts may write to
+
+### Refactor
+
+- One helper makes the policy simulations' IAM client
+- The image tool's signal handler is a method of its class
+- Name the only log group resource as the coding standard says
+
+### Styling
+
+- Keep the ready script and the Makefile within 120 characters
+- Gzip_userdata's description within 120 characters
+
+### Testing
+
+- A tool makes the image the runnerd test boots
+- A job runs on a runnerd host while the group replaces it
+- Print what the runnerd test's helpers log
+- The role checks outlast IAM's throttling
+- The listening watch holds to 15 seconds, from before the apply
+- A failed runnerd test says when Spot took a host back
+- The plan works out the hosts, and refuses the old inputs and bad contents
+- A live pool's size, role and bucket
+- The bucket check aborts an upload that it doesn't complete
+- Type hints and parameter descriptions for the runnerd tests
+- The filter of a plan's errors is a method of RunnerdPool
+- Check a runnerd pool's log group on CloudWatch Logs
+- Malformed answers are no evidence for the log group's checks
+- Check the log group's tags, grant and fact at plan
+- The slot job checks its slot's contents and what it reaches
+- Test_runnerd_mode's hosts boot Canonical's image and make their slots
+- Log when a host's slot image step and command began and ended
+- The pool's log group has the bootstrap output of its hosts
+- A start that needed Puppet's second run says so, and why
+- A slot's check fails by an exception, and believes no failed command
+- Every page of the bucket's listing, and no bucket name in the log
+- The live pool gets no ami_id, by its module's arguments
+- A row that apt-cache prints before its error is reached, and refused
+- The runnerd test's own judgement, where nothing had tried it
+
+### Ci
+
+- A job for the runnerd test to run in a slot
+- The slot job holds its slot for 20 minutes
+- Leave test_module out while modules/ is as on main
+- Leave the 7.0.1 upgrade test to runs by hand
+- Keep the offline tests of the upgrade rule
+- Run the live kms pool on every PR
+
+### Security
+
+- Keep refused contents out of the plan's error
+
 ## [8.0.1] - 2026-12-22
 
 ### Bug Fixes
