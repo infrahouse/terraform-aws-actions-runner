@@ -597,12 +597,10 @@ def test_runnerd_mode(
                 )
                 bucket = SlotImageBucket(s3_client, bucket_name)
                 # Before the test writes to the bucket itself.
-                old_start = old_host.start
+                old_start = old_host.report_start()
                 built = old_start.assert_built()
                 old_image = old_host.slot_image_file
                 bucket.assert_host_image(built.image_id, *old_image)
-                for line in old_start.summary:
-                    LOG.info("%s: %s", old_id, line)
                 LOG.info(
                     "11m: %s built the slot image in %.0f s and uploaded it in %.0f s, and the bucket has it",
                     old_id,
@@ -743,11 +741,9 @@ def test_runnerd_mode(
                     "11o: the job found the pool's contents in its slot, and reached from there what it may and "
                     "nothing else"
                 )
-                new_start = new_host.start
+                new_start = new_host.report_start()
                 downloaded = new_start.assert_downloaded(old_start)
                 assert new_host.slot_image_file == old_image
-                for line in new_start.summary:
-                    LOG.info("%s: %s", new_id, line)
                 LOG.info(
                     "11p: %s downloaded that image in %.0f s, and built none",
                     new_id,
@@ -758,9 +754,10 @@ def test_runnerd_mode(
                     (new_id, new_start, "downloaded it"),
                 ):
                     LOG.info(
-                        "11q: %s, which %s, took from its launch, in seconds: %s",
+                        "11q: %s, which %s, with %d failed steps, took from its launch, in seconds: %s",
                         host_id,
                         how,
+                        len(start.failures),
                         start.times(*checks.launched_and_in_service(host_id)),
                     )
 

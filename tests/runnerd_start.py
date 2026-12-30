@@ -53,8 +53,9 @@ class HostStart:
     #: Puppet's colors.
     _COLOR_RE = re.compile(r"\x1b\[[0-9;]*m")
     _STEP_RE = re.compile(
-        r": (?P<name>[^:]+): (?:done|nothing to do) \((?P<seconds>\d+) s\)$"
+        r": (?P<name>[^:]+): (?:(?:done|nothing to do) \((?P<seconds>\d+) s\)$|failed after (?P<failed>\d+) s, )"
     )
+    _FAILED_RE = re.compile(r": (?P<failure>[^:]+: failed after \d+ s, .*)$")
     #: A step's first line, and the line after the last step, each with its time, in UTC as ih-puppet's.
     _BEGAN_RE = re.compile(
         r"returns: (?P<time>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+: \w+: .*: (?P<name>[^:]+): begins$"
@@ -98,6 +99,18 @@ class HostStart:
             if match := self._STARTED_RE.search(line):
                 return self._utc(match["time"])
         raise AssertionError(f"The host command didn't start runnerd: {self._lines}")
+
+    @property
+    def failures(self) -> List[str]:
+        """
+        :return: What the steps of ``ih-github runnerd-host`` said that failed. The bootstrap runs Puppet twice, so a
+            host can get ready all the same: its second run goes on from the step that failed.
+        """
+        return [
+            match["failure"]
+            for line in self._lines
+            if (match := self._FAILED_RE.search(line))
+        ]
 
     @property
     def lines(self) -> List[str]:
@@ -156,13 +169,15 @@ class HostStart:
     @property
     def steps(self) -> Dict[str, int]:
         """
-        :return: How long each step of ``ih-github runnerd-host`` took, in seconds, by its name.
+        :return: How long each step of ``ih-github runnerd-host`` took, in seconds, by its name: in all, if Puppet's
+            second run did it again.
         """
-        return {
-            match["name"]: int(match["seconds"])
-            for line in self._lines
-            if (match := self._STEP_RE.search(line))
-        }
+        steps: Dict[str, int] = {}
+        for line in self._lines:
+            if match := self._STEP_RE.search(line):
+                seconds = int(match["seconds"] or match["failed"])
+                steps[match["name"]] = steps.get(match["name"], 0) + seconds
+        return steps
 
     @property
     def summary(self) -> List[str]:

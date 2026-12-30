@@ -1718,13 +1718,37 @@ class StartLog:
         "Steps: asked for the ID in 1.2 s, built in 200.5 s, uploaded in 30.0 s"
     )
     DOWNLOADED = "downloaded, 3000000000 bytes. Steps: asked for the ID in 1.1 s, downloaded in 13.9 s"
+    #: What a step that failed said, as a host of the test had it on 2026-12-30.
+    FAILED = (
+        "make the slots: failed after 68 s, of 2400 at most: /usr/bin/python3 /root/runnerd/runnerd.py build --force "
+        "--config /etc/runnerd/runnerd.json exited 1: 2026-12-22 18:07:59,339 INFO [runnerd-2] built | "
+        "2026-12-22 18:07:59,340 ERROR failed: runnerd-3. A new run goes on from this step"
+    )
+    #: The command's lines after the image, when Puppet's first run failed to make the slots, and its second one did.
+    RETRIED = (
+        ("07", "make the slots: begins"),
+        ("08", FAILED),
+        ("08", "look at the host: begins"),
+        ("08", "install the Multipass snap: nothing to do (0 s)"),
+        ("08", "get the slot image: begins"),
+        ("08", "get the slot image: nothing to do (0 s)"),
+        ("08", "make the slots: begins"),
+        ("09", "make the slots: done (81 s)"),
+    )
 
     @classmethod
-    def of(cls, how: str, image_seconds: int, *more: str) -> HostStart:
+    def of(
+        cls,
+        how: str,
+        image_seconds: int,
+        *more: str,
+        later: Iterable[Tuple[str, str]] = (),
+    ) -> HostStart:
         """
         :param how: How the host got its image, as the command's last line has it.
         :param image_seconds: How long the step took that got it.
-        :param more: More lines of Puppet's command.
+        :param more: More lines of Puppet's command, before the image's.
+        :param later: More of them after it, each as its minute and its text.
         :return: The start of a host that booted at ``START``.
         """
         said = [
@@ -1739,6 +1763,7 @@ class StartLog:
                 f"  | The slot image {cls.IMAGE_ID} is at /var/snap/slot.qcow2: {how}.",
             ),
             ("07", f"get the slot image: done ({image_seconds} s)"),
+            *later,
             ("09", "runnerd is started."),
         ]
         lines = [
@@ -1763,6 +1788,7 @@ def test_a_start_that_built_and_one_that_downloaded() -> None:
     assert built.size == 3000000000
     assert built.seconds == {"asked for the ID": 1.2, "built": 200.5, "uploaded": 30.0}
     assert second.assert_downloaded(first).seconds["downloaded"] == 13.9
+    assert first.failures == second.failures == []
     assert first.steps == {
         "install the Multipass snap": 41,
         "clone runnerd": 0,
@@ -1778,6 +1804,59 @@ def test_a_start_that_built_and_one_that_downloaded() -> None:
         "the ready script's start": 567,
         "in service": 586,
     }
+
+
+@pytest.mark.parametrize("retried", [False, True], ids=["clean", "retried"])
+def test_a_failed_step_is_reported_with_its_reason(
+    host: RunnerdHost, caplog: pytest.LogCaptureFixture, retried: bool
+) -> None:
+    """
+    A host that got ready only in Puppet's second run is told from one that did in the first, and what the failed step
+    said goes to the test's log: the host takes its own away.
+
+    :param host: The host.
+    :param caplog: The test's log.
+    :param retried: Whether a step failed at first.
+    """
+    start = StartLog.of(StartLog.BUILT, 242, later=StartLog.RETRIED if retried else ())
+    reason = "ERROR [runnerd-3] build failed: it has ghs_0123456789abcdef in it"
+    with (
+        mock.patch.object(
+            RunnerdHost, "start", new_callable=mock.PropertyMock, return_value=start
+        ),
+        mock.patch.object(RunnerdHost, "output", return_value=reason) as output,
+        caplog.at_level("INFO"),
+    ):
+        assert host.report_start() is start
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING"
+    ]
+    assert f"{OLD}: install the Multipass snap: 41 s" in caplog.text
+    if not retried:
+        assert warnings == [] and not output.called
+        return
+    assert StartLog.FAILED in warnings[0]
+    assert "[runnerd-3] build failed" in warnings[1]
+    assert "ghs_" not in caplog.text
+
+
+def test_a_start_that_needed_puppets_second_run() -> None:
+    """A step that failed at first is told, and its time and the first run's count: the second run repeats the steps."""
+    start = StartLog.of(StartLog.DOWNLOADED, 16, later=StartLog.RETRIED)
+    assert start.failures == [StartLog.FAILED]
+    assert start.steps == {
+        "install the Multipass snap": 41,
+        "clone runnerd": 0,
+        "get the slot image": 16,
+        "make the slots": 68 + 81,
+    }
+    first = StartLog.of(StartLog.BUILT, 242)
+    assert start.assert_downloaded(first).seconds["downloaded"] == 13.9
+    slow = StartLog.of(StartLog.DOWNLOADED, 200, later=StartLog.RETRIED)
+    with pytest.raises(AssertionError, match="hardly a difference"):
+        slow.assert_downloaded(first)
 
 
 @pytest.mark.parametrize(

@@ -395,6 +395,35 @@ class RunnerdHost:
         assert code == 0, f"{self.instance_id}: {command}: exit {code}: {stderr}"
         return stdout
 
+    def report_start(self) -> HostStart:
+        """
+        Log how the host started, and warn of each step of ``ih-github runnerd-host`` that failed on the way. Puppet's
+        second run goes on from such a step, so the host can get ready all the same, and the reason is in a log that
+        ends with the host.
+
+        :return: The host's start.
+        """
+        start = self.start
+        for line in start.summary:
+            LOG.info("%s: %s", self.instance_id, line)
+        for failure in start.failures:
+            LOG.warning(
+                "%s got ready only in Puppet's second run: %s",
+                self.instance_id,
+                self.SECRET_RE.sub("[redacted]", failure),
+            )
+        if start.failures:
+            # Less than SSM returns: 24,000 characters.
+            said = self.output(
+                f"grep -a -m 1 -B 60 ': failed after ' {self.CLOUD_INIT_LOG} | tail -c 20000"
+            )
+            LOG.warning(
+                "%s, up to the first failure:\n%s",
+                self.instance_id,
+                self.SECRET_RE.sub("[redacted]", "\n".join(HostStart.clean(said))),
+            )
+        return start
+
     def run_puppet(self) -> int:
         """
         Run Puppet as the host's cron job does.
