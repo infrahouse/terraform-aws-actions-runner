@@ -340,10 +340,11 @@ class Slot:
 
     :param installed: The version of each installed package. Left out: ``INSTALLED``.
     :param images: The images that Docker has. Left out: the pool's.
-    :param offered: What ``apt-cache madison`` prints, for the repository's source alone and for all of them, by the
-        package. Left out: the repository has its package.
+    :param offered: What ``apt-cache madison`` prints for the repository's source alone, by the package. Left out: the
+        repository has its package.
     :param update: What ``apt-get update`` prints.
-    :param exits: The exit code of a command that fails, by its name.
+    :param exits: The exit code of each command that fails, by its name and its last argument. It fails once it has
+        printed what it would have. ``results`` fails if the checks never ran one of these.
     :param has_source: Whether the slot has the repository's source.
     """
 
@@ -381,7 +382,7 @@ class Slot:
         images: Iterable[str] = ("postgres:18",),
         offered: Optional[Dict[str, str]] = None,
         update: str = "Reading package lists...",
-        exits: Optional[Dict[str, int]] = None,
+        exits: Optional[Dict[Tuple[str, str], int]] = None,
         has_source: bool = True,
     ) -> None:
         self._installed = self.INSTALLED if installed is None else installed
@@ -390,6 +391,7 @@ class Slot:
         self._update = update
         self._exits = exits or {}
         self._has_source = has_source
+        self._failed: Set[Tuple[str, str]] = set()
         self._updated = False
 
     # --- Public properties ---
@@ -417,6 +419,7 @@ class Slot:
                 assert any("WRONG" in line for line in lines), lines
             else:
                 assert not any("WRONG" in line for line in lines), lines
+        assert self._failed == set(self._exits), "A command that should fail never ran"
         return Checks.parse("\n".join(lines))
 
     # --- Private methods ---
@@ -451,7 +454,11 @@ class Slot:
         """
         assert options["check"] is False and options["timeout"] > 0, options
         code, output = self._answer(list(command))
-        return CompletedProcess(command, self._exits.get(command[0], code), output)
+        asked = (command[0], command[-1])
+        if asked in self._exits:
+            self._failed.add(asked)
+            code = self._exits[asked]
+        return CompletedProcess(command, code, output)
 
 
 @pytest.mark.parametrize(
@@ -472,14 +479,21 @@ class Slot:
             id="apt-refuses-the-repository",
         ),
         pytest.param(
-            Slot(exits={"sudo": 100}),
+            Slot(exits={("sudo", "update"): 100}),
             {REPOSITORY: "apt-get exited 100"},
             id="apt-get-fails",
         ),
         pytest.param(
-            Slot(exits={"apt-cache": 100}),
+            # The row is the one of the installed version, which is right without the error.
+            Slot(exits={("apt-cache", "infrahouse-toolkit"): 100}),
             {REPOSITORY: "apt-cache exited 100"},
             id="a-row-and-then-an-error",
+        ),
+        pytest.param(
+            # golang has no row, and is asked first.
+            Slot(exits={("apt-cache", "golang"): 100}),
+            {REPOSITORY: "apt-cache exited 100"},
+            id="an-error-and-then-a-row",
         ),
         pytest.param(
             Slot(offered={}),
@@ -504,7 +518,12 @@ class Slot:
             Slot(has_source=False), {REPOSITORY: "it has no source"}, id="no-source"
         ),
         pytest.param(
-            Slot(exits={"dpkg-query": 2}),
+            Slot(
+                exits={
+                    ("dpkg-query", "golang"): 2,
+                    ("dpkg-query", "infrahouse-toolkit"): 2,
+                }
+            ),
             {
                 "package golang": "dpkg-query exited 2",
                 "package infrahouse-toolkit": "dpkg-query exited 2",
