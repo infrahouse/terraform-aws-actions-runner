@@ -79,6 +79,10 @@ trade-offs.
   ASG at or saturated at its maximum, no instances in service, stuck launches, an empty warm pool and instances that
   never registered; error, throttle and memory alarms on every Lambda function (via terraform-aws-lambda-monitored);
   and a CloudWatch dashboard for the pool.
+- **An encrypted alarms topic**: the module makes a KMS key for it, about $1 a month, which CloudWatch alarms of the
+  pool's account and region can use. A role of the account can publish to the topic too, with a grant on the key
+  (`alarm_topic_kms_key_arn`). For another AWS service, make a topic of your own: see
+  [Who can publish to the topic](https://infrahouse.github.io/terraform-aws-actions-runner/monitoring/#who-can-publish-to-the-topic).
 - **Predictable IAM role names**: `actions-runner-instance-<pool>` and `actions-runner-lambda-<pool>-…`, with
   outputs for writing policies against them.
 - **runnerd mode** (`enable_runnerd`): a fixed group of Spot hosts with nested virtualization, each running
@@ -304,6 +308,8 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 | [aws_iam_role_policy_attachment.runnerd](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy_attachment) | resource |
 | [aws_iam_role_policy_attachment.runnerd_ssm](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy_attachment) | resource |
 | [aws_key_pair.actions-runner](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/key_pair) | resource |
+| [aws_kms_alias.alarms](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/kms_alias) | resource |
+| [aws_kms_key.alarms](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/kms_key) | resource |
 | [aws_launch_template.actions-runner](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/launch_template) | resource |
 | [aws_s3_bucket_lifecycle_configuration.runnerd_bucket](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/s3_bucket_lifecycle_configuration) | resource |
 | [aws_security_group.actions-runner](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/security_group) | resource |
@@ -327,6 +333,7 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 | [aws_ec2_instance_type.runnerd](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/ec2_instance_type) | data source |
 | [aws_ec2_instance_type.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/ec2_instance_type) | data source |
 | [aws_iam_policy.ssm](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy) | data source |
+| [aws_iam_policy_document.alarms_key](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_iam_policy_document.required_permissions](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_iam_policy_document.runnerd](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_iam_policy_document.runnerd_assume](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
@@ -392,6 +399,7 @@ The full documentation is on [GitHub Pages](https://infrahouse.github.io/terrafo
 | Name | Description |
 |------|-------------|
 | <a name="output_alarm_topic_arn"></a> [alarm\_topic\_arn](#output\_alarm\_topic\_arn) | ARN of the SNS topic this module creates for alarm notifications. alarm\_emails are subscribed to this topic; any ARNs passed in alarm\_topic\_arns receive the same alarms in addition to this one. |
+| <a name="output_alarm_topic_kms_key_arn"></a> [alarm\_topic\_kms\_key\_arn](#output\_alarm\_topic\_kms\_key\_arn) | ARN of the KMS key that encrypts the alarm topic. CloudWatch alarms of this account and region can publish to the<br/>topic. A role of the account that publishes to it needs kms:GenerateDataKey* and kms:Decrypt on this key in its IAM<br/>policy, besides sns:Publish on the topic. |
 | <a name="output_autoscaling_group_name"></a> [autoscaling\_group\_name](#output\_autoscaling\_group\_name) | Autoscaling group name. |
 | <a name="output_dashboard_name"></a> [dashboard\_name](#output\_dashboard\_name) | Name of the CloudWatch dashboard the module creates for this runner pool. |
 | <a name="output_dashboard_url"></a> [dashboard\_url](#output\_dashboard\_url) | URL of the CloudWatch dashboard the module creates for this runner pool. |
