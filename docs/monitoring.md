@@ -200,7 +200,8 @@ The module's monitoring setup satisfies Vanta's AWS Lambda checks:
 
 - ✅ CloudWatch alarms on Lambda errors
 - ✅ Log retention policies configured
-- ✅ Encryption at rest (via AWS-managed keys)
+- ✅ Encryption at rest (via AWS-managed keys, and for the alarms topic
+  [a key of the module's own](#the-topics-key))
 
 ## SNS Integration
 
@@ -240,6 +241,10 @@ module "actions-runner" {
 }
 ```
 
+CloudWatch must be able to publish to each of them. A topic encrypted with the AWS managed key for SNS,
+`alias/aws/sns`, gets nothing, and only the alarm's history says so. Encrypt it with a customer managed key
+whose policy lets `cloudwatch.amazonaws.com` use `kms:GenerateDataKey*` and `kms:Decrypt`.
+
 ### Subscribing Additional Endpoints to the Module-Owned Topic
 
 The module's topic ARN is exposed as an output:
@@ -251,6 +256,45 @@ resource "aws_sns_topic_subscription" "slack" {
   endpoint  = "https://hooks.slack.com/services/..."
 }
 ```
+
+A subscriber needs no access to the topic's key: SNS decrypts a message before it delivers it.
+
+### The Topic's Key
+
+The module-owned topic is encrypted with a customer managed KMS key that the module makes for it, one per pool,
+in both modes. Its alias is `alias/actions-runner-alarms-<pool>`, where `<pool>` is the 6-character suffix of the
+Auto Scaling group's name, and its ARN is the output `alarm_topic_kms_key_arn`. The key rotates every year, and a
+destroy deletes it after 7 days. [What it costs](upgrading.md#what-it-costs) is under Upgrading.
+
+Up to 9.0.0 the topic had the AWS managed key for SNS, and no email of these alarms ever arrived: see
+[Upgrading](upgrading.md#upgrading-past-900-alarm-emails).
+
+### Who Can Publish to the Topic
+
+- **CloudWatch alarms of the pool's account and region**, whether the module made them or you did: point an alarm's
+  `alarm_actions` at `alarm_topic_arn`. The key's policy lets `cloudwatch.amazonaws.com` use the key for these alarms
+  only.
+- **A role or user of the account** whose IAM policy allows it on both the topic and the key:
+
+    ```hcl
+    data "aws_iam_policy_document" "publish_to_alarms" {
+      statement {
+        actions   = ["sns:Publish"]
+        resources = [module.actions-runner.alarm_topic_arn]
+      }
+      statement {
+        actions   = ["kms:GenerateDataKey*", "kms:Decrypt"]
+        resources = [module.actions-runner.alarm_topic_kms_key_arn]
+      }
+    }
+    ```
+
+- **No other AWS service.** EventBridge, S3, Budgets and others publish as themselves, and the key's policy doesn't
+  name them. The module has no input for that, and it takes back a change that you make to the policy by hand. For
+  such a service, make a topic of your own, with a key whose policy names the service
+  ([AWS's guide](https://docs.aws.amazon.com/sns/latest/dg/sns-key-management.html)), and subscribe the same
+  addresses to it. If the pool's alarms should go there too, add the topic to `alarm_topic_arns`, and let its key's
+  policy name `cloudwatch.amazonaws.com` as well.
 
 ## CloudWatch Dashboard
 
@@ -322,6 +366,7 @@ The module provides these monitoring-related outputs:
 |--------|-------------|
 | `autoscaling_group_name` | ASG name for CloudWatch queries |
 | `alarm_topic_arn` | Module-owned SNS topic ARN; subscribe additional endpoints here |
+| `alarm_topic_kms_key_arn` | ARN of the topic's KMS key; a role that publishes to the topic needs it |
 | `dashboard_name` | Name of the CloudWatch dashboard |
 | `dashboard_url` | Deep link to the CloudWatch dashboard |
 | `deregistration_log_group` | CloudWatch log group for deregistration Lambda |

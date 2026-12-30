@@ -4,6 +4,82 @@ What each release that needs your attention changes, and what to do about it, ne
 [Changelog](changelog.md) lists every change from 3.1.0 on; [Earlier releases](#earlier-releases) covers the notes from
 before it.
 
+## Upgrading past 9.0.0 (alarm emails)
+
+From 4.0.0 to 9.0.0, the emails of the pool's own alarms never arrived
+([#135](https://github.com/infrahouse/terraform-aws-actions-runner/issues/135)). The module encrypted its alarms topic
+with the AWS managed key for SNS, `alias/aws/sns`, which CloudWatch can't use, and nobody can change that key's policy.
+So every publish failed, and nothing but the alarm's own history said so: the subscription could be confirmed, and the
+alarm changed its state in the console. The next release gives the topic a KMS key of the module's own, which CloudWatch
+may use, and the emails arrive.
+
+- **Alarms it concerns:** all that go to the `alarm_topic_arn` topic, in both modes: the
+  [EC2 and ASG alarms](monitoring.md#ec2-and-asg-alarms) and the
+  [runnerd mode alarms](monitoring.md#runnerd-mode-alarms).
+- **Not the Lambdas' alarms.** Each Lambda has a topic of its own, without this key.
+- **An alarm that is in `ALARM` already** when you upgrade sends nothing for it: CloudWatch notifies when the state
+  changes. Look at the alarms' states after the upgrade.
+
+### What happens on `terraform apply`
+
+| Resource | Change |
+|----------|--------|
+| `aws_kms_key.alarms` | Created: the topic's key, with yearly rotation |
+| `aws_kms_alias.alarms` | Created: `alias/actions-runner-alarms-<pool>` |
+| `aws_sns_topic.alarms` | Updated in place: `kms_master_key_id` |
+
+The topic keeps its ARN, and its confirmed subscriptions stay: nobody has to confirm again. `<pool>` is the 6-character
+suffix of the Auto Scaling group's name. From 9.0.0, and with runnerd mode off from 7.0.1 on, the plan has nothing else
+but the group's `module_version` tag, which every release updates in place: it replaces and destroys nothing.
+`tests/test_upgrade_mode_off.py` checks it from 7.0.1.
+
+### What you need to change
+
+Nothing in the module call. But check these before you apply:
+
+- **The role that runs Terraform** needs these KMS permissions, on top of the ones it has for the topic:
+  `kms:CreateKey`, `kms:PutKeyPolicy`, `kms:TagResource`, `kms:EnableKeyRotation`, `kms:DescribeKey`,
+  `kms:GetKeyPolicy`, `kms:GetKeyRotationStatus`, `kms:ListResourceTags`, `kms:CreateAlias` and `kms:ListAliases`. To
+  destroy the pool, or to go back to 9.0.0, it needs `kms:DeleteAlias` and `kms:ScheduleKeyDeletion` too.
+- **A role of yours that publishes to the module's topic** needs `kms:GenerateDataKey*` and `kms:Decrypt` on the new key.
+  With the old key, `sns:Publish` was enough. Without the two, its publishes fail after the upgrade with
+  `KMSAccessDenied`. The key's ARN is the new output `alarm_topic_kms_key_arn`:
+  [Who can publish to the topic](monitoring.md#who-can-publish-to-the-topic) has the policy.
+- **A topic that you passed in `alarm_topic_arns` to get around this bug** keeps getting every alarm, as before. If its
+  subscribers are in `alarm_emails` too, they now get each email twice. Once you have seen that the module's own emails
+  arrive (below), remove the topic from `alarm_topic_arns` and apply. Then delete the topic, if nothing else uses it.
+  One that takes the alarms somewhere else, such as PagerDuty or Slack, stays.
+
+### What it costs
+
+Each pool has one key more, which costs [$1 a month](https://aws.amazon.com/kms/pricing/). The key rotates once a year,
+and AWS adds $1 a month for each of the first two rotations, so from the third year on it is $3 a month. The requests
+that the topic makes are far below KMS's free tier. A destroy schedules the key for deletion, 7 days later, and AWS
+doesn't bill it for these.
+
+### Check that the emails arrive
+
+Nobody has had an alarm from this topic yet, so an address that never confirmed its subscription may have gone
+unnoticed. It has `PendingConfirmation` in place of an ARN, or isn't in the list:
+
+```bash
+aws sns list-subscriptions-by-topic --topic-arn <alarm_topic_arn> \
+  --query 'Subscriptions[].[Endpoint, SubscriptionArn]' --output text
+```
+
+Then set an alarm to `ALARM` by hand. CloudWatch sends the notification, and takes the alarm back to its real state at
+the next evaluation:
+
+```bash
+aws cloudwatch set-alarm-state --alarm-name ASGLaunchStuck-<asg-name> --state-value ALARM \
+  --state-reason "Test of the alarm emails"
+aws cloudwatch describe-alarm-history --alarm-name ASGLaunchStuck-<asg-name> --history-item-type Action \
+  --query 'AlarmHistoryItems[].[Timestamp, HistorySummary]' --output text
+```
+
+The email arrives, and the newest entry, the first one, says `Successfully executed action`. Entries from before the
+upgrade say `Failed to execute action`: these are the emails that were lost.
+
 ## Upgrading to 9.0.0 (runnerd pools)
 
 9.0.0 changes runnerd mode ([SEC-95](https://linear.app/infrahouse/issue/SEC-95)): you say what a runner is and how
