@@ -85,6 +85,17 @@ class History:
         )
 
     @staticmethod
+    def changed(action: str, without: Tuple[str, ...] = (), **fields: Any) -> str:
+        """
+        :param action: An action's data.
+        :param without: The fields that it loses.
+        :param fields: The fields that get another value.
+        :return: The action's data after that.
+        """
+        data = {**json.loads(action), **fields}
+        return json.dumps({key: data[key] for key in data if key not in without})
+
+    @staticmethod
     def _message(reason: str) -> str:
         """
         :param reason: Why the alarm changed its state.
@@ -104,6 +115,58 @@ SUCCEEDED = History.action("Succeeded")
 FAILED = History.action("Failed", error=NO_KEY_ACCESS)
 # For a change of the alarm's state that isn't the check's.
 OTHER_SUCCEEDED = History.action("Succeeded", reason="Threshold Crossed")
+# CloudWatch documents an action's data as a string and no more. By name: data that the check doesn't know, and what it
+# says of it.
+UNKNOWN: Dict[str, Tuple[Optional[str], str]] = {
+    "unknown-state": (
+        History.changed(SUCCEEDED, actionState="Muted"),
+        f"Muted on {TOPIC}",
+    ),
+    "no-state": (
+        History.changed(SUCCEEDED, without=("actionState",)),
+        f"no actionState on {TOPIC}",
+    ),
+    "no-resource": (
+        History.changed(SUCCEEDED, without=("notificationResource",)),
+        "Succeeded on a resource that the history does not name",
+    ),
+    "resource-of-another-type": (
+        History.changed(SUCCEEDED, notificationResource=[]),
+        "Succeeded on a resource that the history does not name",
+    ),
+    "account-in-the-resource": (
+        History.changed(SUCCEEDED, notificationResource=f"account {ACCOUNT}"),
+        "Succeeded on account <account>",
+    ),
+    "no-message": (
+        History.changed(SUCCEEDED, without=("publishedMessage",)),
+        f"Succeeded on {TOPIC} without a readable NewStateReason",
+    ),
+    "null-message": (
+        History.changed(SUCCEEDED, publishedMessage=None),
+        f"Succeeded on {TOPIC} without a readable NewStateReason",
+    ),
+    "message-not-json": (
+        History.changed(SUCCEEDED, publishedMessage="ALARM"),
+        f"Succeeded on {TOPIC} without a readable NewStateReason",
+    ),
+    "message-without-default": (
+        History.changed(SUCCEEDED, publishedMessage='{"email": "ALARM"}'),
+        f"Succeeded on {TOPIC} without a readable NewStateReason",
+    ),
+    "message-without-reason": (
+        History.changed(SUCCEEDED, publishedMessage='{"default": "{}"}'),
+        f"Succeeded on {TOPIC} without a readable NewStateReason",
+    ),
+    "message-not-an-object": (
+        History.changed(SUCCEEDED, publishedMessage='{"default": "[]"}'),
+        f"Succeeded on {TOPIC} without a readable NewStateReason",
+    ),
+    "cut-off": (SUCCEEDED[:200], "unreadable data of 200 characters"),
+    "not-json": ("Something", "unreadable data of 9 characters"),
+    "not-an-object": ("[]", "unreadable data of 2 characters"),
+    "no-data": (None, "no data"),
+}
 
 
 class Clock:
@@ -158,11 +221,13 @@ class StubbedTopic:
         for stubber in (self.cloudwatch, self.kms, self.sns):
             stubber.assert_no_pending_responses()
 
-    def history(self, *actions: str, token: str = "", next_token: str = "") -> None:
+    def history(
+        self, *actions: Optional[str], token: str = "", next_token: str = ""
+    ) -> None:
         """
         Queue one page of the alarm's history.
 
-        :param actions: The ``HistoryData`` of its actions.
+        :param actions: The ``HistoryData`` of its actions. None for an action without any.
         :param token: The token that asks for this page. Empty for the first.
         :param next_token: The token of the next page. Empty for the last.
         """
@@ -179,7 +244,7 @@ class StubbedTopic:
                         "HistoryItemType": "Action",
                         # The check must not go by the sentence.
                         "HistorySummary": "Something about an action",
-                        "HistoryData": data,
+                        **({} if data is None else {"HistoryData": data}),
                     }
                     for data in actions
                 ],
@@ -192,7 +257,7 @@ class StubbedTopic:
             },
         )
 
-    def set_to_alarm(self, *before: str, check: int = 1) -> None:
+    def set_to_alarm(self, *before: Optional[str], check: int = 1) -> None:
         """
         Expect the alarm to be set to ``OK``, its history to be read, and the alarm to be set to ``ALARM``.
 
@@ -202,7 +267,7 @@ class StubbedTopic:
         self.set_to_ok(*before)
         self._set_state("ALARM", Identifiers.reason(check))
 
-    def set_to_ok(self, *before: str) -> None:
+    def set_to_ok(self, *before: Optional[str]) -> None:
         """
         Expect the alarm to be set to ``OK``, and its history to be read.
 
@@ -273,6 +338,64 @@ def test_a_failed_action_fails_at_once(
         topic.check.assert_alarm_publishes()
     assert str(error.value) == f"{ALARM}: the action on {TOPIC} failed: {NO_KEY_ACCESS}"
     assert topic.clock.now == 0
+
+
+@pytest.mark.parametrize(
+    "action, message",
+    [
+        (
+            History.changed(FAILED, without=("error",)),
+            f"the action on {TOPIC} failed: the history has no reason",
+        ),
+        (
+            History.changed(FAILED, error=None),
+            f"the action on {TOPIC} failed: the history has no reason",
+        ),
+        (
+            History.changed(FAILED, without=("notificationResource",)),
+            f"the action on a resource that the history does not name failed: {NO_KEY_ACCESS}",
+        ),
+        (
+            '{"actionState": "Failed"}',
+            "the action on a resource that the history does not name failed: the history has no reason",
+        ),
+        # Cut off, it still says that the action failed.
+        (
+            FAILED[:60],
+            "the action on a resource that the history does not name failed: the history has no reason",
+        ),
+    ],
+    ids=["no-error", "null-error", "no-resource", "state-only", "cut-off"],
+)
+def test_a_failed_action_fails_at_once_with_what_it_has(
+    topic: StubbedTopic, action: str, message: str
+) -> None:
+    """
+    A failure needs no other field to count, and the error says which are missing.
+
+    :param topic: The check.
+    :param action: The failed action's data.
+    :param message: What the error says of it.
+    """
+    topic.set_to_alarm()
+    topic.history(SUCCEEDED, action)
+    with pytest.raises(AssertionError) as error:
+        topic.check.assert_alarm_publishes()
+    assert str(error.value) == f"{ALARM}: {message}"
+    assert topic.clock.now == 0
+
+
+def test_the_name_of_a_resource_has_no_account(topic: StubbedTopic) -> None:
+    """What isn't an ARN as usual can have the account in the part that the error names."""
+    topic.set_to_alarm()
+    topic.history(
+        History.changed(FAILED, notificationResource=f"account {ACCOUNT}'s topic")
+    )
+    with pytest.raises(AssertionError) as error:
+        topic.check.assert_alarm_publishes()
+    assert str(error.value) == (
+        f"{ALARM}: the action on account <account>'s topic failed: {NO_KEY_ACCESS}"
+    )
 
 
 def test_a_failed_action_on_another_topic_fails(topic: StubbedTopic) -> None:
@@ -382,6 +505,46 @@ def test_no_published_notification_fails_at_the_deadline(
         f"{ALARM} didn't publish this check's change of state to {TOPIC} in {AlarmsTopic.TIMEOUT} s. "
         f"Its history has {seen}"
     )
+
+
+@pytest.mark.parametrize(
+    "action", [data for data, _ in UNKNOWN.values()], ids=list(UNKNOWN)
+)
+def test_unknown_data_does_not_end_the_check(
+    topic: StubbedTopic, action: Optional[str]
+) -> None:
+    """
+    The check passes on its own success, whatever else the history has, from before it or not.
+
+    :param topic: The check.
+    :param action: The other action's data.
+    """
+    topic.set_to_alarm(action)
+    topic.history(action)
+    topic.history(action, SUCCEEDED)
+    topic.check.assert_alarm_publishes()
+    topic.assert_all_read()
+    assert topic.clock.now == AlarmsTopic.POLL_SECONDS
+
+
+@pytest.mark.parametrize("action, seen", UNKNOWN.values(), ids=list(UNKNOWN))
+def test_unknown_data_is_no_success(
+    topic: StubbedTopic, action: Optional[str], seen: str
+) -> None:
+    """
+    Data that the check doesn't know doesn't pass for its success, and the error at the deadline names it.
+
+    :param topic: The check.
+    :param action: The action's data, at every read.
+    :param seen: What the error says of it.
+    """
+    topic.set_to_alarm()
+    for _ in range(AlarmsTopic.TIMEOUT // AlarmsTopic.POLL_SECONDS + 1):
+        topic.history(action)
+    with pytest.raises(AssertionError) as error:
+        topic.check.assert_alarm_publishes()
+    topic.assert_all_read()
+    assert str(error.value).endswith(f" Its history has ['{seen}']")
 
 
 def test_an_action_at_the_deadline_counts(topic: StubbedTopic) -> None:

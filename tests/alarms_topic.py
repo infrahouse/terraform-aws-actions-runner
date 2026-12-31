@@ -11,8 +11,9 @@ call's arguments.
 
 import json
 import logging
+import re
 from time import monotonic, sleep
-from typing import Dict, List
+from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 import boto3
@@ -21,6 +22,104 @@ from tests.conftest import asg_pool
 from tests.redacted_output import RedactedOutput
 
 LOG = logging.getLogger(__name__)
+
+
+class AlarmAction:
+    """
+    One action in an alarm's history.
+
+    CloudWatch documents an action's data as a string and no more. So this takes any data: a field may be missing or of
+    another type, and the data may be cut off. What it can't read, it says.
+
+    :param data: The ``HistoryData`` of the history's item. None if the item has none.
+    """
+
+    #: How data that is cut off still says that the action failed. In a published message, the quotes are escaped.
+    FAILED = re.compile(r'"actionState"\s*:\s*"Failed"')
+
+    def __init__(self, data: Optional[str]) -> None:
+        self._data = data
+        self._fields = self._read(data)
+
+    def __str__(self) -> str:
+        """
+        :return: What the action did, and what of it can't be read, for an error.
+        """
+        if self._data is None:
+            return "no data"
+        if not self._fields:
+            return f"unreadable data of {len(self._data)} characters"
+        state = self._fields.get("actionState")
+        text = f"{state or 'no actionState'} on {self._resource_name}"
+        if state == "Succeeded" and self._reason is None:
+            text += " without a readable NewStateReason"
+        return RedactedOutput.redact(text)
+
+    # --- Public properties ---
+
+    @property
+    def failure(self) -> Optional[str]:
+        """
+        :return: What failed and why, for an error. None if the action didn't fail.
+        """
+        if self._fields.get("actionState") != "Failed":
+            return None
+        error = self._fields.get("error") or "the history has no reason"
+        return RedactedOutput.redact(
+            f"the action on {self._resource_name} failed: {error}"
+        )
+
+    # --- Public methods ---
+
+    def published(self, topic: str, reason: str) -> bool:
+        """
+        :param topic: The name of a topic.
+        :param reason: The reason of a change of the alarm's state.
+        :return: Whether the action published that change to that topic.
+        """
+        return (
+            self._fields.get("actionState") == "Succeeded"
+            and self._resource_name == topic
+            and self._reason == reason
+        )
+
+    # --- Private properties ---
+
+    @property
+    def _reason(self) -> Optional[str]:
+        """
+        :return: The reason of the alarm's change of state, from the message that the action published. None if there
+            is no such message, or it has no reason.
+        """
+        try:
+            message = json.loads(self._fields["publishedMessage"])["default"]
+            return json.loads(message)["NewStateReason"]
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    @property
+    def _resource_name(self) -> str:
+        """
+        :return: The name of what the action notifies, without the rest of its ARN.
+        """
+        resource = self._fields.get("notificationResource")
+        if not resource:
+            return "a resource that the history does not name"
+        return str(resource).split(":")[-1]
+
+    # --- Private methods ---
+
+    @classmethod
+    def _read(cls, data: Optional[str]) -> Dict[str, Any]:
+        """
+        :param data: The ``HistoryData`` of the history's item.
+        :return: Its fields. Of data that can't be read, only that the action failed, if it says so.
+        """
+        try:
+            fields = json.loads(data or "")
+        except ValueError:
+            return {"actionState": "Failed"} if cls.FAILED.search(data or "") else {}
+        return fields if isinstance(fields, dict) else {}
 
 
 class AlarmsTopic:
@@ -59,7 +158,7 @@ class AlarmsTopic:
         published this very change of state on the module's topic, and has no failed action.
 
         A success for another change doesn't count, whenever it shows up: the topic could have had another key at that
-        time. A failure for any change does.
+        time. A failure for any change does. An action that can't be read is neither: the check reads on.
 
         :raises AssertionError: At the first failed action, with CloudWatch's reason, or if this change isn't
             published on the topic before the deadline.
@@ -75,17 +174,13 @@ class AlarmsTopic:
             is_last = monotonic() >= deadline
             actions = self._actions
             self._assert_none_failed(actions)
-            if any(self._published(action, reason) for action in actions):
+            if any(action.published(self._topic, reason) for action in actions):
                 LOG.info("%s published to %s", self._alarm, self._topic)
                 return
             if is_last:
-                seen = [
-                    f"{action['actionState']} on {self._name(action)}"
-                    for action in actions
-                ]
                 raise AssertionError(
                     f"{self._alarm} didn't publish this check's change of state to {self._topic} in {self.TIMEOUT} s. "
-                    f"Its history has {seen}"
+                    f"Its history has {[str(action) for action in actions]}"
                 )
             sleep(self.POLL_SECONDS)
 
@@ -122,13 +217,12 @@ class AlarmsTopic:
     # --- Private properties ---
 
     @property
-    def _actions(self) -> List[Dict]:
+    def _actions(self) -> List[AlarmAction]:
         """
-        :return: The data of every action in the alarm's history: ``actionState``, ``notificationResource``, ``error``,
-            the ``publishedMessage`` of one that succeeded, and more.
+        :return: Every action in the alarm's history.
         """
         return [
-            json.loads(item["HistoryData"])
+            AlarmAction(item.get("HistoryData"))
             for page in self._cloudwatch.get_paginator(
                 "describe_alarm_history"
             ).paginate(AlarmName=self._alarm, HistoryItemType="Action")
@@ -137,36 +231,14 @@ class AlarmsTopic:
 
     # --- Private methods ---
 
-    def _assert_none_failed(self, actions: List[Dict]) -> None:
+    def _assert_none_failed(self, actions: List[AlarmAction]) -> None:
         """
-        :param actions: The data of the alarm's actions.
+        :param actions: The alarm's actions.
         :raises AssertionError: If one of them failed.
         """
         for action in actions:
-            if action["actionState"] == "Failed":
-                raise AssertionError(
-                    f"{self._alarm}: the action on {self._name(action)} failed: "
-                    f"{RedactedOutput.redact(str(action['error']))}"
-                )
-
-    @staticmethod
-    def _name(action: Dict) -> str:
-        """
-        :param action: An action's data.
-        :return: The name of what the action notifies, without the rest of its ARN.
-        """
-        return action["notificationResource"].split(":")[-1]
-
-    def _published(self, action: Dict, reason: str) -> bool:
-        """
-        :param action: An action's data.
-        :param reason: The reason of a change of the alarm's state.
-        :return: Whether the action published that change to the module's topic.
-        """
-        if action["actionState"] != "Succeeded" or self._name(action) != self._topic:
-            return False
-        message = json.loads(json.loads(action["publishedMessage"])["default"])
-        return message["NewStateReason"] == reason
+            if action.failure:
+                raise AssertionError(f"{self._alarm}: {action.failure}")
 
     def _set_state(self, state: str, reason: str) -> None:
         """

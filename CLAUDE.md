@@ -223,8 +223,10 @@ Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure live
 - Both live pools check that an alarm of the module publishes (`tests/alarms_topic.py`, issue #135): they set
   `ASGLaunchStuck-<asg>` to `ALARM` for a reason with an ID of its own, and read that alarm's history until it has the
   successful action whose message has that reason, on the module's topic. Any failed action in the history fails the
-  test, an old one too. The alarm is in both modes, has no action but the notification, and no other check reads it:
-  another check must not rely on its state. `tests/test_alarms_topic.py` tests the reader offline.
+  test, an old one too. CloudWatch documents no schema for an action's data, so `AlarmAction` takes any: what it can't
+  read is no success, doesn't end the check, and is named in the error at the deadline. The alarm is in both modes, has
+  no action but the notification, and no other check reads it: another check must not rely on its state.
+  `tests/test_alarms_topic.py` tests the reader offline.
 - `test_runnerd_mode` applies a runnerd pool of 3 runners of 2 vCPUs and 4 GiB, which the module puts on one host, runs
   a job on it, and has the group replace the host while the job runs, for other user data: a marker file's, through
   `extra_files`, which leaves the slots' contents, and so their image, as they are. It checks what AWS made
