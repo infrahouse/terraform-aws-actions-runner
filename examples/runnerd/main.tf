@@ -15,7 +15,7 @@ provider "aws" {
 # These inputs need the module's 9.0.0 or later: 8.0.x asked for the hosts and their slots instead.
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "9.0.0"
+  version = "9.0.1"
 
   environment     = var.environment
   github_org_name = var.github_org_name

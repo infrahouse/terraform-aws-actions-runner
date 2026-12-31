@@ -101,7 +101,7 @@ private key of a GitHub App (see
 ```hcl
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "9.0.0"
+  version = "9.0.1"
 
   environment             = "production"
   github_org_name         = "your-org"
@@ -145,7 +145,7 @@ Then configure the pool with the key ARN and the App ID, and apply:
 ```hcl
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "9.0.0"
+  version = "9.0.1"
   # ...
   github_app_kms_key_arn = "arn:aws:kms:us-west-2:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
   github_app_id          = 123456

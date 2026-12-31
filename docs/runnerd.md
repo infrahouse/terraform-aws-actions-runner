@@ -19,7 +19,7 @@ The pool's first host builds an image of a slot and shares it with the others th
 ```hcl
 module "actions_runner" {
   source  = "registry.infrahouse.com/infrahouse/actions-runner/aws"
-  version = "9.0.0" # these inputs need 9.0.0 or later
+  version = "9.0.1" # these inputs need 9.0.0 or later
 
   environment     = "production"
   github_org_name = "your-org"
