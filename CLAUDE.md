@@ -217,8 +217,9 @@ Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure live
     off" above names. CI does run the offline tests of its rule, `TestModeOffPlan`, but a change that replaces or
     updates such a pool's resources can get past CI.
 - CI's log is public. `make test` runs pytest through `tests/redacted_output.py`, which takes AWS account IDs and ARNs
-  out of all it prints, Terraform's output and errors among it, and keeps its exit status. `make` doesn't echo that
-  command, which has the role's ARN. The local targets print everything.
+  out of all it prints, Terraform's output and errors among it, and keeps its exit status. If nobody reads the log any
+  more, it still lets pytest and Terraform finish, destroys included, and then fails. `make` doesn't echo that command,
+  which has the role's ARN. The local targets print everything.
 - Both live pools check that an alarm of the module publishes (`tests/alarms_topic.py`, issue #135): they set
   `ASGLaunchStuck-<asg>` to `ALARM` for a reason with an ID of its own, and read that alarm's history until it has the
   successful action whose message has that reason, on the module's topic. Any failed action in the history fails the

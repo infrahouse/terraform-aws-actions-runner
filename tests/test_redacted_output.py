@@ -205,6 +205,42 @@ def test_a_signal_leaves_the_command_its_clean_up(number: signal.Signals) -> Non
     assert process.returncode == 3
 
 
+@pytest.mark.parametrize(
+    "status, expected, message",
+    [(0, 1, b"The command succeeded, but its output was lost"), (3, 3, b"")],
+    ids=["succeeded", "failed"],
+)
+def test_a_lost_reader_leaves_the_command_its_clean_up(
+    tmp_path: Path, status: int, expected: int, message: bytes
+) -> None:
+    """
+    The command runs to its end when nobody reads the log any more: a ``terraform destroy`` that can't print stops half
+    way. A run whose log is lost fails, and a failed one keeps its status.
+
+    :param tmp_path: Pytest's temporary directory.
+    :param status: The command's exit status.
+    :param expected: The exit status of the whole.
+    :param message: What standard error begins with.
+    """
+    marker = tmp_path / "destroyed"
+    process = Redacted.start(f"""
+        import pathlib, sys
+        print("ready")
+        sys.stdin.read()
+        for number in range(10000):
+            print("destroying", number)
+        pathlib.Path({str(marker)!r}).touch()
+        sys.exit({status})
+        """)
+    assert process.stdout.readline() == b"ready\n"
+    process.stdout.close()
+    process.stdin.close()
+    errors = process.stderr.read()
+    assert process.wait(timeout=60) == expected
+    assert marker.exists()
+    assert errors.startswith(message) and errors.count(b"\n") == bool(message)
+
+
 class MakeTest:
     """
     ``make test`` as CI runs it, with a stand-in for pytest.
