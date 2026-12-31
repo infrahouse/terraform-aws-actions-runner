@@ -3,6 +3,7 @@ What CI's public log gets of the tests' output: everything but AWS account IDs a
 """
 
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -28,7 +29,7 @@ class Redacted:
     def start(script: str) -> subprocess.Popen:
         """
         :param script: A Python script, the command to run.
-        :return: The running process, whose standard error isn't in its output.
+        :return: The running process. The command reads this one's standard input, until ``communicate`` closes it.
         """
         return subprocess.Popen(
             [
@@ -41,6 +42,7 @@ class Redacted:
                 dedent(script),
             ],
             cwd=ROOT,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -168,13 +170,13 @@ def test_a_line_is_there_at_once() -> None:
         import sys
         print("first")
         sys.stdin.read()
+        print("last")
         """)
-    try:
-        assert process.stdout.readline() == b"first\n"
-        assert process.poll() is None
-    finally:
-        process.kill()
-        process.communicate(timeout=60)
+    is_there, _, _ = select.select([process.stdout], [], [], 30)
+    # The command goes on until now.
+    output, _ = process.communicate(timeout=60)
+    assert is_there
+    assert output == b"first\nlast\n"
 
 
 @pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
