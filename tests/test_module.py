@@ -18,6 +18,7 @@ import pytest
 from infrahouse_core.github import GitHubActions, GitHubAuth
 from pytest_infrahouse import terraform_apply
 
+from tests.alarms_topic import AlarmsTopic
 from tests.conftest import (
     LOG,
     TERRAFORM_ROOT_DIR,
@@ -215,6 +216,12 @@ def test_module(
                 RECORD_METRIC_ERROR_RATE_PERIOD,
             )
 
+            # Issue #135: the module's own alarms publish to its topic, which is encrypted with a key of the module's
+            # that CloudWatch can use.
+            alarms_topic = AlarmsTopic(boto3_session, aws_region, asg_name)
+            alarms_topic.assert_encrypted_with_own_key()
+            alarms_topic.assert_alarm_publishes()
+
             autoscaling_client = boto3_session.client(
                 "autoscaling", region_name=aws_region
             )
@@ -389,6 +396,8 @@ def test_runnerd_mode(
     q. How long each of the two took from its launch to Puppet's end, to the ready script's start and to in service.
     r. The log group has the first host's bootstrap output, by its first line, its last one and those that the start is
        read from: while the host was in service, and still after its end.
+    s. An alarm of the module, set by hand, published to the module's topic, which is encrypted with a key of the
+       module's own (issue #135). It is not the alarm of g.
 
     :param service_network: The outputs of pytest-infrahouse's network, with the pool's subnets.
     :param test_role_arn: The role the test's AWS provider assumes, if any.
@@ -517,6 +526,12 @@ def test_runnerd_mode(
                 checks.assert_user_data_fits()
                 checks.assert_alarms(
                     tf_output["alarm_topic_arn"]["value"], hosts=pool["hosts"]
+                )
+                alarms_topic = AlarmsTopic(boto3_session, aws_region, asg_name)
+                alarms_topic.assert_encrypted_with_own_key()
+                alarms_topic.assert_alarm_publishes()
+                LOG.info(
+                    "11s: an alarm of the module published to the module's topic, which has the module's own key"
                 )
 
                 # The no-listening-runner alarm reads what record_metric counts on GitHub with the App's KMS-signed
@@ -2100,20 +2115,22 @@ def test_runnerd_pool_worked_out_at_plan(
     assert planned == pool.output, (pool, planned)
 
 
-class RunnerdLogGroupRoot:
+class TargetedPlanRoot:
     """
-    A root module that passes the module's ``runnerd_log_group`` output on, and its plans of the log group.
+    A root module that calls this module, and its plans of some of the module's resources and nothing else.
 
     The pool's random name is in the root's state, so that a plan knows the names made from it. A random string is
     Terraform's own: AWS gets nothing.
 
     :param root_dir: The root module's directory, which is empty.
     :param aws_region: The test's region.
-    :param aws_credentials: The test account's credentials: the group's tags have the account.
+    :param aws_credentials: The test account's credentials: the resources' tags have the account.
     """
 
     _MODULE = "module.actions-runner"
-    _GROUP = "aws_cloudwatch_log_group.this"
+    #: The resources to plan, and the module's outputs that the root passes on. A subclass names them.
+    _TARGETS: Tuple[str, ...] = ()
+    _OUTPUTS: Tuple[str, ...] = ()
 
     def __init__(
         self, root_dir: str, aws_region: str, aws_credentials: Dict[str, str]
@@ -2153,41 +2170,26 @@ class RunnerdLogGroupRoot:
         ]
 
     @classmethod
-    def fact_references(cls, plan: Dict[str, Any]) -> List[str]:
+    def expressions(cls, plan: Dict[str, Any], address: str) -> Dict[str, Any]:
         """
         :param plan: A plan of the root.
-        :return: What the facts of the hosts' user data are made from, as the module's configuration names it.
+        :param address: A resource or a data source of the module.
+        :return: Its arguments, as the module's configuration has them.
+        :raises AssertionError: Unless the module has it.
         """
-        userdata = cls._module(plan)["module_calls"]["runnerd_userdata"]
-        return userdata["expressions"]["custom_facts"]["references"]
-
-    @classmethod
-    def grant(cls, plan: Dict[str, Any], sid: str) -> Dict[str, Any]:
-        """
-        :param plan: A plan of the root.
-        :param sid: The ``Sid`` of a statement of the host's role.
-        :return: The statement, as the module's configuration has it.
-        :raises AssertionError: Unless the policy document has one such statement.
-        """
-        documents = [
-            resource
+        found = [
+            resource["expressions"]
             for resource in cls._module(plan)["resources"]
-            if resource["address"] == "data.aws_iam_policy_document.runnerd"
+            if resource["address"] == address
         ]
-        assert len(documents) == 1, documents
-        statements = [
-            statement
-            for statement in documents[0]["expressions"]["statement"]
-            if statement.get("sid") == {"constant_value": sid}
-        ]
-        assert len(statements) == 1, documents
-        return statements[0]
+        assert len(found) == 1, (address, found)
+        return found[0]
 
     def plan(
         self, arguments: Dict[str, Any], credentials: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
-        Plan the pool's log group, and nothing else.
+        Plan the targets, and nothing else.
 
         :param arguments: The module's arguments besides the required ones.
         :param credentials: The GitHub credential inputs. None for a token secret.
@@ -2195,13 +2197,13 @@ class RunnerdLogGroupRoot:
         :raises AssertionError: If the plan fails.
         """
         self._write(arguments, credentials)
-        plan_file = osp.join(self._root_dir, "log-group.tfplan")
+        plan_file = osp.join(self._root_dir, "targeted.tfplan")
         self._run(
             "plan",
             "-input=false",
             "-no-color",
             f"-out={plan_file}",
-            f"-target={self._MODULE}.{self._GROUP}",
+            *(f"-target={self._MODULE}.{target}" for target in self._TARGETS),
         )
         return json.loads(self._run("show", "-json", plan_file))
 
@@ -2239,8 +2241,52 @@ class RunnerdLogGroupRoot:
             arguments,
             credentials,
             aws_region=self._aws_region,
-            outputs=["runnerd_log_group"],
+            outputs=self._OUTPUTS,
         )
+
+
+class RunnerdLogGroupRoot(TargetedPlanRoot):
+    """
+    A root module that passes the module's ``runnerd_log_group`` output on, and its plans of the log group.
+    """
+
+    _TARGETS = ("aws_cloudwatch_log_group.this",)
+    _OUTPUTS = ("runnerd_log_group",)
+
+    @classmethod
+    def fact_references(cls, plan: Dict[str, Any]) -> List[str]:
+        """
+        :param plan: A plan of the root.
+        :return: What the facts of the hosts' user data are made from, as the module's configuration names it.
+        """
+        userdata = cls._module(plan)["module_calls"]["runnerd_userdata"]
+        return userdata["expressions"]["custom_facts"]["references"]
+
+    @classmethod
+    def grant(cls, plan: Dict[str, Any], sid: str) -> Dict[str, Any]:
+        """
+        :param plan: A plan of the root.
+        :param sid: The ``Sid`` of a statement of the host's role.
+        :return: The statement, as the module's configuration has it.
+        :raises AssertionError: Unless the policy document has one such statement.
+        """
+        document = cls.expressions(plan, "data.aws_iam_policy_document.runnerd")
+        statements = [
+            statement
+            for statement in document["statement"]
+            if statement.get("sid") == {"constant_value": sid}
+        ]
+        assert len(statements) == 1, document
+        return statements[0]
+
+
+class AlarmsKeyRoot(TargetedPlanRoot):
+    """
+    A root module and its plans of the alarms topic's key. The topic itself is named after the Auto Scaling group, which
+    needs a real subnet to plan, so a plan has only the topic's configuration.
+    """
+
+    _TARGETS = ("aws_kms_key.this", "aws_kms_alias.this")
 
 
 @pytest.fixture(scope="module")
@@ -2333,6 +2379,113 @@ def test_no_runnerd_log_group_with_the_mode_off(
     assert not changes, changes
     output = plan["output_changes"]["runnerd_log_group"]
     assert output["after"] is None and output["after_unknown"] is False, output
+
+
+@pytest.fixture(scope="module")
+def alarms_key_root(
+    tmp_path_factory: pytest.TempPathFactory,
+    boto3_session: boto3.Session,
+    aws_region: str,
+) -> AlarmsKeyRoot:
+    """
+    :param tmp_path_factory: Pytest's temporary directories.
+    :param boto3_session: Session with the test role's credentials.
+    :param aws_region: The test's region.
+    :return: The initialized root module.
+    """
+    return AlarmsKeyRoot(
+        str(tmp_path_factory.mktemp("alarms-key")),
+        aws_region,
+        RunnerdInputs(boto3_session, aws_region).aws_credentials,
+    )
+
+
+@pytest.mark.parametrize(
+    "arguments, credentials",
+    [({}, None), (RUNNERD_ARGUMENTS, RUNNERD_CREDENTIALS)],
+    ids=["mode-off", "runnerd"],
+)
+def test_alarms_topic_key_at_plan(
+    alarms_key_root: AlarmsKeyRoot,
+    boto3_session: boto3.Session,
+    aws_region: str,
+    arguments: Dict[str, Any],
+    credentials: Optional[Dict[str, Any]],
+) -> None:
+    """
+    Issue #135: in both modes, the module makes one KMS key for its alarms topic, and an alias that names the pool. The
+    account's IAM policies administer the key, and CloudWatch may use it for this account's alarms: the policy has
+    nothing else.
+
+    :param alarms_key_root: The initialized root module.
+    :param boto3_session: Session with the test role's credentials.
+    :param aws_region: The test's region.
+    :param arguments: The mode's arguments of the module.
+    :param credentials: The mode's GitHub credential inputs, or None for a token secret.
+    """
+    account = boto3_session.client("sts").get_caller_identity()["Account"]
+    pool = alarms_key_root.pool
+    plan = alarms_key_root.plan(
+        {**arguments, "tags": {"team": "platform"}}, credentials
+    )
+    changes = {
+        change["address"].removeprefix("module.actions-runner."): change["change"]
+        for change in alarms_key_root.changes(plan)
+    }
+    assert {address: change["actions"] for address, change in changes.items()} == {
+        "aws_kms_key.this": ["create"],
+        "aws_kms_alias.this": ["create"],
+    }
+
+    # A failed comparison is in CI's log, which is public: without the account.
+    key = json.loads(
+        json.dumps(changes["aws_kms_key.this"]["after"]).replace(account, "ACCOUNT")
+    )
+    assert key["enable_key_rotation"] is True
+    assert key["deletion_window_in_days"] == 7
+    assert pool in key["description"]
+    assert key["tags"] == {
+        "environment": "development",
+        "service": "actions-runner",
+        "account": "ACCOUNT",
+        "created_by_module": "infrahouse/actions-runner/aws",
+        "team": "platform",
+    }
+    policy = json.loads(key["policy"])
+    assert policy["Statement"] == [
+        {
+            "Sid": "AccountAdministersTheKey",
+            "Effect": "Allow",
+            "Principal": {"AWS": "arn:aws:iam::ACCOUNT:root"},
+            "Action": "kms:*",
+            "Resource": "*",
+            "Condition": {"StringEquals": {"kms:CallerAccount": "ACCOUNT"}},
+        },
+        {
+            "Sid": "AlarmsPublishToTheTopic",
+            "Effect": "Allow",
+            "Principal": {"Service": "cloudwatch.amazonaws.com"},
+            "Action": ["kms:GenerateDataKey*", "kms:Decrypt"],
+            "Resource": "*",
+            "Condition": {
+                "StringEquals": {"aws:SourceAccount": "ACCOUNT"},
+                "ArnLike": {
+                    "aws:SourceArn": f"arn:aws:cloudwatch:{aws_region}:ACCOUNT:alarm:*"
+                },
+            },
+        },
+    ]
+
+    alias = changes["aws_kms_alias.this"]["after"]
+    assert alias["name"] == f"alias/actions-runner-alarms-{pool}"
+    for address, argument, attribute in (
+        ("aws_kms_alias.this", "target_key_id", "key_id"),
+        ("aws_sns_topic.alarms", "kms_master_key_id", "arn"),
+    ):
+        expressions = alarms_key_root.expressions(plan, address)
+        assert expressions[argument] == {
+            "references": [f"aws_kms_key.this.{attribute}", "aws_kms_key.this"]
+        }, expressions
 
 
 def test_runnerd_root_volume_is_no_smaller_than_the_images(

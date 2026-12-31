@@ -79,6 +79,15 @@ output "alarm_topic_arn" {
   value       = aws_sns_topic.alarms.arn
 }
 
+output "alarm_topic_kms_key_arn" {
+  description = <<-EOT
+    ARN of the KMS key that encrypts the alarm topic. CloudWatch alarms of this account and region can publish to the
+    topic. A role of the account that publishes to it needs kms:GenerateDataKey* and kms:Decrypt on this key in its IAM
+    policy, besides sns:Publish on the topic.
+  EOT
+  value       = aws_kms_key.this.arn
+}
+
 output "dashboard_name" {
   description = "Name of the CloudWatch dashboard the module creates for this runner pool."
   value       = aws_cloudwatch_dashboard.actions_runner.dashboard_name

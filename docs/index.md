@@ -79,6 +79,10 @@ There are several community modules for GitHub Actions runners on AWS. Here's wh
   ASG at or saturated at its maximum, no instances in service, stuck launches, an empty warm pool and instances that
   never registered; error, throttle and memory alarms on every Lambda function (via terraform-aws-lambda-monitored);
   and a CloudWatch dashboard for the pool.
+- **An encrypted alarms topic**: the module makes a KMS key for it, about $1 a month, which CloudWatch alarms of the
+  pool's account and region can use. A role of the account can publish to the topic too, with a grant on the key
+  (`alarm_topic_kms_key_arn`). For another AWS service, make a topic of your own: see
+  [Who can publish to the topic](monitoring.md#who-can-publish-to-the-topic).
 - **Predictable IAM role names**: `actions-runner-instance-<pool>` and `actions-runner-lambda-<pool>-…`, with
   outputs for writing policies against them.
 - **runnerd mode** (`enable_runnerd`): a fixed group of Spot hosts with nested virtualization, each running
