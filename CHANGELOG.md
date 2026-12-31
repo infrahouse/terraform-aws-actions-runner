@@ -2,6 +2,36 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.0.1] - 2026-12-31
+
+### Bug Fixes
+
+- The emails of the module's own alarms never arrived from 4.0.0 to 9.0.0, and arrive now
+
+### Documentation
+
+- What the alarms topic's own key means for an upgrade, and who can publish to the topic
+- CLAUDE.md names what an upgrade from 7.0.1 may change now, and the alarms topic's checks
+- How to be sure that the module's own alarm emails arrive
+- The check of the alarm emails compares the topic's whole ARN
+
+### Refactor
+
+- The alarms topic's key and alias are called this
+
+### Testing
+
+- Read from an alarm's history whether its notification was published
+- The alarms topic's check passes on its own notification only
+- TestModeOffPlan has the cases of the alarms topic's key too
+- A line of the tests' output is in CI's log at once
+- A lost log doesn't stop the tests' destroy
+- An alarm action of unknown shape doesn't end the topic's check
+
+### Ci
+
+- Make test prints no AWS account ID and no ARN
+
 ## [9.0.0] - 2026-12-30
 
 ### Bug Fixes
