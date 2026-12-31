@@ -7,6 +7,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from itertools import count
 from typing import Any, Dict, List, Optional, Tuple
+from uuid import UUID
 
 import boto3
 import pytest
@@ -27,47 +28,82 @@ KEY_ARN = f"arn:aws:kms:{REGION}:{ACCOUNT}:key/{KEY_ID}"
 NO_KEY_ACCESS = "CloudWatch Alarms does not have authorization to access the SNS topic encryption key."
 
 
-def topic_arn(name: str) -> str:
+class Identifiers:
     """
-    :param name: A topic's name.
-    :return: Its ARN.
+    What the check asks for, and makes up.
     """
-    return f"arn:aws:sns:{REGION}:{ACCOUNT}:{name}"
+
+    @staticmethod
+    def topic_arn(name: str) -> str:
+        """
+        :param name: A topic's name.
+        :return: Its ARN.
+        """
+        return f"arn:aws:sns:{REGION}:{ACCOUNT}:{name}"
+
+    @staticmethod
+    def reason(check: int) -> str:
+        """
+        :param check: The number of a call of the check, from 1.
+        :return: The reason that this call sets the alarm for.
+        """
+        return AlarmsTopic.REASON.format(check_id=UUID(int=check))
 
 
-def action(
-    state: str,
-    topic: str = TOPIC,
-    error: Optional[str] = None,
-    at: int = 1798666233743,
-) -> str:
+class History:
     """
-    :param state: The action's state.
-    :param topic: The name of the topic it notifies.
-    :param error: Why it failed.
-    :param at: When the alarm changed its state, in milliseconds.
-    :return: The action's ``HistoryData``, with the fields that CloudWatch gives it.
+    The ``HistoryData`` of an alarm's actions, with the fields that CloudWatch gives it.
     """
-    return json.dumps(
-        {
-            "actionState": state,
-            "stateUpdateTimestamp": at,
-            "notificationResource": topic_arn(topic),
-            "publishedMessage": (
-                json.dumps({"default": f"AWSAccountId {ACCOUNT}"})
-                if state == "Succeeded"
-                else None
-            ),
-            "error": error,
-            "muteWindowEndTimestamp": None,
+
+    @classmethod
+    def action(
+        cls,
+        state: str,
+        topic: str = TOPIC,
+        error: Optional[str] = None,
+        reason: str = Identifiers.reason(1),
+    ) -> str:
+        """
+        :param state: The action's state.
+        :param topic: The name of the topic it notifies.
+        :param error: Why it failed.
+        :param reason: Why the alarm changed its state.
+        :return: The action's data.
+        """
+        return json.dumps(
+            {
+                "actionState": state,
+                # The same for all: the check must not tell a change of state by its time alone.
+                "stateUpdateTimestamp": 1798677283835,
+                "notificationResource": Identifiers.topic_arn(topic),
+                "publishedMessage": (
+                    cls._message(reason) if state == "Succeeded" else None
+                ),
+                "error": error,
+                "muteWindowEndTimestamp": None,
+            }
+        )
+
+    @staticmethod
+    def _message(reason: str) -> str:
+        """
+        :param reason: Why the alarm changed its state.
+        :return: The message that the action published.
+        """
+        message = {
+            "AlarmName": ALARM,
+            "AWSAccountId": ACCOUNT,
+            "NewStateValue": "ALARM",
+            "NewStateReason": reason,
+            "OldStateValue": "OK",
         }
-    )
+        return json.dumps({"default": json.dumps(message)})
 
 
-SUCCEEDED = action("Succeeded")
-FAILED = action("Failed", error=NO_KEY_ACCESS)
-# A day before the others.
-OLD_SUCCEEDED = action("Succeeded", at=1798579833743)
+SUCCEEDED = History.action("Succeeded")
+FAILED = History.action("Failed", error=NO_KEY_ACCESS)
+# For a change of the alarm's state that isn't the check's.
+OTHER_SUCCEEDED = History.action("Succeeded", reason="Threshold Crossed")
 
 
 class Clock:
@@ -95,13 +131,15 @@ class StubbedTopic:
     """
     The check of one pool's topic, with AWS's answers queued.
 
-    :param monkeypatch: Pytest's patches, for the clock.
+    :param monkeypatch: Pytest's patches, for the clock and the IDs of the check's calls.
     """
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.clock = Clock()
         monkeypatch.setattr(alarms_topic, "monotonic", self.clock.monotonic)
         monkeypatch.setattr(alarms_topic, "sleep", self.clock.sleep)
+        ids = count(1)
+        monkeypatch.setattr(alarms_topic, "uuid4", lambda: UUID(int=next(ids)))
         self.check = AlarmsTopic(
             boto3.Session("access-key", "secret-key", region_name=REGION),
             REGION,
@@ -154,26 +192,36 @@ class StubbedTopic:
             },
         )
 
-    def set_to_alarm(self, *before: str) -> None:
+    def set_to_alarm(self, *before: str, check: int = 1) -> None:
         """
         Expect the alarm to be set to ``OK``, its history to be read, and the alarm to be set to ``ALARM``.
 
         :param before: The ``HistoryData`` of the actions that the history has by then.
+        :param check: The number of the check's call.
         """
-        self._set_state("OK")
-        self.history(*before)
-        self._set_state("ALARM")
+        self.set_to_ok(*before)
+        self._set_state("ALARM", Identifiers.reason(check))
 
-    def _set_state(self, state: str) -> None:
+    def set_to_ok(self, *before: str) -> None:
+        """
+        Expect the alarm to be set to ``OK``, and its history to be read.
+
+        :param before: The ``HistoryData`` of the actions that the history has by then.
+        """
+        self._set_state("OK", ANY)
+        self.history(*before)
+
+    def _set_state(self, state: str, reason: Any) -> None:
         """
         Expect the alarm to be set to a state.
 
         :param state: The state.
+        :param reason: The reason.
         """
         self.cloudwatch.add_response(
             "set_alarm_state",
             {},
-            {"AlarmName": ALARM, "StateValue": state, "StateReason": ANY},
+            {"AlarmName": ALARM, "StateValue": state, "StateReason": reason},
         )
 
 
@@ -230,7 +278,7 @@ def test_a_failed_action_fails_at_once(
 def test_a_failed_action_on_another_topic_fails(topic: StubbedTopic) -> None:
     """The alarm must have no failed action at all."""
     topic.set_to_alarm()
-    topic.history(SUCCEEDED, action("Failed", "another-topic", NO_KEY_ACCESS))
+    topic.history(SUCCEEDED, History.action("Failed", "another-topic", NO_KEY_ACCESS))
     with pytest.raises(AssertionError, match="the action on another-topic failed"):
         topic.check.assert_alarm_publishes()
 
@@ -244,21 +292,42 @@ def test_a_failed_action_on_the_second_page_fails(topic: StubbedTopic) -> None:
         topic.check.assert_alarm_publishes()
 
 
-def test_an_old_success_with_a_new_one_passes(topic: StubbedTopic) -> None:
-    """The new success is told from the old one by the time of its alarm."""
-    topic.set_to_alarm(OLD_SUCCEEDED)
-    topic.history(OLD_SUCCEEDED)
-    topic.history(SUCCEEDED, OLD_SUCCEEDED)
+def test_each_call_of_the_check_needs_its_own_success(topic: StubbedTopic) -> None:
+    """A second call isn't content with the first one's success."""
+    second = History.action("Succeeded", reason=Identifiers.reason(2))
+    topic.set_to_alarm()
+    topic.history(SUCCEEDED)
+    topic.set_to_alarm(SUCCEEDED, check=2)
+    topic.history(SUCCEEDED)
+    topic.history(second, SUCCEEDED)
     topic.check.assert_alarm_publishes()
+    topic.check.assert_alarm_publishes()
+    topic.assert_all_read()
+    assert topic.clock.now == AlarmsTopic.POLL_SECONDS
+
+
+def test_a_failure_before_the_alarm_is_set_fails(topic: StubbedTopic) -> None:
+    """
+    A notification that was lost before the check is lost all the same. The check fails at its first read, and doesn't
+    set the alarm to ``ALARM`` any more.
+    """
+    topic.set_to_ok(FAILED)
+    with pytest.raises(AssertionError, match=f"failed: {NO_KEY_ACCESS}"):
+        topic.check.assert_alarm_publishes()
     topic.assert_all_read()
 
 
-def test_an_old_failure_fails(topic: StubbedTopic) -> None:
-    """A notification that was lost before the check is lost all the same."""
-    topic.set_to_alarm(FAILED)
-    topic.history(SUCCEEDED, FAILED)
-    with pytest.raises(AssertionError, match="failed"):
+def test_a_late_success_of_another_change_hides_no_failure(topic: StubbedTopic) -> None:
+    """
+    The history gets the success of an earlier change after the check's first read, as from before the topic's key
+    changed, and then the failure of the check's own.
+    """
+    topic.set_to_alarm()
+    topic.history(OTHER_SUCCEEDED)
+    topic.history(FAILED, OTHER_SUCCEEDED)
+    with pytest.raises(AssertionError, match=f"failed: {NO_KEY_ACCESS}"):
         topic.check.assert_alarm_publishes()
+    topic.assert_all_read()
 
 
 @pytest.mark.parametrize(
@@ -266,17 +335,36 @@ def test_an_old_failure_fails(topic: StubbedTopic) -> None:
     [
         ((), (), "[]"),
         # As on a topic whose key was changed after the alarm had published.
-        ((OLD_SUCCEEDED,), (OLD_SUCCEEDED,), f"['Succeeded on {TOPIC}']"),
-        ((), (action("Succeeded", "another-topic"),), "['Succeeded on another-topic']"),
-        ((), (action("InProgress"),), f"['InProgress on {TOPIC}']"),
+        ((OTHER_SUCCEEDED,), (OTHER_SUCCEEDED,), f"['Succeeded on {TOPIC}']"),
+        ((), (OTHER_SUCCEEDED,), f"['Succeeded on {TOPIC}']"),
+        # An earlier change's action, which was still under way at the first read.
+        (
+            (History.action("InProgress"),),
+            (OTHER_SUCCEEDED,),
+            f"['Succeeded on {TOPIC}']",
+        ),
+        (
+            (),
+            (History.action("Succeeded", "another-topic"),),
+            "['Succeeded on another-topic']",
+        ),
+        ((), (History.action("InProgress"),), f"['InProgress on {TOPIC}']"),
     ],
-    ids=["none", "an-old-one", "another-topic", "neither-state"],
+    ids=[
+        "none",
+        "an-old-one",
+        "a-late-old-one",
+        "an-old-one-in-progress",
+        "another-topic",
+        "neither-state",
+    ],
 )
 def test_no_published_notification_fails_at_the_deadline(
     topic: StubbedTopic, before: Tuple[str, ...], actions: Tuple[str, ...], seen: str
 ) -> None:
     """
-    Without a new successful action on the topic, the check reads until its deadline and then says what it saw.
+    Without a successful action for its own change of state on the topic, the check reads until its deadline and then
+    says what it saw.
 
     :param topic: The check.
     :param before: The alarm's history before the alarm is set.
@@ -291,7 +379,7 @@ def test_no_published_notification_fails_at_the_deadline(
     topic.assert_all_read()
     assert topic.clock.now == AlarmsTopic.TIMEOUT
     assert str(error.value) == (
-        f"{ALARM} has no new successful action on {TOPIC} after {AlarmsTopic.TIMEOUT} s. "
+        f"{ALARM} didn't publish this check's change of state to {TOPIC} in {AlarmsTopic.TIMEOUT} s. "
         f"Its history has {seen}"
     )
 
@@ -310,9 +398,9 @@ def test_the_reason_names_no_account(topic: StubbedTopic) -> None:
     """CI's log is public, and AWS's reasons can have ARNs and accounts."""
     topic.set_to_alarm()
     topic.history(
-        action(
+        History.action(
             "Failed",
-            error=f"{topic_arn(TOPIC)} of account {ACCOUNT} refused {KEY_ARN}",
+            error=f"{Identifiers.topic_arn(TOPIC)} of account {ACCOUNT} refused {KEY_ARN}",
         )
     )
     with pytest.raises(AssertionError) as error:
@@ -350,7 +438,7 @@ class EncryptedTopic:
                 "MetricAlarms": [
                     {
                         "AlarmName": ALARM,
-                        "AlarmActions": [topic_arn(name) for name in names],
+                        "AlarmActions": [Identifiers.topic_arn(name) for name in names],
                     }
                 ]
             },
@@ -359,7 +447,7 @@ class EncryptedTopic:
         self._topic.sns.add_response(
             "get_topic_attributes",
             {"Attributes": attributes},
-            {"TopicArn": topic_arn(TOPIC)},
+            {"TopicArn": Identifiers.topic_arn(TOPIC)},
         )
         metadata: Dict[str, Any] = {
             "KeyId": KEY_ID,
