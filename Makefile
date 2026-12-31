@@ -39,9 +39,12 @@ install-hooks:  ## Install repo hooks
 #   GitHub App's key, does run here. By hand: make test-clean TEST_SELECTOR=token-noble-aws-6
 # - test_upgrade_from_7_0_1_with_mode_off, that such a pool doesn't change but for what CLAUDE.md names. The offline
 #   tests of its rule, in the same file, do run here. By hand: make test-clean TEST_SELECTOR=test_upgrade_from_7_0_1
+#
+# CI's log is public, so tests/redacted_output.py takes the account IDs and the ARNs out of all that pytest prints, and
+# make doesn't echo the command, which has the role's.
 .PHONY: test
 test:  ## Run CI's tests: all but the live token pool and the live upgrade from 7.0.1
-	pytest -xvvs \
+	@python -m tests.redacted_output pytest -xvvs \
 		--deselect="tests/test_module.py::test_module[token-noble-aws-6]" \
 		--deselect=tests/test_upgrade_mode_off.py::test_upgrade_from_7_0_1_with_mode_off \
 		--test-role-arn=${TEST_ROLE} \
@@ -50,6 +53,7 @@ test:  ## Run CI's tests: all but the live token pool and the live upgrade from 
 		--github-app-pem-secret-region=${GITHUB_APP_PEM_SECRET_REGION} \
 		tests/test_lambdas.py \
 		tests/test_runnerd_ready.py \
+		tests/test_redacted_output.py \
 		tests/test_alarms_topic.py \
 		tests/test_runnerd_checks.py \
 		tests/test_runnerd_slot_checks.py \

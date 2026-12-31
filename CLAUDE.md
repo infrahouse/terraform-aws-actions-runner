@@ -216,6 +216,9 @@ Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure live
   - `TEST_SELECTOR=test_upgrade_from_7_0_1`: a pool with the mode off doesn't change, but for what "With runnerd mode
     off" above names. CI does run the offline tests of its rule, `TestModeOffPlan` and `TestAlarmsTopicKeyPlan`, but a
     change that replaces or updates such a pool's resources can get past CI.
+- CI's log is public. `make test` runs pytest through `tests/redacted_output.py`, which takes AWS account IDs and ARNs
+  out of all it prints, Terraform's output and errors among it, and keeps its exit status. `make` doesn't echo that
+  command, which has the role's ARN. The local targets print everything.
 - Both live pools check that an alarm of the module publishes (`tests/alarms_topic.py`, issue #135): they set
   `ASGLaunchStuck-<asg>` to `ALARM`, and read that alarm's history until it has a new successful action on the module's
   topic. Any failed action in it fails the test. The alarm is in both modes, has no action but the notification, and no
