@@ -85,7 +85,7 @@ output "alarm_topic_kms_key_arn" {
     topic. A role of the account that publishes to it needs kms:GenerateDataKey* and kms:Decrypt on this key in its IAM
     policy, besides sns:Publish on the topic.
   EOT
-  value       = aws_kms_key.alarms.arn
+  value       = aws_kms_key.this.arn
 }
 
 output "dashboard_name" {

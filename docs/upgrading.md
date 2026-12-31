@@ -24,8 +24,8 @@ may use, and the emails arrive.
 
 | Resource | Change |
 |----------|--------|
-| `aws_kms_key.alarms` | Created: the topic's key, with yearly rotation |
-| `aws_kms_alias.alarms` | Created: `alias/actions-runner-alarms-<pool>` |
+| `aws_kms_key.this` | Created: the topic's key, with yearly rotation |
+| `aws_kms_alias.this` | Created: `alias/actions-runner-alarms-<pool>` |
 | `aws_sns_topic.alarms` | Updated in place: `kms_master_key_id` |
 
 The topic keeps its ARN, and its confirmed subscriptions stay: nobody has to confirm again. `<pool>` is the 6-character

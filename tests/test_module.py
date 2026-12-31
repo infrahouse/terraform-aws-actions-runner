@@ -2286,7 +2286,7 @@ class AlarmsKeyRoot(TargetedPlanRoot):
     needs a real subnet to plan, so a plan has only the topic's configuration.
     """
 
-    _TARGETS = ("aws_kms_key.alarms", "aws_kms_alias.alarms")
+    _TARGETS = ("aws_kms_key.this", "aws_kms_alias.this")
 
 
 @pytest.fixture(scope="module")
@@ -2433,13 +2433,13 @@ def test_alarms_topic_key_at_plan(
         for change in alarms_key_root.changes(plan)
     }
     assert {address: change["actions"] for address, change in changes.items()} == {
-        "aws_kms_key.alarms": ["create"],
-        "aws_kms_alias.alarms": ["create"],
+        "aws_kms_key.this": ["create"],
+        "aws_kms_alias.this": ["create"],
     }
 
     # A failed comparison is in CI's log, which is public: without the account.
     key = json.loads(
-        json.dumps(changes["aws_kms_key.alarms"]["after"]).replace(account, "ACCOUNT")
+        json.dumps(changes["aws_kms_key.this"]["after"]).replace(account, "ACCOUNT")
     )
     assert key["enable_key_rotation"] is True
     assert key["deletion_window_in_days"] == 7
@@ -2476,15 +2476,15 @@ def test_alarms_topic_key_at_plan(
         },
     ]
 
-    alias = changes["aws_kms_alias.alarms"]["after"]
+    alias = changes["aws_kms_alias.this"]["after"]
     assert alias["name"] == f"alias/actions-runner-alarms-{pool}"
     for address, argument, attribute in (
-        ("aws_kms_alias.alarms", "target_key_id", "key_id"),
+        ("aws_kms_alias.this", "target_key_id", "key_id"),
         ("aws_sns_topic.alarms", "kms_master_key_id", "arn"),
     ):
         expressions = alarms_key_root.expressions(plan, address)
         assert expressions[argument] == {
-            "references": [f"aws_kms_key.alarms.{attribute}", "aws_kms_key.alarms"]
+            "references": [f"aws_kms_key.this.{attribute}", "aws_kms_key.this"]
         }, expressions
 
 

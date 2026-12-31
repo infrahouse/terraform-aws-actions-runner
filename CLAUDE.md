@@ -69,7 +69,7 @@ Each sub-module contains a Python Lambda function and EventBridge trigger:
 
 ### The alarms topic's key (issue #135)
 
-In both modes the module makes one customer managed KMS key for its alarms topic, `aws_kms_key.alarms`, and the alias
+In both modes the module makes one customer managed KMS key for its alarms topic, `aws_kms_key.this`, and the alias
 `alias/actions-runner-alarms-<pool>`. CloudWatch publishes as itself, and can't use the AWS managed key for SNS, which
 the topic had from 4.0.0 to 9.0.0: every publish failed, and only the alarms' history said so. The key's policy is two
 statements, which `test_alarms_topic_key_at_plan` compares exactly: the account administers the key through IAM, and
@@ -170,7 +170,7 @@ the idle-runner alarms and scaling policies, the key pair, the SSH and ICMP ingr
 **With runnerd mode off**, upgrading from 7.0.1 may change only this:
 
 - the value of the Auto Scaling group's `module_version` tag, in place;
-- the alarms topic's key (issue #135): `aws_kms_key.alarms` and `aws_kms_alias.alarms` are created, one of each per
+- the alarms topic's key (issue #135): `aws_kms_key.this` and `aws_kms_alias.this` are created, one of each per
   pool, and `aws_sns_topic.alarms` goes in place from `alias/aws/sns` to that key, with no other attribute changed. The
   topic must never be replaced: that would lose its confirmed subscriptions.
 

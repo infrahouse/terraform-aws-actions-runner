@@ -37,7 +37,7 @@ PYTHON_VERSION = "python3.12"
 POOLS = {"warm_pool": None, "spot": 0}
 POOL_GROUPS = {f"module.{pool}.aws_autoscaling_group.actions-runner" for pool in POOLS}
 # Issue #135: what the upgrade creates for the alarms topic's key, under a pool's module call, and the topic itself.
-ALARMS_KEY_CREATED = ("aws_kms_key.alarms", "aws_kms_alias.alarms")
+ALARMS_KEY_CREATED = ("aws_kms_key.this", "aws_kms_alias.this")
 ALARMS_TOPIC = "aws_sns_topic.alarms"
 # The topic's key from 4.0.0 to 9.0.0, which CloudWatch can't use.
 OLD_ALARMS_TOPIC_KEY = "alias/aws/sns"
@@ -425,8 +425,8 @@ class TestModeOffPlan:
 class TestAlarmsTopicKeyPlan:
     """Check what the rule admits for the alarms topic's own key (issue #135), and that nothing like it passes."""
 
-    KEY = "module.spot.aws_kms_key.alarms"
-    ALIAS = "module.spot.aws_kms_alias.alarms"
+    KEY = "module.spot.aws_kms_key.this"
+    ALIAS = "module.spot.aws_kms_alias.this"
     TOPIC = "module.spot.aws_sns_topic.alarms"
     CREATE = {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}
     # The attributes that the plan knows, of which a real one has more.
@@ -468,15 +468,15 @@ class TestAlarmsTopicKeyPlan:
     @pytest.mark.parametrize(
         "address",
         [
-            "module.spot.aws_kms_key.alarms[0]",
-            "module.spot.aws_kms_key.alarms[1]",
+            "module.spot.aws_kms_key.this[0]",
+            "module.spot.aws_kms_key.this[1]",
             "module.spot.aws_kms_key.other",
             "module.spot.aws_kms_alias.other",
             "module.spot.aws_kms_grant.alarms",
             "module.spot.aws_sns_topic.alarms",
-            "module.spot.module.record_metric.aws_kms_key.alarms",
-            "module.other.aws_kms_key.alarms",
-            "aws_kms_key.alarms",
+            "module.spot.module.record_metric.aws_kms_key.this",
+            "module.other.aws_kms_key.this",
+            "aws_kms_key.this",
         ],
     )
     def test_rejects_another_new_resource(self, address: str) -> None:
