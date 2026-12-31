@@ -80,28 +80,25 @@ aws cloudwatch set-alarm-state --alarm-name ASGLaunchStuck-<asg-name> --state-va
   --state-reason "Test of the alarm emails"
 ```
 
-CloudWatch takes the alarm back to its real state at the next evaluation. Now ask the alarm's history what became of
-the notification to the module's topic, by the topic's whole ARN:
+CloudWatch takes the alarm back to its real state at the next evaluation. Now ask the alarm's history for the newest
+notification to the module's own topic. The command needs [jq](https://jqlang.org), and compares the topic's whole ARN,
+so a topic of yours with a similar name isn't taken for it:
 
 ```bash
 aws cloudwatch describe-alarm-history --alarm-name ASGLaunchStuck-<asg-name> --history-item-type Action \
-  --query "AlarmHistoryItems[?contains(HistorySummary, '<alarm_topic_arn>')].[Timestamp, HistorySummary]" \
-  --output text
+  --scan-by TimestampDescending --output json |
+  jq --arg topic '<alarm_topic_arn>' '[
+    .AlarmHistoryItems[] | {time: .Timestamp} + (.HistoryData | fromjson)
+    | select(.notificationResource == $topic) | {time, actionState, error}
+  ] | first'
 ```
 
-Ask again until there is an entry from **after** you set the alarm to `ALARM`. That takes a second or two. An older
-entry says nothing about the topic as it is now, and those from before the upgrade say `Failed to execute action`:
-these are the emails that were lost.
+Ask again until `time` is **after** you set the alarm to `ALARM`, and `actionState` is one of the two below. That takes
+a second or two. An older entry says nothing about the topic as it is now, and those from before the upgrade are
+`Failed`: these are the emails that were lost. `null` means that the topic has no entry at all.
 
-- `Successfully executed action`: the topic took the notification, and sends it to every confirmed subscription.
-- `Failed to execute action`: the email is lost. The reason is in the entry's data:
-
-    ```bash
-    aws cloudwatch describe-alarm-history --alarm-name ASGLaunchStuck-<asg-name> --history-item-type Action \
-      --query "AlarmHistoryItems[?contains(HistorySummary, '<alarm_topic_arn>')] | [0].HistoryData" --output text
-    ```
-
-    Its `error` says where to look:
+- `Succeeded`: the topic took the notification, and sends it to every confirmed subscription.
+- `Failed`: the email is lost, and `error` says where to look:
 
     - `CloudWatch Alarms does not have authorization to access the SNS topic encryption key`: the topic has another key
       than the output `alarm_topic_kms_key_arn` (`KmsMasterKeyId` in `aws sns get-topic-attributes`), or somebody
