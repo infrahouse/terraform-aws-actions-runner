@@ -176,9 +176,9 @@ the idle-runner alarms and scaling policies, the key pair, the SSH and ICMP ingr
 
 `test_upgrade_from_7_0_1_with_mode_off`, which runs by hand, applies 7.0.1 and plans this checkout for both pools. It
 rejects every other update, creation, replacement or deletion, by the rule in `ModeOffUpgrade`, and a plan that leaves
-the topic without its key. CI runs the rule's offline tests, `TestModeOffPlan` and `TestAlarmsTopicKeyPlan`, in the same
-`tests/test_upgrade_mode_off.py`. A new `count` on an existing resource needs a `moved` block and an entry in that file's
-`MOVED_TO_INDEX_ZERO`.
+the topic without its key. CI runs the rule's offline tests, `TestModeOffPlan`, in the same
+`tests/test_upgrade_mode_off.py`. A new `count` on an existing resource needs a `moved` block and an entry in that
+file's `MOVED_TO_INDEX_ZERO`.
 
 ### Authentication Flow
 
@@ -214,8 +214,8 @@ Tests use `pytest` with the `pytest-infrahouse` plugin. Test infrastructure live
   each with `make test-clean`:
   - `TEST_SELECTOR=token-noble-aws-6`: the same pool as the kms case, authenticating with a GitHub token.
   - `TEST_SELECTOR=test_upgrade_from_7_0_1`: a pool with the mode off doesn't change, but for what "With runnerd mode
-    off" above names. CI does run the offline tests of its rule, `TestModeOffPlan` and `TestAlarmsTopicKeyPlan`, but a
-    change that replaces or updates such a pool's resources can get past CI.
+    off" above names. CI does run the offline tests of its rule, `TestModeOffPlan`, but a change that replaces or
+    updates such a pool's resources can get past CI.
 - CI's log is public. `make test` runs pytest through `tests/redacted_output.py`, which takes AWS account IDs and ARNs
   out of all it prints, Terraform's output and errors among it, and keeps its exit status. `make` doesn't echo that
   command, which has the role's ARN. The local targets print everything.

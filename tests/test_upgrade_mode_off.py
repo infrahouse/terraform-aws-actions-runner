@@ -421,183 +421,195 @@ class TestModeOffPlan:
         }
         assert ModeOffUpgrade.changes({"resource_changes": [resource]})
 
+    class TestAlarmsTopicKey:
+        """Check what the rule admits for the alarms topic's own key (issue #135), and that nothing like it passes."""
 
-class TestAlarmsTopicKeyPlan:
-    """Check what the rule admits for the alarms topic's own key (issue #135), and that nothing like it passes."""
-
-    KEY = "module.spot.aws_kms_key.this"
-    ALIAS = "module.spot.aws_kms_alias.this"
-    TOPIC = "module.spot.aws_sns_topic.alarms"
-    CREATE = {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}
-    # The attributes that the plan knows, of which a real one has more.
-    AFTER = {"name": "group-alarms", "tags": {"service": "actions-runner"}}
-    BEFORE = {**AFTER, "kms_master_key_id": OLD_ALARMS_TOPIC_KEY}
-    UNKNOWN = {"kms_master_key_id": True, "tags": {}}
-    UPDATE = {
-        "actions": ["update"],
-        "before": BEFORE,
-        "after": AFTER,
-        "after_unknown": UNKNOWN,
-    }
-
-    @classmethod
-    def upgrade(cls, *pools: str) -> List[Dict]:
-        """
-        :param pools: The module calls of some pools.
-        :return: What the plan does for the alarms topics of these pools.
-        """
-        return [
-            {
-                "address": address.replace("module.spot", f"module.{pool}"),
-                "change": change,
-            }
-            for pool in pools
-            for address, change in (
-                (cls.KEY, cls.CREATE),
-                (cls.ALIAS, cls.CREATE),
-                (cls.TOPIC, cls.UPDATE),
-            )
-        ]
-
-    def test_each_pool_may_get_its_key(self) -> None:
-        """The key and its alias are created, and the topic gets the key in place, in both pools."""
-        plan = {"resource_changes": self.upgrade(*POOLS)}
-        assert not ModeOffUpgrade.changes(plan)
-        assert not any(ModeOffUpgrade.missing_alarms_key(plan, pool) for pool in POOLS)
-
-    @pytest.mark.parametrize(
-        "address",
-        [
-            "module.spot.aws_kms_key.this[0]",
-            "module.spot.aws_kms_key.this[1]",
-            "module.spot.aws_kms_key.other",
-            "module.spot.aws_kms_alias.other",
-            "module.spot.aws_kms_grant.alarms",
-            "module.spot.aws_sns_topic.alarms",
-            "module.spot.module.record_metric.aws_kms_key.this",
-            "module.other.aws_kms_key.this",
-            "aws_kms_key.this",
-        ],
-    )
-    def test_rejects_another_new_resource(self, address: str) -> None:
-        """
-        A second key, another kind of resource, or a key anywhere else isn't the topic's key.
-
-        :param address: What the plan creates.
-        """
-        plan = {
-            "resource_changes": self.upgrade(*POOLS)
-            + [{"address": address, "change": self.CREATE}]
+        KEY = "module.spot.aws_kms_key.this"
+        ALIAS = "module.spot.aws_kms_alias.this"
+        TOPIC = "module.spot.aws_sns_topic.alarms"
+        CREATE = {
+            "actions": ["create"],
+            "before": None,
+            "after": {},
+            "after_unknown": {},
         }
-        assert ModeOffUpgrade.changes(plan) == [f"['create'] {address}"]
+        # The attributes that the plan knows, of which a real one has more.
+        AFTER = {"name": "group-alarms", "tags": {"service": "actions-runner"}}
+        BEFORE = {**AFTER, "kms_master_key_id": OLD_ALARMS_TOPIC_KEY}
+        UNKNOWN = {"kms_master_key_id": True, "tags": {}}
+        UPDATE = {
+            "actions": ["update"],
+            "before": BEFORE,
+            "after": AFTER,
+            "after_unknown": UNKNOWN,
+        }
 
-    @pytest.mark.parametrize("address", [KEY, ALIAS])
-    @pytest.mark.parametrize(
-        "actions",
-        [["update"], ["delete"], ["delete", "create"], ["create", "delete"]],
-        ids="-".join,
-    )
-    def test_rejects_any_other_action_on_the_key(
-        self, address: str, actions: List[str]
-    ) -> None:
-        """
-        A 7.0.1 pool has no key, so the upgrade can only create it.
-
-        :param address: The key, or its alias.
-        :param actions: What the plan does to it.
-        """
-        resource = {"address": address, "change": {**self.CREATE, "actions": actions}}
-        assert ModeOffUpgrade.changes({"resource_changes": [resource]})
-
-    @pytest.mark.parametrize(
-        "change",
-        [
-            {"actions": ["delete", "create"]},
-            {"actions": ["create", "delete"]},
-            {"actions": ["delete"]},
-            {"after": {**AFTER, "name": "other-alarms"}},
-            {"after": {**AFTER, "tags": {}}},
-            {"after": {"name": "group-alarms"}},
-            {"after": {**AFTER, "display_name": "Alarms"}},
-            {"after_unknown": {**UNKNOWN, "arn": True}},
-            {"after_unknown": {**UNKNOWN, "tags": {"service": True}}},
-            # The topic without a key, and with a key that isn't made in this apply.
-            {
-                "after": {**AFTER, "kms_master_key_id": None},
-                "after_unknown": {"tags": {}},
-            },
-            {
-                "after": {**AFTER, "kms_master_key_id": "alias/other"},
-                "after_unknown": {"tags": {}},
-            },
-            {"before": {**BEFORE, "kms_master_key_id": "alias/other"}},
-            {"before": AFTER},
-        ],
-        ids=[
-            "replaced",
-            "replaced-create-first",
-            "deleted",
-            "name",
-            "tag",
-            "attribute-removed",
-            "attribute-added",
-            "unknown-arn",
-            "unknown-tag",
-            "no-key",
-            "known-key",
-            "from-another-key",
-            "from-no-key",
-        ],
-    )
-    def test_rejects_other_changes_of_the_topic(self, change: Dict) -> None:
-        """
-        A replaced topic loses its subscriptions, and no other attribute of it may change.
-
-        :param change: What differs from the update that the rule admits.
-        """
-        resource = {"address": self.TOPIC, "change": {**self.UPDATE, **change}}
-        assert ModeOffUpgrade.changes({"resource_changes": [resource]}) == [
-            f"{resource['change']['actions']} {self.TOPIC}"
-        ]
-
-    @pytest.mark.parametrize(
-        "address",
-        [
-            "module.spot.module.record_metric.module.lambda_monitored.aws_sns_topic.alarms",
-            "module.other.aws_sns_topic.alarms",
-        ],
-        ids=["lambdas", "another-pool"],
-    )
-    def test_rejects_the_same_update_of_another_topic(self, address: str) -> None:
-        """
-        The Lambdas' topics stay as they are.
-
-        :param address: The topic that the plan updates.
-        """
-        resource = {"address": address, "change": self.UPDATE}
-        assert ModeOffUpgrade.changes({"resource_changes": [resource]})
-
-    @pytest.mark.parametrize("missing", [KEY, ALIAS, TOPIC])
-    def test_finds_what_the_plan_leaves_out(self, missing: str) -> None:
-        """
-        A plan that doesn't fix a pool's topic fails too, also when the other pool's is fixed.
-
-        :param missing: What the plan leaves as it is.
-        """
-        plan = {
-            "resource_changes": [
-                (
-                    {**resource, "change": {**resource["change"], "actions": ["no-op"]}}
-                    if resource["address"] == missing
-                    else resource
+        @classmethod
+        def upgrade(cls, *pools: str) -> List[Dict]:
+            """
+            :param pools: The module calls of some pools.
+            :return: What the plan does for the alarms topics of these pools.
+            """
+            return [
+                {
+                    "address": address.replace("module.spot", f"module.{pool}"),
+                    "change": change,
+                }
+                for pool in pools
+                for address, change in (
+                    (cls.KEY, cls.CREATE),
+                    (cls.ALIAS, cls.CREATE),
+                    (cls.TOPIC, cls.UPDATE),
                 )
-                for resource in self.upgrade(*POOLS)
             ]
-        }
-        assert ModeOffUpgrade.missing_alarms_key(plan, "spot") == [
-            missing.removeprefix("module.spot.")
-        ]
-        assert not ModeOffUpgrade.missing_alarms_key(plan, "warm_pool")
+
+        def test_each_pool_may_get_its_key(self) -> None:
+            """The key and its alias are created, and the topic gets the key in place, in both pools."""
+            plan = {"resource_changes": self.upgrade(*POOLS)}
+            assert not ModeOffUpgrade.changes(plan)
+            assert not any(
+                ModeOffUpgrade.missing_alarms_key(plan, pool) for pool in POOLS
+            )
+
+        @pytest.mark.parametrize(
+            "address",
+            [
+                "module.spot.aws_kms_key.this[0]",
+                "module.spot.aws_kms_key.this[1]",
+                "module.spot.aws_kms_key.other",
+                "module.spot.aws_kms_alias.other",
+                "module.spot.aws_kms_grant.alarms",
+                "module.spot.aws_sns_topic.alarms",
+                "module.spot.module.record_metric.aws_kms_key.this",
+                "module.other.aws_kms_key.this",
+                "aws_kms_key.this",
+            ],
+        )
+        def test_rejects_another_new_resource(self, address: str) -> None:
+            """
+            A second key, another kind of resource, or a key anywhere else isn't the topic's key.
+
+            :param address: What the plan creates.
+            """
+            plan = {
+                "resource_changes": self.upgrade(*POOLS)
+                + [{"address": address, "change": self.CREATE}]
+            }
+            assert ModeOffUpgrade.changes(plan) == [f"['create'] {address}"]
+
+        @pytest.mark.parametrize("address", [KEY, ALIAS])
+        @pytest.mark.parametrize(
+            "actions",
+            [["update"], ["delete"], ["delete", "create"], ["create", "delete"]],
+            ids="-".join,
+        )
+        def test_rejects_any_other_action_on_the_key(
+            self, address: str, actions: List[str]
+        ) -> None:
+            """
+            A 7.0.1 pool has no key, so the upgrade can only create it.
+
+            :param address: The key, or its alias.
+            :param actions: What the plan does to it.
+            """
+            resource = {
+                "address": address,
+                "change": {**self.CREATE, "actions": actions},
+            }
+            assert ModeOffUpgrade.changes({"resource_changes": [resource]})
+
+        @pytest.mark.parametrize(
+            "change",
+            [
+                {"actions": ["delete", "create"]},
+                {"actions": ["create", "delete"]},
+                {"actions": ["delete"]},
+                {"after": {**AFTER, "name": "other-alarms"}},
+                {"after": {**AFTER, "tags": {}}},
+                {"after": {"name": "group-alarms"}},
+                {"after": {**AFTER, "display_name": "Alarms"}},
+                {"after_unknown": {**UNKNOWN, "arn": True}},
+                {"after_unknown": {**UNKNOWN, "tags": {"service": True}}},
+                # The topic without a key, and with a key that isn't made in this apply.
+                {
+                    "after": {**AFTER, "kms_master_key_id": None},
+                    "after_unknown": {"tags": {}},
+                },
+                {
+                    "after": {**AFTER, "kms_master_key_id": "alias/other"},
+                    "after_unknown": {"tags": {}},
+                },
+                {"before": {**BEFORE, "kms_master_key_id": "alias/other"}},
+                {"before": AFTER},
+            ],
+            ids=[
+                "replaced",
+                "replaced-create-first",
+                "deleted",
+                "name",
+                "tag",
+                "attribute-removed",
+                "attribute-added",
+                "unknown-arn",
+                "unknown-tag",
+                "no-key",
+                "known-key",
+                "from-another-key",
+                "from-no-key",
+            ],
+        )
+        def test_rejects_other_changes_of_the_topic(self, change: Dict) -> None:
+            """
+            A replaced topic loses its subscriptions, and no other attribute of it may change.
+
+            :param change: What differs from the update that the rule admits.
+            """
+            resource = {"address": self.TOPIC, "change": {**self.UPDATE, **change}}
+            assert ModeOffUpgrade.changes({"resource_changes": [resource]}) == [
+                f"{resource['change']['actions']} {self.TOPIC}"
+            ]
+
+        @pytest.mark.parametrize(
+            "address",
+            [
+                "module.spot.module.record_metric.module.lambda_monitored.aws_sns_topic.alarms",
+                "module.other.aws_sns_topic.alarms",
+            ],
+            ids=["lambdas", "another-pool"],
+        )
+        def test_rejects_the_same_update_of_another_topic(self, address: str) -> None:
+            """
+            The Lambdas' topics stay as they are.
+
+            :param address: The topic that the plan updates.
+            """
+            resource = {"address": address, "change": self.UPDATE}
+            assert ModeOffUpgrade.changes({"resource_changes": [resource]})
+
+        @pytest.mark.parametrize("missing", [KEY, ALIAS, TOPIC])
+        def test_finds_what_the_plan_leaves_out(self, missing: str) -> None:
+            """
+            A plan that doesn't fix a pool's topic fails too, also when the other pool's is fixed.
+
+            :param missing: What the plan leaves as it is.
+            """
+            plan = {
+                "resource_changes": [
+                    (
+                        {
+                            **resource,
+                            "change": {**resource["change"], "actions": ["no-op"]},
+                        }
+                        if resource["address"] == missing
+                        else resource
+                    )
+                    for resource in self.upgrade(*POOLS)
+                ]
+            }
+            assert ModeOffUpgrade.missing_alarms_key(plan, "spot") == [
+                missing.removeprefix("module.spot.")
+            ]
+            assert not ModeOffUpgrade.missing_alarms_key(plan, "warm_pool")
 
 
 @pytest.mark.parametrize("aws_provider_version", ["~> 6.0"], ids=["aws-6"])
@@ -658,15 +670,14 @@ def test_upgrade_from_7_0_1_with_mode_off(
 
         changes = stack.changes(plan)
         assert not changes, (
-            f"Upgrading {FROM_VERSION} pools with runnerd off may only update the module_version tag value and give the "
-            f"alarms topic its own key. "
-            f"Found {', '.join(changes)}"
+            f"Upgrading {FROM_VERSION} pools with runnerd off may only update the module_version tag value and give "
+            f"the alarms topic its own key. Found {', '.join(changes)}"
         )
         for pool in POOLS:
             unfixed = stack.missing_alarms_key(plan, pool)
             assert not unfixed, (
-                f"In {pool}, the upgrade must give the alarms topic its own key, and the plan leaves these as they are: "
-                f"{unfixed}"
+                f"In {pool}, the upgrade must give the alarms topic its own key, and the plan leaves these as they "
+                f"are: {unfixed}"
             )
             missing = stack.missing_moves(plan, pool)
             assert not missing, (
