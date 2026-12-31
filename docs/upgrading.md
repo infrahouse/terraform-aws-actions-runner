@@ -41,14 +41,16 @@ Nothing in the module call. But check these before you apply:
   `kms:CreateKey`, `kms:PutKeyPolicy`, `kms:TagResource`, `kms:EnableKeyRotation`, `kms:DescribeKey`,
   `kms:GetKeyPolicy`, `kms:GetKeyRotationStatus`, `kms:ListResourceTags`, `kms:CreateAlias` and `kms:ListAliases`. To
   destroy the pool, or to go back to 9.0.0, it needs `kms:DeleteAlias` and `kms:ScheduleKeyDeletion` too.
-- **A role of yours that publishes to the module's topic** needs `kms:GenerateDataKey*` and `kms:Decrypt` on the new key.
-  With the old key, `sns:Publish` was enough. Without the two, its publishes fail after the upgrade with
+- **A role of yours that publishes to the module's topic** needs `kms:GenerateDataKey*` and `kms:Decrypt` on the new
+  key. With the old key, `sns:Publish` was enough. Without the two, its publishes fail after the upgrade with
   `KMSAccessDenied`. The key's ARN is the new output `alarm_topic_kms_key_arn`:
   [Who can publish to the topic](monitoring.md#who-can-publish-to-the-topic) has the policy.
 - **A topic that you passed in `alarm_topic_arns` to get around this bug** keeps getting every alarm, as before. If its
-  subscribers are in `alarm_emails` too, they now get each email twice. Once you have seen that the module's own emails
-  arrive (below), remove the topic from `alarm_topic_arns` and apply. Then delete the topic, if nothing else uses it.
-  One that takes the alarms somewhere else, such as PagerDuty or Slack, stays.
+  subscribers are in `alarm_emails` too, they now get each email twice. Keep it until the
+  [check below](#check-that-the-emails-arrive) shows a new success for the module's own `alarm_topic_arn`: an email
+  alone doesn't prove it, because your topic sends the same one. Then remove your topic from `alarm_topic_arns`, apply,
+  and delete the topic if nothing else uses it. One that takes the alarms somewhere else, such as PagerDuty or Slack,
+  stays.
 
 ### What it costs
 
@@ -67,18 +69,50 @@ aws sns list-subscriptions-by-topic --topic-arn <alarm_topic_arn> \
   --query 'Subscriptions[].[Endpoint, SubscriptionArn]' --output text
 ```
 
-Then set an alarm to `ALARM` by hand. CloudWatch sends the notification, and takes the alarm back to its real state at
-the next evaluation:
+Then set an alarm to `ALARM` by hand. **This fires every action of the alarm**, not the module's email alone: the
+topics in `alarm_topic_arns` get it too, and can page somebody. CloudWatch acts only when the state changes, so set the
+alarm to `OK` first, which notifies nobody:
 
 ```bash
+aws cloudwatch set-alarm-state --alarm-name ASGLaunchStuck-<asg-name> --state-value OK \
+  --state-reason "Before a test of the alarm emails"
 aws cloudwatch set-alarm-state --alarm-name ASGLaunchStuck-<asg-name> --state-value ALARM \
   --state-reason "Test of the alarm emails"
-aws cloudwatch describe-alarm-history --alarm-name ASGLaunchStuck-<asg-name> --history-item-type Action \
-  --query 'AlarmHistoryItems[].[Timestamp, HistorySummary]' --output text
 ```
 
-The email arrives, and the newest entry, the first one, says `Successfully executed action`. Entries from before the
-upgrade say `Failed to execute action`: these are the emails that were lost.
+CloudWatch takes the alarm back to its real state at the next evaluation. Now ask the alarm's history what became of
+the notification to the module's topic, by the topic's whole ARN:
+
+```bash
+aws cloudwatch describe-alarm-history --alarm-name ASGLaunchStuck-<asg-name> --history-item-type Action \
+  --query "AlarmHistoryItems[?contains(HistorySummary, '<alarm_topic_arn>')].[Timestamp, HistorySummary]" \
+  --output text
+```
+
+Ask again until there is an entry from **after** you set the alarm to `ALARM`. That takes a second or two. An older
+entry says nothing about the topic as it is now, and those from before the upgrade say `Failed to execute action`:
+these are the emails that were lost.
+
+- `Successfully executed action`: the topic took the notification, and sends it to every confirmed subscription.
+- `Failed to execute action`: the email is lost. The reason is in the entry's data:
+
+    ```bash
+    aws cloudwatch describe-alarm-history --alarm-name ASGLaunchStuck-<asg-name> --history-item-type Action \
+      --query "AlarmHistoryItems[?contains(HistorySummary, '<alarm_topic_arn>')] | [0].HistoryData" --output text
+    ```
+
+    Its `error` says where to look:
+
+    - `CloudWatch Alarms does not have authorization to access the SNS topic encryption key`: the topic has another key
+      than the output `alarm_topic_kms_key_arn` (`KmsMasterKeyId` in `aws sns get-topic-attributes`), or somebody
+      changed that key's policy. `terraform plan` shows either, and an apply puts it right.
+    - `<key ARN> is disabled`: somebody disabled the key. `aws kms enable-key --key-id <key ARN>` enables it, and so
+      does an apply.
+    - `<key ARN> is pending deletion`: somebody scheduled the key for deletion.
+      `aws kms cancel-key-deletion --key-id <key ARN>` keeps it, but leaves it disabled: enable it too.
+
+The topic goes on for up to five minutes after its key is disabled or scheduled for deletion, because SNS uses a data
+key again for that long. So a success within five minutes of a change to the key proves nothing.
 
 ## Upgrading to 9.0.0 (runnerd pools)
 
